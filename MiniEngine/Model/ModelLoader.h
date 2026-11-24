@@ -27,7 +27,7 @@
 
 namespace glTF { class Asset; struct Mesh; }
 
-#define CURRENT_MINI_FILE_VERSION 30
+#define CURRENT_MINI_FILE_VERSION 31
 
 namespace Renderer
 {

@@ -187,10 +187,9 @@ void ModelInstance::Update(float deltaTime, MeshConstants* meshConstantsCPU, Joi
     if (m_Model == nullptr)
         return;
 
-    static const size_t kMaxStackDepth = 32;
-
-    size_t stackIdx = 0;
-    Matrix4 matrixStack[kMaxStackDepth];
+    // Reuse the traversal stack for other model instances updated on this thread.
+    thread_local std::vector<Matrix4> matrixStack;
+    matrixStack.clear();
     Matrix4 ParentMatrix = Matrix4((AffineTransform)m_Locator);
 
     MeshConstants* cb = meshConstantsCPU;//(MeshConstants*)m_MeshConstantsCPU.Map();
@@ -216,8 +215,9 @@ void ModelInstance::Update(float deltaTime, MeshConstants* meshConstantsCPU, Joi
 
     // Traverse the scene graph in depth first order.  This is the same as linear order
     // for how the nodes are stored in memory.  Uses a matrix stack instead of recursion.
-    for (const GraphNode* Node = sceneGraph; ; ++Node)
+    for (uint32_t i = 0; i < m_Model->m_NumNodes; ++i)
     {
+        const GraphNode* Node = &sceneGraph[i];
         Matrix4 xform = Node->xform;
         if (!Node->skeletonRoot)
             xform = ParentMatrix * xform;
@@ -242,20 +242,18 @@ void ModelInstance::Update(float deltaTime, MeshConstants* meshConstantsCPU, Joi
         {
             // ...but if we have siblings, make sure to backup our current parent matrix on the stack
             if (Node->hasSibling)
-            {
-                ASSERT(stackIdx < kMaxStackDepth, "Overflowed the matrix stack");
-                matrixStack[stackIdx++] = ParentMatrix;
-            }
+                matrixStack.push_back(ParentMatrix);
             ParentMatrix = xform;
         }
         else if (!Node->hasSibling)
         {
             // There are no more siblings.  If the stack is empty, we are done.  Otherwise, pop
             // a matrix off the stack and continue.
-            if (stackIdx == 0)
+            if (matrixStack.empty())
                 break;
 
-            ParentMatrix = matrixStack[--stackIdx];
+            ParentMatrix = matrixStack.back();
+            matrixStack.pop_back();
         }
     }
 

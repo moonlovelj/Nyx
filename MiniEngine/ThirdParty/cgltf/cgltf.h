@@ -2387,7 +2387,8 @@ static const uint8_t* cgltf_find_sparse_index(const cgltf_accessor* accessor, cg
 		return NULL;
 
 	cgltf_size index = cgltf_component_read_index(index_data + offset * index_stride, sparse->indices_component_type);
-	return index == needle ? value_data + offset * accessor->stride : NULL;
+	// Sparse replacements are tightly packed even when the base view is interleaved.
+	return index == needle ? value_data + offset * cgltf_calc_size(accessor->type, accessor->component_type) : NULL;
 }
 
 cgltf_bool cgltf_accessor_read_float(const cgltf_accessor* accessor, cgltf_size index, cgltf_float* out, cgltf_size element_size)

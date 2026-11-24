@@ -36,6 +36,7 @@
 #include <omp.h>
 #include <atomic>
 #include <limits>
+#include <string_view>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -344,25 +345,118 @@ static void InstantiateMesh(
 	modelData.m_Meshes.push_back(mesh);
 }
 
-static uint32_t WalkGraph(
-	ModelData& modelData,
-	const cgltf_data* data,
-    std::vector<GraphNode>& sceneGraph,
-    BoundingSphere& modelBSphere,
-    AxisAlignedBox& modelBBox,
-    const cgltf_node* curNode,
-    uint32_t curPos,
-    const Matrix4& xform,
-    GlobalStreamingContext& streamCtx,
-	NodeMap& nodeMap,
-	MeshCache& meshCache,
-	std::vector<MeshInstanceRequest>& meshRequests
-    )
+static bool IsAccessorRangeReadable(const cgltf_buffer_view& view, size_t offset, size_t count,
+    size_t stride, size_t elementSize)
 {
-	nodeMap[curNode] = curPos;
+    if (!view.data && (!view.buffer || !view.buffer->data || view.offset > view.buffer->size ||
+        view.size > view.buffer->size - view.offset))
+        return false;
 
-	GraphNode& node = sceneGraph[curPos];
-	node.hasChildren = (curNode->children_count > 0);
+    return count && elementSize && stride >= elementSize && offset <= view.size &&
+        elementSize <= view.size - offset && count - 1 <= (view.size - offset - elementSize) / stride;
+}
+
+static bool IsInstanceAccessorReadable(const cgltf_accessor& accessor)
+{
+    const size_t elementSize = cgltf_calc_size(accessor.type, accessor.component_type);
+    if (accessor.buffer_view && !IsAccessorRangeReadable(*accessor.buffer_view, accessor.offset,
+        accessor.count, accessor.stride, elementSize))
+        return false;
+
+    if (!accessor.is_sparse)
+        return true;
+
+    const auto& sparse = accessor.sparse;
+    const auto indexType = sparse.indices_component_type;
+    if (indexType != cgltf_component_type_r_8u && indexType != cgltf_component_type_r_16u &&
+        indexType != cgltf_component_type_r_32u)
+        return false;
+
+    const size_t indexSize = cgltf_component_size(indexType);
+    return sparse.count <= accessor.count && sparse.indices_buffer_view && sparse.values_buffer_view &&
+        IsAccessorRangeReadable(*sparse.indices_buffer_view, sparse.indices_byte_offset, sparse.count, indexSize, indexSize) &&
+        IsAccessorRangeReadable(*sparse.values_buffer_view, sparse.values_byte_offset, sparse.count, elementSize, elementSize);
+}
+
+static bool AppendMeshInstances(const cgltf_node& source, const Matrix4& worldXform,
+    std::vector<GraphNode>& graph, std::vector<MeshInstanceRequest>& requests)
+{
+    const auto& instancing = source.mesh_gpu_instancing;
+    if (!source.mesh || !instancing.attributes_count || !instancing.attributes[0].data)
+        return false;
+    const size_t count = instancing.attributes[0].data->count;
+    // Mesh::matrixIdx is a 16-bit index into the flattened scene graph.
+    if (!count || graph.size() > UINT16_MAX || count - 1 > UINT16_MAX - graph.size())
+        return false;
+
+    const cgltf_accessor* translation = nullptr;
+    const cgltf_accessor* rotation = nullptr;
+    const cgltf_accessor* scale = nullptr;
+    for (size_t i = 0; i < instancing.attributes_count; ++i)
+    {
+        const auto& attribute = instancing.attributes[i];
+        const auto* accessor = attribute.data;
+        if (!accessor || accessor->count != count)
+            return false;
+        const std::string_view semantic(attribute.name);
+        if (semantic == "ROTATION")
+        {
+            const bool packed = accessor->normalized && (accessor->component_type == cgltf_component_type_r_8 ||
+                accessor->component_type == cgltf_component_type_r_16);
+            if (accessor->type != cgltf_type_vec4 || (!packed && accessor->component_type != cgltf_component_type_r_32f))
+                return false;
+            rotation = accessor;
+        }
+        else if (semantic == "TRANSLATION" || semantic == "SCALE")
+        {
+            if (accessor->type != cgltf_type_vec3 || accessor->component_type != cgltf_component_type_r_32f)
+                return false;
+            if (semantic == "TRANSLATION")
+                translation = accessor;
+            else
+                scale = accessor;
+        }
+    }
+
+    if ((translation && !IsInstanceAccessorReadable(*translation)) ||
+        (rotation && !IsInstanceAccessorReadable(*rotation)) ||
+        (scale && !IsInstanceAccessorReadable(*scale)))
+        return false;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        float t[3]{}, r[4]{0, 0, 0, 1}, s[3]{1, 1, 1};
+        if ((translation && !cgltf_accessor_read_float(translation, i, t, 3)) ||
+            (rotation && !cgltf_accessor_read_float(rotation, i, r, 4)) ||
+            (scale && !cgltf_accessor_read_float(scale, i, s, 3)))
+            return false;
+        const auto index = static_cast<uint32_t>(graph.size());
+        GraphNode& child = graph.emplace_back();
+        child.matrixIdx = index;
+        child.hasSibling = i + 1 < count || source.children_count != 0;
+        child.rotation = Quaternion(XMQuaternionNormalize(XMVectorSet(r[0], r[1], r[2], r[3])));
+        child.scale = XMFLOAT3(s[0], s[1], s[2]);
+        child.xform = Matrix4(Matrix3(child.rotation) * Matrix3::MakeScale(child.scale), Vector3(t[0], t[1], t[2]));
+        requests.push_back({ source.mesh, index, worldXform * child.xform });
+    }
+    return true;
+}
+
+static bool WalkGraph(ModelData& modelData, const cgltf_node* curNode, const Matrix4& xform,
+    bool hasSibling, NodeMap& nodeMap, std::vector<MeshInstanceRequest>& meshRequests)
+{
+    auto& sceneGraph = modelData.m_SceneGraph;
+    constexpr uint32_t kMaxGraphMatrixIndex = (1u << 28) - 1;
+    if (sceneGraph.size() > kMaxGraphMatrixIndex)
+    {
+        Utility::Printf("Scene graph exceeds the 28-bit matrix index range\n");
+        return false;
+    }
+    const auto curPos = static_cast<uint32_t>(sceneGraph.size());
+    nodeMap[curNode] = curPos;
+    GraphNode& node = sceneGraph.emplace_back();
+    node.hasSibling = hasSibling;
+    node.hasChildren = curNode->children_count > 0 || curNode->has_mesh_gpu_instancing;
 	node.matrixIdx = curPos;
 
 	if (curNode->has_matrix) {
@@ -380,14 +474,22 @@ static uint32_t WalkGraph(
 	}
 
     const Matrix4 worldXform = xform * node.xform;
-	if (curNode->mesh) 
+    if (curNode->has_mesh_gpu_instancing)
+    {
+        if (!AppendMeshInstances(*curNode, worldXform, sceneGraph, meshRequests))
+        {
+            Utility::Printf("Invalid or oversized EXT_mesh_gpu_instancing batch on node %s\n", curNode->name ? curNode->name : "(unnamed)");
+            return false;
+        }
+    }
+	else if (curNode->mesh)
 	{
-		// Collect tasks for later parallel processing
-		MeshInstanceRequest req;
-		req.mesh = curNode->mesh;
-		req.nodeIndex = curPos;
-		req.worldXform = worldXform;
-		meshRequests.push_back(req);
+        if (curPos > UINT16_MAX)
+        {
+            Utility::Printf("Mesh node exceeds the 16-bit matrix index range\n");
+            return false;
+        }
+        meshRequests.push_back({curNode->mesh, curPos, worldXform});
 	}
 
 	if (curNode->camera) {
@@ -403,15 +505,12 @@ static uint32_t WalkGraph(
 		modelData.m_Cameras.push_back(cam);
 	}
 
-	uint32_t nextPos = curPos + 1;
 	for (size_t i = 0; i < curNode->children_count; ++i) {
-		const uint32_t childStartPos = nextPos;
-		nextPos = WalkGraph(modelData, data, sceneGraph, modelBSphere, modelBBox, curNode->children[i], nextPos, worldXform, streamCtx, nodeMap, meshCache, meshRequests);
-		if (i < curNode->children_count - 1)
-			sceneGraph[childStartPos].hasSibling = 1;
+        if (!WalkGraph(modelData, curNode->children[i], worldXform, i + 1 < curNode->children_count, nodeMap, meshRequests))
+            return false;
 	}
 
-	return nextPos;
+	return true;
 }
 
 inline void CompileTexture(const std::wstring& basePath, const std::string& fileName, uint8_t flags)
@@ -628,23 +727,13 @@ void BuildAnimations(ModelData& model, const glTF::GltfAsset& asset, const NodeM
     }
 }
 
-void BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const NodeMap& nodeMap)
+static bool BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const NodeMap& nodeMap)
 {
 	cgltf_data* data = asset.m_Data;
-	if (data->skins_count == 0)
-		return;
-
-	std::vector<std::pair<uint16_t, uint16_t>> skinMap;
-	skinMap.reserve(data->skins_count);
 
 	for (size_t i = 0; i < data->skins_count; ++i)
 	{
 		const cgltf_skin& skin = data->skins[i];
-		ASSERT(skin.joints_count == skin.inverse_bind_matrices->count);
-        // Record offset and joint count
-        uint16_t numJoints = (uint16_t)skin.joints_count;
-        uint16_t curOffset = (uint16_t)model.m_JointIndices.size();
-        skinMap.push_back(std::make_pair(curOffset, numJoints));
 
         // Append remapped joint indices
 		for (size_t j = 0; j < skin.joints_count; ++j)
@@ -653,7 +742,12 @@ void BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const NodeMap& n
 			auto it = nodeMap.find(joint);
 			if (it != nodeMap.end())
 			{
-				model.m_JointIndices.push_back((uint16_t)it->second);
+				if (it->second > UINT16_MAX)
+				{
+					Utility::Printf("Skin joint exceeds the 16-bit matrix index range\n");
+					return false;
+				}
+				model.m_JointIndices.push_back(static_cast<uint16_t>(it->second));
 			}
 			else
 			{
@@ -669,7 +763,7 @@ void BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const NodeMap& n
 			cgltf_accessor_unpack_floats(skin.inverse_bind_matrices, buffer.data(), buffer.size());
 
 			Matrix4* matBuffer = (Matrix4*)buffer.data();
-			for (uint16_t k = 0; k < numJoints; ++k)
+			for (size_t k = 0; k < skin.joints_count; ++k)
 			{
 				if (k < count)
 					model.m_JointIBMs.push_back(matBuffer[k]);
@@ -679,30 +773,23 @@ void BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const NodeMap& n
 		}
 		else 
 		{
-			model.m_JointIBMs.insert(model.m_JointIBMs.end(), numJoints, Matrix4(kIdentity));
+			model.m_JointIBMs.insert(model.m_JointIBMs.end(), skin.joints_count, Matrix4(kIdentity));
 		}
     }
 
-    // Assign skinned meshes the proper joint offset and count
-    //for (Mesh* mesh : model.m_Meshes)
-    //{
-    //    if (mesh->numJoints != 0)
-    //    {
-    //        std::pair<uint16_t, uint16_t> offsetAndCount = skinMap[mesh->startJoint];
-    //        mesh->startJoint = offsetAndCount.first;
-    //        mesh->numJoints = offsetAndCount.second;
-    //    }
-    //}
+    return true;
 }
 
 bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx)
 {
+	cgltf_data* data = asset.m_Data;
+    if (!data)
+        return false;
+
     BuildMaterials(model, asset);
 
-	cgltf_data* data = asset.m_Data;
-
     // Generate scene graph and meshes
-	model.m_SceneGraph.resize(data->nodes_count);
+	model.m_SceneGraph.reserve(data->nodes_count);
 
 	NodeMap nodeMap;
 	MeshCache meshCache;
@@ -720,21 +807,13 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 	meshRequests.reserve(data->nodes_count); // Reserve capacity estimate
 
 	// Traverse scene root nodes
-	uint32_t currentPos = 0;
-	if (scene->nodes_count > 0)
+	for (size_t i = 0; i < scene->nodes_count; ++i)
 	{
-		for (size_t i = 0; i < scene->nodes_count; ++i)
-		{
-			const uint32_t rootStartPos = currentPos;
-			uint32_t nextPos = WalkGraph(model, data, model.m_SceneGraph, model.m_BoundingSphere, model.m_BoundingBox, scene->nodes[i], currentPos, Matrix4(kIdentity), streamCtx, nodeMap, meshCache, meshRequests);
-			if (i < scene->nodes_count - 1)
-				model.m_SceneGraph[rootStartPos].hasSibling = 1;
-
-			currentPos = nextPos;
-		}
+        if (!WalkGraph(model, scene->nodes[i], Matrix4(kIdentity), i + 1 < scene->nodes_count, nodeMap, meshRequests))
+            return false;
 	}
-
-	model.m_SceneGraph.resize(currentPos);
+    if (!BuildSkins(model, asset, nodeMap))
+        return false;
 
 	// Compile geometry in parallel (heavy lifting)
 	if (!meshRequests.empty())
@@ -785,7 +864,6 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 		model.m_BoundingBox = modelBBox;
 	}
     BuildAnimations(model, asset, nodeMap);
-    BuildSkins(model, asset, nodeMap);
 
     return true;
 }

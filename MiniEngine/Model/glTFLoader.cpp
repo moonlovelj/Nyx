@@ -14,7 +14,7 @@ namespace
 	// Use memory-mapped file I/O to avoid heap allocation
 	cgltf_result CgltfReadFile(const struct cgltf_memory_options* memory_options, const struct cgltf_file_options* file_options, const char* path, cgltf_size* size, void** data)
 	{
-		memory_options;file_options;path;size;data;
+		memory_options;file_options;
 
 		std::wstring wpath = Utility::UTF8ToWideString(path);
 
@@ -26,6 +26,11 @@ namespace
 		{
 			CloseHandle(file);
 			return cgltf_result_io_error;
+		}
+		if (static_cast<uint64_t>(fileSize.QuadPart) < *size)
+		{
+			CloseHandle(file);
+			return cgltf_result_data_too_short;
 		}
 
 		HANDLE mapping = CreateFileMapping(file, NULL, PAGE_READONLY, 0, 0, NULL);
@@ -68,6 +73,7 @@ namespace glTF
 		result = cgltf_load_buffers(&options, m_Data, path.c_str());
 		if (result != cgltf_result_success)
 		{
+			Utility::Printf(L"Error: Could not load glTF buffers for %ls (cgltf result %d).\n", filePath.c_str(), result);
 			cgltf_free(m_Data);
 			m_Data = nullptr;
 			return;
@@ -124,16 +130,14 @@ namespace glTF
 				return false;
 			}
 
-			const size_t decodedSize =
-				static_cast<size_t>(compression.count) * static_cast<size_t>(compression.stride);
-			if (decodedSize != static_cast<size_t>(bufferView.size))
+			if (bufferView.size % compression.stride != 0 || bufferView.size / compression.stride != compression.count)
 			{
 				Utility::Printf("Error: EXT_meshopt_compression decoded size does not match bufferView size.\n");
 				return false;
 			}
 
 			std::vector<uint8_t>& decodedBuffer = m_DecodedBufferViews[bufferViewIndex];
-			decodedBuffer.resize(decodedSize);
+			decodedBuffer.resize(bufferView.size);
 
 			const unsigned char* source = static_cast<const unsigned char*>(compression.buffer->data) + compression.offset;
 			const size_t sourceSize = static_cast<size_t>(compression.size);

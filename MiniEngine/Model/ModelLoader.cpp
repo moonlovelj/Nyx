@@ -25,6 +25,7 @@
 #include "Util/CommandLineArg.h"
 #include "lz4.h"
 
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <unordered_map>
@@ -162,13 +163,15 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
     const std::wstring miniFileName = Utility::RemoveExtension(filePath) + L".mini";
     const std::wstring fileName = Utility::RemoveBasePath(filePath);
 
-    struct _stat64 sourceFileStat;
-    struct _stat64 miniFileStat;
+    std::error_code sourceError;
+    std::error_code cacheError;
+    const auto sourceTime = std::filesystem::last_write_time(filePath, sourceError);
+    const auto cacheTime = std::filesystem::last_write_time(miniFileName, cacheError);
     std::ifstream inFile;
     FileHeader header{};
 
-    bool sourceFileMissing = _wstat64(filePath.c_str(), &sourceFileStat) == -1;
-    bool miniFileMissing = _wstat64(miniFileName.c_str(), &miniFileStat) == -1;
+    const bool sourceFileMissing = bool(sourceError);
+    const bool miniFileMissing = bool(cacheError);
 
     if (sourceFileMissing)
         forceRebuild = false;
@@ -182,7 +185,7 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
     bool needBuild = forceRebuild;
 
     // Check if .mini file exists and it is newer than source file
-    if (miniFileMissing || !sourceFileMissing && sourceFileStat.st_mtime > miniFileStat.st_mtime)
+    if (miniFileMissing || (!sourceFileMissing && sourceTime > cacheTime))
         needBuild = true;
 
     // Check if it's an older version of .mini
