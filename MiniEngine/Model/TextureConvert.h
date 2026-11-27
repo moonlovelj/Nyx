@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 enum TexConversionFlags
 {
@@ -46,3 +47,23 @@ bool ConvertToDDS(
     const std::wstring& filePath,	// UTF8-encoded path to source file
     uint32_t Flags                  // flags ORed together
 );
+
+// Build or validate a single-texture .nyxvt container (textureId = 0) with a full BC7 mip chain
+// at the source image's original logical dimensions (including non-multiple-of-4 sizes).
+bool CompileTextureToNyxVt(
+    const std::wstring& originalFile,
+    const std::wstring& nyxvtFile,
+    uint32_t flags,
+    bool forceRebuild = false,
+    bool enableLz4 = true);
+
+// Build or validate a scene-wide .nyxvt container (one .nyxvt per .mini scene) containing all
+// referenced material textures at their original logical dimensions as BC7 mip chains.
+// Automatically rebuilds when missing, version-mismatched, or when any source file/flags changed.
+bool CompileSceneTexturesToNyxVt(
+    const std::wstring& nyxvtFile,
+    const std::wstring& basePath,
+    const std::vector<std::wstring>& textureNames,
+    const std::vector<uint8_t>& textureOptions,
+    bool forceRebuild = false,
+    bool enableLz4 = true);

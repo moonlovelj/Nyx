@@ -47,6 +47,7 @@ namespace Graphics
     bool IsDeviceIntel(ID3D12Device* pDevice);
 	bool IsShaderModelSupported(ID3D12Device* pDevice, D3D_SHADER_MODEL ShaderModel);
 	bool IsRootSignatureVersionSupported(ID3D12Device* pDevice, D3D_ROOT_SIGNATURE_VERSION Version);
+    bool QueryUnalignedBlockTexturesSupported(ID3D12Device* pDevice);
 
     extern ID3D12Device2* g_Device;
     extern CommandListManager g_CommandManager;
@@ -55,6 +56,7 @@ namespace Graphics
     extern D3D_FEATURE_LEVEL g_D3DFeatureLevel;
     extern bool g_bTypedUAVLoadSupport_R11G11B10_FLOAT;
     extern bool g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT;
+    extern bool g_bUnalignedBlockTexturesSupported;
 
     extern DescriptorAllocator g_DescriptorAllocator[];
     inline D3D12_CPU_DESCRIPTOR_HANDLE AllocateDescriptor( D3D12_DESCRIPTOR_HEAP_TYPE Type, UINT Count = 1 )

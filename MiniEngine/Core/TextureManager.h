@@ -22,6 +22,8 @@
 // A referenced-counted pointer to a Texture.  See methods below.
 class TextureRef;
 
+namespace Graphics { class NyxVtContainer; }
+
 //
 // Texture file loading system.
 //
@@ -41,6 +43,10 @@ namespace TextureManager
     // maxSize skips existing top mip levels; 0 preserves the original resolution.
     TextureRef LoadDDSFromFile( const std::wstring& filePath, eDefaultTexture fallback = kMagenta2D, bool sRGB = false, size_t maxSize = 0 );
     TextureRef LoadDDSFromFile( const std::string& filePath, eDefaultTexture fallback = kMagenta2D, bool sRGB = false, size_t maxSize = 0 );
+
+    // Non-VT resident load from a .nyxvt container (single-texture or scene-wide).
+    TextureRef LoadNyxVtTexture( const std::wstring& nyxvtPath, uint32_t textureId = 0, eDefaultTexture fallback = kMagenta2D, bool sRGB = false, size_t maxSize = 0 );
+    TextureRef LoadNyxVtTexture( const std::shared_ptr<Graphics::NyxVtContainer>& container, uint32_t textureId, eDefaultTexture fallback = kMagenta2D, bool sRGB = false, size_t maxSize = 0 );
 }
 
 // Forward declaration; private implementation

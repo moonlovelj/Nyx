@@ -43,11 +43,13 @@ D3D12_CPU_DESCRIPTOR_HANDLE GetSampler(uint32_t addressModes)
     return samplerDesc.CreateDescriptor();
 }
 
-std::vector<uint32_t> LoadMaterials(Model& model,
+static std::vector<uint32_t> LoadMaterialsInternal(Model& model,
     const std::vector<MaterialTextureData>& materialTextures,
     const std::vector<std::wstring>& textureNames,
     const std::vector<uint8_t>& textureOptions,
-    const std::wstring& basePath)
+    const std::wstring& basePath,
+    const std::wstring& nyxvtFilePath,
+    bool forceRebuildTextures)
 {
     //static_assert((_alignof(MaterialConstants) & 255) == 0, "CBVs need 256 byte alignment");
 
@@ -62,10 +64,41 @@ std::vector<uint32_t> LoadMaterials(Model& model,
     Utility::Printf("Model texture maximum dimension: %u (0 = original).\n", maxTextureSize);
     const uint32_t numTextures = (uint32_t)textureNames.size();
     model.textures.resize(numTextures);
+    model.m_VtContainer.reset();
+
+    if (!nyxvtFilePath.empty() && numTextures > 0)
+    {
+        if (CompileSceneTexturesToNyxVt(nyxvtFilePath, basePath, textureNames, textureOptions, forceRebuildTextures))
+        {
+            auto vtContainer = std::make_shared<Graphics::NyxVtContainer>();
+            std::string openError;
+            if (vtContainer->Open(nyxvtFilePath, &openError) == Graphics::NyxVtOpenStatus::Ok)
+            {
+                model.m_VtContainer = std::move(vtContainer);
+            }
+            else
+            {
+                Utility::Printf("Warning: Failed to open scene .nyxvt %ws (%s); falling back to DDS.\n",
+                    nyxvtFilePath.c_str(), openError.c_str());
+            }
+        }
+    }
+
     for (size_t ti = 0; ti < numTextures; ++ti)
     {
         if (textureOptions[ti] == 0xFF)
             continue; // Image is not referenced by any material.
+
+        if (model.m_VtContainer != nullptr)
+        {
+            Graphics::NyxVtTextureDesc vtDesc;
+            if (model.m_VtContainer->GetTextureDesc(static_cast<uint32_t>(ti), vtDesc) && vtDesc.IsValid())
+            {
+                model.textures[ti] = TextureManager::LoadNyxVtTexture(
+                    model.m_VtContainer, static_cast<uint32_t>(ti), kMagenta2D, false, maxTextureSize);
+                continue;
+            }
+        }
 
         std::wstring originalFile = basePath + textureNames[ti];
         // Older .mini caches predate BC7 defaults; upgrade without rebuilding geometry.
@@ -148,6 +181,15 @@ std::vector<uint32_t> LoadMaterials(Model& model,
 	//}
 
     return tableOffsets;
+}
+
+std::vector<uint32_t> LoadMaterials(Model& model,
+    const std::vector<MaterialTextureData>& materialTextures,
+    const std::vector<std::wstring>& textureNames,
+    const std::vector<uint8_t>& textureOptions,
+    const std::wstring& basePath)
+{
+    return LoadMaterialsInternal(model, materialTextures, textureNames, textureOptions, basePath, L"", false);
 }
 
 std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool forceRebuild)
@@ -268,6 +310,7 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
     std::shared_ptr<Model> model(new Model);
 
 	model->m_StreamingFilePath = miniFileName;
+	model->m_NyxVtFilePath = Utility::RemoveExtension(miniFileName) + L".nyxvt";
     model->m_RootPageCount = header.rootPageCount;
 	model->m_GeometryBlobOffsetInFile = header.geometryBlobOffset;
 	model->m_GeometryUncompressedSize = header.geometryUncompressedSize;
@@ -439,7 +482,8 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
     for (const auto& material : materialTextures)
         for (uint16_t texture : material.stringIdx)
             if (texture != 0xffff && texture >= header.numTextures) return invalid("invalid material texture reference");
-    std::vector<uint32_t> tableOffsets = LoadMaterials(*model, materialTextures, textureNames, textureOptions, basePath);
+    std::vector<uint32_t> tableOffsets = LoadMaterialsInternal(
+        *model, materialTextures, textureNames, textureOptions, basePath, model->m_NyxVtFilePath, forceRebuild);
     if (header.numMaterials > 0)
     {
         MaterialConstants* materialCBV = (MaterialConstants*)materialConstants.Map();

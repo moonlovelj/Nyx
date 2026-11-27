@@ -33,8 +33,9 @@
 *.dds
 *.DDS
 
-# Generated geometry caches.
+# Generated geometry and texture caches.
 *.mini
+*.nyxvt
 *.nvsngeo
 _nvsngeocache/
 

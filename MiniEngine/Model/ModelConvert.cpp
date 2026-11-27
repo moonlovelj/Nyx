@@ -633,7 +633,6 @@ void BuildMaterials(ModelData& model, const glTF::GltfAsset& asset)
 		if (it != textureOptions.end())
 		{
 			model.m_TextureOptions.push_back(it->second);
-			CompileTextureOnDemand(asset.m_BasePath + Utility::UTF8ToWideString(it->first), it->second);
 		}
 		else
 		{

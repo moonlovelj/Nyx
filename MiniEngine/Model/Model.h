@@ -20,6 +20,7 @@
 #include "../Core/CommandContext.h"
 #include "../Core/UploadBuffer.h"
 #include "../Core/TextureManager.h"
+#include "../Core/NyxVtContainer.h"
 #include "../Core/Math/BoundingBox.h"
 #include "../Core/Math/BoundingSphere.h"
 #include "MeshletStructs.h"
@@ -177,6 +178,8 @@ public:
 
 	// Used for streaming
 	std::wstring m_StreamingFilePath;
+	std::wstring m_NyxVtFilePath;
+	std::shared_ptr<Graphics::NyxVtContainer> m_VtContainer;
 	uint64_t m_GeometryBlobOffsetInFile = 0;
 	uint64_t m_GeometryUncompressedSize = 0;
 	uint32_t m_GeometryCompressionType = 0;

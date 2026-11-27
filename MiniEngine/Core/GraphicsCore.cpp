@@ -50,6 +50,7 @@ namespace Graphics
 
     bool g_bTypedUAVLoadSupport_R11G11B10_FLOAT = false;
     bool g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT = false;
+    bool g_bUnalignedBlockTexturesSupported = false;
 
     ID3D12Device2* g_Device = nullptr;
     static ComPtr<IDXGIAdapter3> s_MemoryAdapter;
@@ -174,6 +175,18 @@ namespace Graphics
     {
 		D3D12_FEATURE_DATA_ROOT_SIGNATURE RootSignatureVersion = { Version };
         return !FAILED(pDevice->CheckFeatureSupport(D3D12_FEATURE_ROOT_SIGNATURE, &RootSignatureVersion, sizeof(RootSignatureVersion)));
+    }
+
+    bool QueryUnalignedBlockTexturesSupported(ID3D12Device* pDevice)
+    {
+        if (pDevice == nullptr)
+            return false;
+
+        D3D12_FEATURE_DATA_D3D12_OPTIONS8 options8 = {};
+        if (FAILED(pDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, &options8, sizeof(options8))))
+            return false;
+
+        return options8.UnalignedBlockTexturesSupported != FALSE;
     }
 
 	// Check adapter support for DirectX Raytracing.
@@ -423,6 +436,9 @@ void Graphics::Initialize(bool RequireDXRSupport)
             }
         }
     }
+
+    g_bUnalignedBlockTexturesSupported = QueryUnalignedBlockTexturesSupported(g_Device);
+    Utility::Printf("D3D12 UnalignedBlockTexturesSupported: %s\n", g_bUnalignedBlockTexturesSupported ? "true" : "false");
 
     g_CommandManager.Create(g_Device);
 

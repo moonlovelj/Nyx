@@ -540,6 +540,10 @@
     <ClCompile Include="Math\Frustum.cpp" />
     <ClCompile Include="Math\Random.cpp" />
     <ClCompile Include="MotionBlur.cpp" />
+    <ClCompile Include="NyxVtContainer.cpp" />
+    <ClCompile Include="NyxVtLoader.cpp" />
+    <ClCompile Include="..\ThirdParty\lz4\lz4.c" />
+    <ClCompile Include="..\ThirdParty\lz4\xxhash.c" />
     <ClCompile Include="ParticleEffect.cpp" />
     <ClCompile Include="ParticleEffectManager.cpp" />
     <ClCompile Include="ParticleEmissionProperties.cpp" />
@@ -625,6 +629,8 @@
     <ClInclude Include="Math\Transform.h" />
     <ClInclude Include="Math\Vector.h" />
     <ClInclude Include="MotionBlur.h" />
+    <ClInclude Include="NyxVtContainer.h" />
+    <ClInclude Include="NyxVtLoader.h" />
     <ClInclude Include="ParticleEffect.h" />
     <ClInclude Include="ParticleEffectManager.h" />
     <ClInclude Include="ParticleEffectProperties.h" />

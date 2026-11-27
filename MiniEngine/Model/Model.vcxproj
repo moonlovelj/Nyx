@@ -161,7 +161,6 @@
     <ClCompile Include="IndexOptimizePostTransform.cpp" />
     <ClCompile Include="InstanceResourceManager.cpp" />
     <ClCompile Include="LightManager.cpp" />
-    <ClCompile Include="..\ThirdParty\lz4\lz4.c" />
     <ClCompile Include="MeshConvert.cpp" />
     <ClCompile Include="MeshletBuilder.cpp" />
     <ClCompile Include="Model.cpp" />

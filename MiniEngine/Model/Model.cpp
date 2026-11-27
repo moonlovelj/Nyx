@@ -32,6 +32,8 @@ void Model::Destroy()
     m_NumNodes = 0;
     m_NumMeshes = 0;
     m_SceneGraph = nullptr;
+    m_VtContainer.reset();
+    m_NyxVtFilePath.clear();
 }
 
 uint32_t Model::GetNumTotalDraws() const

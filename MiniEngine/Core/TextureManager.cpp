@@ -14,6 +14,8 @@
 #include "pch.h"
 #include "TextureManager.h"
 #include "DDSTextureLoader.h"
+#include "NyxVtContainer.h"
+#include "NyxVtLoader.h"
 #include "Texture.h"
 #include "Utility.h"
 #include "FileUtility.h"
@@ -42,6 +44,7 @@ public:
 
     void WaitForLoad(void) const;
     void CreateFromMemory(ByteArray memory, eDefaultTexture fallback, bool sRGB, size_t maxSize);
+    void CreateFromNyxVt(const NyxVtContainer* container, uint32_t textureId, eDefaultTexture fallback, bool sRGB, size_t maxSize);
 
 private:
 
@@ -109,6 +112,50 @@ namespace TextureManager
         return tex;
     }
 
+    ManagedTexture* FindOrLoadNyxVtTexture(
+        const std::shared_ptr<NyxVtContainer>& container,
+        const wstring& containerPath,
+        uint32_t textureId,
+        eDefaultTexture fallback,
+        bool forceSRGB,
+        size_t maxSize)
+    {
+        ManagedTexture* tex = nullptr;
+        {
+            lock_guard<mutex> Guard(s_Mutex);
+
+            wstring key = containerPath + L"#nyxvt_" + std::to_wstring(textureId);
+            if (forceSRGB)
+                key += L"_sRGB";
+            if (maxSize != 0)
+                key += L"_maxSize_" + std::to_wstring(maxSize);
+
+            auto iter = s_TextureCache.find(key);
+            if (iter != s_TextureCache.end())
+            {
+                tex = iter->second.get();
+                tex->WaitForLoad();
+                return tex;
+            }
+            else
+            {
+                tex = new ManagedTexture(key);
+                s_TextureCache[key].reset(tex);
+            }
+        }
+
+        std::shared_ptr<NyxVtContainer> activeContainer = container;
+        if (activeContainer == nullptr)
+        {
+            activeContainer = std::make_shared<NyxVtContainer>();
+            if (activeContainer->Open(s_RootPath + containerPath) != NyxVtOpenStatus::Ok)
+                activeContainer.reset();
+        }
+
+        tex->CreateFromNyxVt(activeContainer.get(), textureId, fallback, forceSRGB, maxSize);
+        return tex;
+    }
+
     void DestroyTexture(const wstring& key)
     {
         lock_guard<mutex> Guard(s_Mutex);
@@ -149,6 +196,48 @@ void ManagedTexture::CreateFromMemory(ByteArray ba, eDefaultTexture fallback, bo
         }
         else
         {
+            g_Device->CopyDescriptorsSimple(1, m_hCpuDescriptorHandle, GetDefaultTexture(fallback),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+
+    m_IsLoading = false;
+}
+
+void ManagedTexture::CreateFromNyxVt(
+    const NyxVtContainer* container,
+    uint32_t textureId,
+    eDefaultTexture fallback,
+    bool forceSRGB,
+    size_t maxSize)
+{
+    if (container == nullptr || !container->IsOpen())
+    {
+        m_hCpuDescriptorHandle = GetDefaultTexture(fallback);
+    }
+    else
+    {
+        m_hCpuDescriptorHandle = AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        NyxVtLoadOptions options;
+        options.MaxSize = maxSize;
+        options.ForceSRGB = forceSRGB;
+
+        std::string loadError;
+        if (SUCCEEDED(CreateResidentTextureFromNyxVt(
+            g_Device, *container, textureId, options, m_pResource.GetAddressOf(), m_hCpuDescriptorHandle, nullptr, &loadError)))
+        {
+            m_UsageState = D3D12_RESOURCE_STATE_GENERIC_READ;
+            m_IsValid = true;
+            D3D12_RESOURCE_DESC desc = GetResource()->GetDesc();
+            m_Width = (uint32_t)desc.Width;
+            m_Height = desc.Height;
+            m_Depth = desc.DepthOrArraySize;
+        }
+        else
+        {
+            if (!loadError.empty())
+                Utility::Printf("Failed to load .nyxvt texture %u: %s\n", textureId, loadError.c_str());
             g_Device->CopyDescriptorsSimple(1, m_hCpuDescriptorHandle, GetDefaultTexture(fallback),
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
@@ -249,4 +338,15 @@ TextureRef TextureManager::LoadDDSFromFile( const wstring& filePath, eDefaultTex
 TextureRef TextureManager::LoadDDSFromFile( const string& filePath, eDefaultTexture fallback, bool forceSRGB, size_t maxSize )
 {
     return LoadDDSFromFile(Utility::UTF8ToWideString(filePath), fallback, forceSRGB, maxSize);
+}
+
+TextureRef TextureManager::LoadNyxVtTexture( const wstring& nyxvtPath, uint32_t textureId, eDefaultTexture fallback, bool forceSRGB, size_t maxSize )
+{
+    return FindOrLoadNyxVtTexture(nullptr, nyxvtPath, textureId, fallback, forceSRGB, maxSize);
+}
+
+TextureRef TextureManager::LoadNyxVtTexture( const std::shared_ptr<NyxVtContainer>& container, uint32_t textureId, eDefaultTexture fallback, bool forceSRGB, size_t maxSize )
+{
+    const wstring containerPath = container ? container->GetFilePath() : L"";
+    return FindOrLoadNyxVtTexture(container, containerPath, textureId, fallback, forceSRGB, maxSize);
 }
