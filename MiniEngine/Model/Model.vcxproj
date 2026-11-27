@@ -117,6 +117,8 @@
     <ClInclude Include="InstanceResourceManager.h" />
     <ClInclude Include="json.hpp" />
     <ClInclude Include="LightManager.h" />
+    <ClInclude Include="MaterialBindingShared.h" />
+    <ClInclude Include="MaterialBindingTable.h" />
     <ClInclude Include="MeshConvert.h" />
     <ClInclude Include="MeshletBuilder.h" />
     <ClInclude Include="MeshletStructs.h" />
@@ -161,6 +163,7 @@
     <ClCompile Include="IndexOptimizePostTransform.cpp" />
     <ClCompile Include="InstanceResourceManager.cpp" />
     <ClCompile Include="LightManager.cpp" />
+    <ClCompile Include="MaterialBindingTable.cpp" />
     <ClCompile Include="MeshConvert.cpp" />
     <ClCompile Include="MeshletBuilder.cpp" />
     <ClCompile Include="Model.cpp" />

@@ -15,6 +15,7 @@
 #include "Model.h"
 #include "TextureManager.h"
 #include "ConstantBuffers.h"
+#include "ModelLoader.h"
 #include "IBL.h"
 #include "LightManager.h"
 #include "../Core/RootSignature.h"
@@ -614,6 +615,7 @@ void Renderer::Shutdown(void)
     s_RadianceCubeMap = nullptr;
     s_IrradianceCubeMap = nullptr;
     TextureManager::Shutdown();
+    ResetMaterialBindingDescriptorCaches();
     s_FreeGeometryDescriptors.clear();
     s_TextureHeap.Destroy();
     s_SamplerHeap.Destroy();

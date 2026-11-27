@@ -73,7 +73,8 @@ static DXGI_FORMAT AccessorFormat(const Accessor& accessor)
 void OptimizeMesh(Renderer::Primitive& outPrim, 
     const cgltf_data* data,
     const cgltf_primitive& inPrim, 
-    const Math::Matrix4& localToObject)
+    const Math::Matrix4& localToObject,
+    uint16_t defaultMaterialIdx)
 {
 	// Get Position attribute accessor
 	const cgltf_accessor* posAcc = nullptr;
@@ -100,9 +101,16 @@ void OptimizeMesh(Renderer::Primitive& outPrim,
 	outPrim.index32 = 1;
 
 	if (inPrim.material)
-		outPrim.materialIdx = (uint16_t)cgltf_material_index(data, inPrim.material);
+	{
+		const size_t matIndex = cgltf_material_index(data, inPrim.material);
+		ASSERT(matIndex < 0x8000, "Only 15-bit material indices allowed");
+		outPrim.materialIdx = static_cast<uint16_t>(matIndex);
+	}
 	else
-		outPrim.materialIdx = 0x7FFF;
+	{
+		ASSERT(defaultMaterialIdx < 0x8000, "Only 15-bit material indices allowed");
+		outPrim.materialIdx = defaultMaterialIdx;
+	}
 
 	const uint8_t* indices = outPrim.IB->data();
 

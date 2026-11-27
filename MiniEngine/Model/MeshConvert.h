@@ -49,4 +49,4 @@ namespace Renderer
 }
 
 //void OptimizeMesh( Renderer::Primitive& outPrim, const glTF::Primitive& inPrim, const Math::Matrix4& localToObject );
-void OptimizeMesh(Renderer::Primitive& outPrim, const cgltf_data* data, const cgltf_primitive& inPrim, const Math::Matrix4& localToObject);
+void OptimizeMesh(Renderer::Primitive& outPrim, const cgltf_data* data, const cgltf_primitive& inPrim, const Math::Matrix4& localToObject, uint16_t defaultMaterialIdx = 0);

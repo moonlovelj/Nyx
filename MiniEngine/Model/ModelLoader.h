@@ -16,6 +16,7 @@
 #include "Model.h"
 #include "Animation.h"
 #include "ConstantBuffers.h"
+#include "MaterialBindingShared.h"
 #include "../Core/Math/BoundingSphere.h"
 #include "../Core/Math/BoundingBox.h"
 #include "glTFLoader.h"
@@ -27,7 +28,7 @@
 
 namespace glTF { class Asset; struct Mesh; }
 
-#define CURRENT_MINI_FILE_VERSION 31
+#define CURRENT_MINI_FILE_VERSION 32
 
 namespace Renderer
 {
@@ -61,46 +62,20 @@ namespace Renderer
 		}
 	};
 
-    // Unaligned mirror of MaterialConstants
-    struct MaterialConstantData
+    // Serialized per-binding record stored in .mini.
+    // Runtime descriptor indices (SRV, Sampler, Feedback, MinMip) are resolved at load time.
+    struct MaterialTextureBindingData
     {
-        float baseColorFactor[4]; // default=[1,1,1,1]
-        float emissiveFactor[3]; // default=[0,0,0]
-        float normalTextureScale; // default=1
-        float metallicFactor; // default=1
-        float roughnessFactor; // default=1
-		union
-		{
-			uint32_t flags;
-			struct
-			{
-				// UV0 or UV1 for each texture
-				uint32_t baseColorUV : 1;
-				uint32_t metallicRoughnessUV : 1;
-				uint32_t occlusionUV : 1;
-				uint32_t emissiveUV : 1;
-				uint32_t normalUV : 1;
-
-				// Three special modes
-				uint32_t twoSided : 1;
-				uint32_t alphaTest : 1;
-				uint32_t alphaBlend : 1;
-
-				uint32_t _pad : 8;
-
-				uint32_t alphaRef : 16; // half float
-			};
-		};
-		uint32_t TextureStartIndex;
-		uint32_t SamplerStartIndex;
+        uint32_t Usage;                    // MATERIAL_TEXTURE_USAGE_*
+        uint32_t TextureId;                // Scene texture index or MATERIAL_INVALID_TEXTURE_ID
+        uint16_t AddressU;                 // D3D12_TEXTURE_ADDRESS_MODE
+        uint16_t AddressV;                 // D3D12_TEXTURE_ADDRESS_MODE
+        uint32_t UvSet;                    // UV channel index (0 = UV0, 1 = UV1, ...)
+        uint32_t Flags;                    // MATERIAL_BINDING_FLAG_*
+        float UvTransform0[4];             // xy = row0 (m00, m01), zw = row1 (m10, m11); identity = (1, 0, 0, 1)
+        float UvOffsetAndReserved[4];      // xy = offset (tx, ty), zw = reserved (0, 0)
     };
-
-    // Used at load time to construct descriptor tables
-    struct MaterialTextureData
-    {
-        uint16_t stringIdx[kNumTextures];
-        uint32_t addressModes;
-    };
+    static_assert(sizeof(MaterialTextureBindingData) == 52);
 
     // All of the information that needs to be written to a .mini data file
     struct ModelData
@@ -123,8 +98,8 @@ namespace Renderer
         std::vector<AnimationSet> m_Animations;
         std::vector<uint16_t> m_JointIndices;
         std::vector<Matrix4> m_JointIBMs;
-        std::vector<MaterialTextureData> m_MaterialTextures;
-        std::vector<MaterialConstantData> m_MaterialConstants;
+        std::vector<MaterialConstants> m_MaterialConstants;
+        std::vector<MaterialTextureBindingData> m_MaterialTextureBindings;
         std::vector<Mesh*> m_Meshes;
         std::vector<GraphNode> m_SceneGraph;
         std::vector<std::string> m_TextureNames;
@@ -153,6 +128,7 @@ namespace Renderer
         uint32_t pageSizeInBytes;
         uint32_t rootPageCount;
 
+        uint32_t numMaterialBindings;
         uint32_t stringTableSize;
         uint32_t keyFrameDataSize;      // Animation data
         uint32_t numAnimationCurves;
@@ -162,12 +138,14 @@ namespace Renderer
         float    boundingSphere[4];
         float    minPos[3];
         float    maxPos[3];
+        uint32_t reserved;
     };
 
-    static_assert(sizeof(FileHeader) == 136);
+    static_assert(sizeof(FileHeader) == 144);
     static_assert(offsetof(FileHeader, pageSizeInBytes) == 64);
     static_assert(offsetof(FileHeader, rootPageCount) == 68);
-    static_assert(offsetof(FileHeader, stringTableSize) == 72);
+    static_assert(offsetof(FileHeader, numMaterialBindings) == 72);
+    static_assert(offsetof(FileHeader, stringTableSize) == 76);
 
     bool FinalizeGeometryPacking(ModelData& data, GlobalStreamingContext& streamCtx);
 
@@ -186,4 +164,5 @@ namespace Renderer
     bool SaveModel( const std::wstring& filePath, const ModelData& model, GlobalStreamingContext& streamCtx);
     
     std::shared_ptr<Model> LoadModel( const std::wstring& filePath, bool forceRebuild = false );
+    void ResetMaterialBindingDescriptorCaches();
 }

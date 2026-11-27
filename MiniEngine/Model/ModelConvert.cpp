@@ -15,6 +15,7 @@
 //
 
 #include "ModelLoader.h"
+#include "MaterialBindingTable.h"
 #include "GeometryPageLayout.h"
 #include "Renderer.h"
 #include "glTFLoader.h"
@@ -103,6 +104,7 @@ static void ParallelCompileMeshes(
 	MeshCache& meshCache,
 	const cgltf_data* data,
 	const std::vector<MeshInstanceRequest>& requests,
+	uint16_t defaultMaterialIdx,
 	GlobalStreamingContext& streamCtx
 )
 {
@@ -164,7 +166,7 @@ static void ParallelCompileMeshes(
 		// Optimization and bounds calculation
 		for (uint32_t p = 0; p < primitives.size(); ++p)
 		{
-			OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform);
+			OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform, defaultMaterialIdx);
 			sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
 			bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
 		}
@@ -520,22 +522,40 @@ inline void CompileTexture(const std::wstring& basePath, const std::string& file
 
 namespace
 {
-    uint32_t GetTextureAddressModes(const cgltf_texture* texture)
+    uint16_t ConvertAddressMode(cgltf_wrap_mode mode)
     {
-        const auto convertAddressMode = [](cgltf_wrap_mode mode) -> uint32_t
+        switch (mode)
         {
-            switch (mode)
-            {
-            case cgltf_wrap_mode_clamp_to_edge: return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            case cgltf_wrap_mode_mirrored_repeat: return D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
-            default: return D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            }
-        };
+        case cgltf_wrap_mode_clamp_to_edge: return static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        case cgltf_wrap_mode_mirrored_repeat: return static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_MIRROR);
+        default: return static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+        }
+    }
 
+    void GetTextureAddressModes(const cgltf_texture* texture, uint16_t& outAddressU, uint16_t& outAddressV)
+    {
         const cgltf_sampler* sampler = texture ? texture->sampler : nullptr;
-        const uint32_t addressU = convertAddressMode(sampler ? sampler->wrap_s : cgltf_wrap_mode_repeat);
-        const uint32_t addressV = convertAddressMode(sampler ? sampler->wrap_t : cgltf_wrap_mode_repeat);
-        return addressU | (addressV << 2u);
+        outAddressU = ConvertAddressMode(sampler ? sampler->wrap_s : cgltf_wrap_mode_repeat);
+        outAddressV = ConvertAddressMode(sampler ? sampler->wrap_t : cgltf_wrap_mode_repeat);
+    }
+
+    MaterialConstants MakeDefaultGltfMaterialConstants()
+    {
+        MaterialConstants matConst = {};
+        matConst.baseColorFactor[0] = 1.0f;
+        matConst.baseColorFactor[1] = 1.0f;
+        matConst.baseColorFactor[2] = 1.0f;
+        matConst.baseColorFactor[3] = 1.0f;
+        matConst.emissiveFactor[0] = 0.0f;
+        matConst.emissiveFactor[1] = 0.0f;
+        matConst.emissiveFactor[2] = 0.0f;
+        matConst.normalTextureScale = 1.0f;
+        matConst.metallicFactor = 1.0f;
+        matConst.roughnessFactor = 1.0f;
+        matConst.flags = 0;
+        matConst.TextureBindingStartIndex = 0;
+        matConst.TextureBindingCount = 0;
+        return matConst;
     }
 }
 
@@ -555,24 +575,16 @@ void BuildMaterials(ModelData& model, const glTF::GltfAsset& asset)
 
 	std::map<std::string, uint8_t> textureOptions;
 	model.m_MaterialConstants.resize(data->materials_count);
-	model.m_MaterialTextures.resize(data->materials_count);
+	model.m_MaterialTextureBindings.clear();
+	model.m_MaterialTextureBindings.reserve(data->materials_count * MATERIAL_TEXTURE_USAGE_CORE_COUNT);
 
 	for (size_t i = 0; i < data->materials_count; ++i)
 	{
 		const cgltf_material& srcMat = data->materials[i];
-		MaterialConstantData& matConst = model.m_MaterialConstants[i];
-		MaterialTextureData& matTex = model.m_MaterialTextures[i];
-
-		// Initialize defaults
-		matConst.baseColorFactor[0] = 1.0f;
-		matConst.baseColorFactor[1] = 1.0f;
-		matConst.baseColorFactor[2] = 1.0f;
-		matConst.baseColorFactor[3] = 1.0f;
-		matConst.metallicFactor = 1.0f;
-		matConst.roughnessFactor = 1.0f;
+		MaterialConstants& matConst = model.m_MaterialConstants[i];
+		matConst = MakeDefaultGltfMaterialConstants();
 		memcpy(matConst.emissiveFactor, srcMat.emissive_factor, sizeof(matConst.emissiveFactor));
 		matConst.normalTextureScale = srcMat.normal_texture.texture ? srcMat.normal_texture.scale : 1.0f;
-		matConst.flags = 0;
 
 		// PBR parameter mapping
 		const auto& pbr = srcMat.pbr_metallic_roughness;
@@ -589,42 +601,79 @@ void BuildMaterials(ModelData& model, const glTF::GltfAsset& asset)
 		if (matConst.alphaTest)
 			matConst.alphaRef = F32ToF16(srcMat.alpha_cutoff);
 
-		// Keep the texture slots in glTF::Material::eMaterialTexture order.
-		const cgltf_texture_view* textureViews[kNumTextures] = {
-			&pbr.base_color_texture,
-			&pbr.metallic_roughness_texture,
-			&srcMat.occlusion_texture,
-			&srcMat.emissive_texture,
-			&srcMat.normal_texture,
-			&srcMat.specular.specular_texture,
-			&srcMat.specular.specular_color_texture
+		struct GltfTextureBindingSource
+		{
+			uint32_t Usage;
+			const cgltf_texture_view* View;
+			bool AlwaysEmit;
+			bool IsSrgb;
 		};
 
-		matTex.addressModes = 0;
-		for (uint32_t slot = 0; slot < kNumTextures; ++slot)
+		const GltfTextureBindingSource sources[] = {
+			{ MATERIAL_TEXTURE_USAGE_BASE_COLOR,         &pbr.base_color_texture,               true,  true  },
+			{ MATERIAL_TEXTURE_USAGE_METALLIC_ROUGHNESS, &pbr.metallic_roughness_texture,       true,  false },
+			{ MATERIAL_TEXTURE_USAGE_OCCLUSION,          &srcMat.occlusion_texture,             true,  false },
+			{ MATERIAL_TEXTURE_USAGE_EMISSIVE,           &srcMat.emissive_texture,              true,  true  },
+			{ MATERIAL_TEXTURE_USAGE_NORMAL,             &srcMat.normal_texture,                true,  false },
+			{ MATERIAL_TEXTURE_USAGE_SPECULAR,           &srcMat.specular.specular_texture,     false, false },
+			{ MATERIAL_TEXTURE_USAGE_SPECULAR_COLOR,     &srcMat.specular.specular_color_texture, false, true },
+		};
+
+		const uint32_t bindingStartIndex = static_cast<uint32_t>(model.m_MaterialTextureBindings.size());
+		for (const GltfTextureBindingSource& src : sources)
 		{
-			const cgltf_texture_view& textureView = *textureViews[slot];
+			const cgltf_texture_view& textureView = *src.View;
 			const cgltf_texture* texture = textureView.texture;
-			matTex.stringIdx[slot] = 0xFFFF;
-			matTex.addressModes |= GetTextureAddressModes(texture) << (slot * 4u);
-			if (texture == nullptr)
+			const bool hasTexture = (texture != nullptr && texture->image != nullptr);
+			if (!src.AlwaysEmit && !hasTexture)
 				continue;
 
-			ASSERT(textureView.texcoord >= 0 && textureView.texcoord <= 1,
-				"Material %zu, texture slot %u: only TEXCOORD_0 and TEXCOORD_1 are supported (got %d).",
-				i, slot, textureView.texcoord);
+			uint16_t addressU = static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+			uint16_t addressV = static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+			GetTextureAddressModes(texture, addressU, addressV);
 
-			matTex.stringIdx[slot] = static_cast<uint16_t>(cgltf_image_index(data, texture->image));
-			const bool srgb = slot == kBaseColor || slot == kEmissive || slot == kSpecularColor;
-			textureOptions[model.m_TextureNames[matTex.stringIdx[slot]]] =
-				TextureOptions(srgb, srcMat.alpha_mode != cgltf_alpha_mode_opaque);
+			cgltf_int uvCoord = textureView.texcoord;
+			if (textureView.has_transform && textureView.transform.has_texcoord)
+				uvCoord = textureView.transform.texcoord;
+
+			uint32_t textureId = MATERIAL_INVALID_TEXTURE_ID;
+			uint32_t bindingFlags = MATERIAL_BINDING_FLAG_DEFAULT_TEXTURE;
+			if (hasTexture)
+			{
+				ASSERT(uvCoord >= 0 && uvCoord <= 1,
+					"Material %zu, texture usage %u: only TEXCOORD_0 and TEXCOORD_1 are supported (got %d).",
+					i, src.Usage, uvCoord);
+
+				textureId = static_cast<uint32_t>(cgltf_image_index(data, texture->image));
+				bindingFlags = MATERIAL_BINDING_FLAG_NONE;
+				textureOptions[model.m_TextureNames[textureId]] =
+					TextureOptions(src.IsSrgb, srcMat.alpha_mode != cgltf_alpha_mode_opaque);
+			}
+
+			MaterialTextureBindingData binding = MakeMaterialTextureBindingData(
+				src.Usage,
+				textureId,
+				addressU,
+				addressV,
+				uvCoord > 0 ? static_cast<uint32_t>(uvCoord) : 0u,
+				bindingFlags);
+
+			if (textureView.has_transform)
+			{
+				SetMaterialBindingUvTransform(
+					binding,
+					textureView.transform.offset[0],
+					textureView.transform.offset[1],
+					textureView.transform.scale[0],
+					textureView.transform.scale[1],
+					textureView.transform.rotation);
+			}
+
+			model.m_MaterialTextureBindings.push_back(binding);
 		}
 
-		matConst.baseColorUV = static_cast<uint32_t>(pbr.base_color_texture.texcoord);
-		matConst.metallicRoughnessUV = static_cast<uint32_t>(pbr.metallic_roughness_texture.texcoord);
-		matConst.normalUV = static_cast<uint32_t>(srcMat.normal_texture.texcoord);
-		matConst.emissiveUV = static_cast<uint32_t>(srcMat.emissive_texture.texcoord);
-		matConst.occlusionUV = static_cast<uint32_t>(srcMat.occlusion_texture.texcoord);
+		matConst.TextureBindingStartIndex = bindingStartIndex;
+		matConst.TextureBindingCount = static_cast<uint32_t>(model.m_MaterialTextureBindings.size()) - bindingStartIndex;
 	}
 
 	for (size_t i = 0; i < model.m_TextureNames.size(); ++i)
@@ -814,10 +863,39 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
     if (!BuildSkins(model, asset, nodeMap))
         return false;
 
+	uint16_t defaultMaterialIdx = 0;
+	bool hasPrimitiveWithoutMaterial = false;
+	for (const auto& req : meshRequests)
+	{
+		if (!req.mesh)
+			continue;
+		for (size_t p = 0; p < req.mesh->primitives_count; ++p)
+		{
+			if (req.mesh->primitives[p].material == nullptr)
+			{
+				hasPrimitiveWithoutMaterial = true;
+				break;
+			}
+		}
+		if (hasPrimitiveWithoutMaterial)
+			break;
+	}
+
+	if (hasPrimitiveWithoutMaterial)
+	{
+		if (model.m_MaterialConstants.size() >= 0x8000)
+		{
+			Utility::Printf("Error: Cannot append default glTF material; material count exceeds 15-bit index limit.\n");
+			return false;
+		}
+		defaultMaterialIdx = static_cast<uint16_t>(model.m_MaterialConstants.size());
+		model.m_MaterialConstants.push_back(MakeDefaultGltfMaterialConstants());
+	}
+
 	// Compile geometry in parallel (heavy lifting)
 	if (!meshRequests.empty())
 	{
-		ParallelCompileMeshes(model, meshCache, data, meshRequests, streamCtx);
+		ParallelCompileMeshes(model, meshCache, data, meshRequests, defaultMaterialIdx, streamCtx);
 	}
 	Utility::Printf("Total triangles built: %llu\n", model.m_TriangleCount);
 
@@ -923,12 +1001,20 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 {
     // The directory is produced by FinalizeGeometryPacking before saving.
     FileHeader header{};
-    if (data.m_MaterialTextures.size() != data.m_MaterialConstants.size() ||
-        data.m_TextureOptions.size() != data.m_TextureNames.size() ||
+    if (data.m_TextureOptions.size() != data.m_TextureNames.size() ||
         data.m_JointIBMs.size() != data.m_JointIndices.size())
     {
         Utility::Printf("Invalid model metadata array lengths\n");
         return false;
+    }
+    for (const MaterialConstants& matConst : data.m_MaterialConstants)
+    {
+        if (matConst.TextureBindingStartIndex > data.m_MaterialTextureBindings.size() ||
+            matConst.TextureBindingCount > data.m_MaterialTextureBindings.size() - matConst.TextureBindingStartIndex)
+        {
+            Utility::Printf("Invalid material binding range\n");
+            return false;
+        }
     }
     std::memcpy(header.id, "MINI", 4);
     header.version = CURRENT_MINI_FILE_VERSION;
@@ -960,6 +1046,7 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 	if (!CheckedU32(data.m_SceneGraph.size(), "Scene graph node", header.numNodes)) { CleanupTempFiles(); return false; }
 	if (!CheckedU32(data.m_Meshes.size(), "Mesh", header.numMeshes)) { CleanupTempFiles(); return false; }
 	if (!CheckedU32(data.m_MaterialConstants.size(), "Material", header.numMaterials)) { CleanupTempFiles(); return false; }
+	if (!CheckedU32(data.m_MaterialTextureBindings.size(), "Material texture binding", header.numMaterialBindings)) { CleanupTempFiles(); return false; }
 	if (!CheckedU32(data.m_TextureNames.size(), "Texture", header.numTextures)) { CleanupTempFiles(); return false; }
 
 	// Cluster data
@@ -1025,8 +1112,8 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 		const uint64_t meshSize = sizeof(Mesh) + static_cast<uint64_t>(mesh->numDraws - 1) * sizeof(Mesh::Draw);
 		if (!AddSize(meshSize, "Mesh data")) { CleanupTempFiles(); return false; }
 	}
-	if (!AddSize(static_cast<uint64_t>(header.numMaterials) * sizeof(MaterialConstantData), "Material constants")) { CleanupTempFiles(); return false; }
-	if (!AddSize(static_cast<uint64_t>(header.numMaterials) * sizeof(MaterialTextureData), "Material textures")) { CleanupTempFiles(); return false; }
+	if (!AddSize(static_cast<uint64_t>(header.numMaterials) * sizeof(MaterialConstants), "Material constants")) { CleanupTempFiles(); return false; }
+	if (!AddSize(static_cast<uint64_t>(header.numMaterialBindings) * sizeof(MaterialTextureBindingData), "Material texture bindings")) { CleanupTempFiles(); return false; }
 	if (!AddSize(header.stringTableSize, "Texture names")) { CleanupTempFiles(); return false; }
 	if (!AddSize(static_cast<uint64_t>(header.numTextures) * sizeof(uint8_t), "Texture options")) { CleanupTempFiles(); return false; }
 	if (header.numAnimations > 0) {
@@ -1160,8 +1247,8 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 		const size_t meshSize = sizeof(Mesh) + sizeof(Mesh::Draw) * (mesh->numDraws - 1);
 		Write(mesh, meshSize);
 	}
-	Write(data.m_MaterialConstants.data(), header.numMaterials * sizeof(MaterialConstantData));
-	Write(data.m_MaterialTextures.data(), header.numMaterials * sizeof(MaterialTextureData));
+	Write(data.m_MaterialConstants.data(), header.numMaterials * sizeof(MaterialConstants));
+	Write(data.m_MaterialTextureBindings.data(), header.numMaterialBindings * sizeof(MaterialTextureBindingData));
 	for (uint32_t i = 0; i < header.numTextures; ++i) {
 		const std::string& str = data.m_TextureNames[i];
 		Write(str.c_str(), str.size() + 1);

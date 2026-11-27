@@ -73,6 +73,7 @@ MeshVertexOutput BuildVertexOutput(
     ByteAddressBuffer geometryChunksBuffer,
     MeshletHeader meshletHeader,
     MaterialConstant mat,
+    uint baseColorUvSet,
     MeshConstant meshInstance,
     uint vertexByteOffset,
     uint vertexStride,
@@ -92,7 +93,7 @@ MeshVertexOutput BuildVertexOutput(
         if ((psoFlags & PSO_HAS_TANGENT) != 0)
             uvLoadOffset += 4; // tangent
 
-        if (((mat.flags & MAT_FLAG_BASE_COLOR_UV) != 0) && ((psoFlags & PSO_HAS_UV1) != 0))
+        if ((baseColorUvSet == 1u) && ((psoFlags & PSO_HAS_UV1) != 0))
         {
             if ((psoFlags & PSO_HAS_UV0) != 0)
                 uvLoadOffset += 4;
@@ -180,6 +181,13 @@ void meshMain(
         groupByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader));
 
     MaterialConstant mat = LoadMaterialConstant(meshletHeader.GetMaterialBufferIndex());
+    uint baseColorUvSet = 0u;
+    if ((meshletHeader.GetPSOFlags() & PSO_ALPHA_TEST) != 0u)
+    {
+        MaterialTextureBinding baseColorBinding;
+        if (TryFindMaterialTextureBinding(mat, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
+            baseColorUvSet = baseColorBinding.UvSet;
+    }
 
     uint vertexCount = meshletHeader.GetVertexCount();
     uint primitiveCount = meshletHeader.GetTriangleCount();
@@ -268,6 +276,7 @@ void meshMain(
                 geometryChunksBuffer,
                 meshletHeader,
                 mat,
+                baseColorUvSet,
                 meshInstance,
                 vertexByteOffset,
                 vertexStride,
@@ -314,12 +323,13 @@ void pixelMain(MeshVertexOutput input, nointerpolation uint primID: TEXCOORD3)
         MaterialConstant materialConstant = LoadMaterialConstant(materialIndex);
 
         float4 baseColorFactor = materialConstant.baseColorFactor;
-        uint textureStartIndex = materialConstant.TextureStartIndex;
-        uint samplerStartIndex = materialConstant.SamplerStartIndex;
-
-        Texture2D<float4> baseColorTexture = GetResourceDescriptorHandle<Texture2D<float4>>(textureStartIndex);
-        SamplerState baseColorSampler = GetSamplerDescriptor(samplerStartIndex);
-        float alpha = baseColorFactor.a * baseColorTexture.Sample(baseColorSampler, input.UV0).a;
+        MaterialTextureBinding baseColorBinding;
+        float sampledAlpha = 1.0f;
+        if (TryFindMaterialTextureBinding(materialConstant, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
+        {
+            sampledAlpha = SampleMaterialBinding(baseColorBinding, input.UV0, float4(1.0f, 1.0f, 1.0f, 1.0f)).a;
+        }
+        float alpha = baseColorFactor.a * sampledAlpha;
         float cutoff = f16tof32(materialConstant.flags >> MAT_FLAG_ALPHA_REF_SHIFT);
         if (alpha < cutoff)
             discard;

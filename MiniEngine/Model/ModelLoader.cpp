@@ -15,6 +15,7 @@
 //
 
 #include "ModelLoader.h"
+#include "MaterialBindingTable.h"
 #include "GeometryPageLayout.h"
 #include "Renderer.h"
 #include "Model.h"
@@ -33,26 +34,84 @@
 using namespace Renderer;
 using namespace Graphics;
 
-std::unordered_map<uint32_t, uint32_t> g_SamplerPermutations;
-
-D3D12_CPU_DESCRIPTOR_HANDLE GetSampler(uint32_t addressModes)
+namespace
 {
-    SamplerDesc samplerDesc;
-    samplerDesc.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(addressModes & 0x3u);
-    samplerDesc.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>((addressModes >> 2u) & 0x3u);
-    return samplerDesc.CreateDescriptor();
+    std::unordered_map<uint32_t, uint32_t> s_SamplerDescriptorCache;
+    std::unordered_map<uint32_t, uint32_t> s_DefaultTextureDescriptorCache;
+
+    bool IsValidTextureAddressMode(uint16_t addressMode)
+    {
+        return addressMode >= static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_WRAP) &&
+            addressMode <= static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE GetSampler(uint16_t addressU, uint16_t addressV)
+    {
+        SamplerDesc samplerDesc;
+        samplerDesc.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(addressU);
+        samplerDesc.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(addressV);
+        return samplerDesc.CreateDescriptor();
+    }
+
+    uint32_t GetOrAllocSamplerDescriptor(uint16_t addressU, uint16_t addressV)
+    {
+        const uint32_t key = static_cast<uint32_t>(addressU) | (static_cast<uint32_t>(addressV) << 16u);
+        auto it = s_SamplerDescriptorCache.find(key);
+        if (it != s_SamplerDescriptorCache.end())
+            return it->second;
+
+        DescriptorHandle samplerHandle = Renderer::s_SamplerHeap.Alloc(1);
+        const uint32_t descriptorIndex = Renderer::s_SamplerHeap.GetOffsetOfHandle(samplerHandle);
+        const D3D12_CPU_DESCRIPTOR_HANDLE srcSampler = GetSampler(addressU, addressV);
+        g_Device->CopyDescriptorsSimple(1, samplerHandle, srcSampler, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        s_SamplerDescriptorCache.emplace(key, descriptorIndex);
+        return descriptorIndex;
+    }
+
+    Graphics::eDefaultTexture GetDefaultTextureForUsage(uint32_t usage)
+    {
+        switch (usage)
+        {
+        case MATERIAL_TEXTURE_USAGE_EMISSIVE:
+            return kBlackTransparent2D;
+        case MATERIAL_TEXTURE_USAGE_NORMAL:
+            return kDefaultNormalMap;
+        default:
+            return kWhiteOpaque2D;
+        }
+    }
+
+    uint32_t GetOrAllocDefaultTextureDescriptor(uint32_t usage)
+    {
+        const Graphics::eDefaultTexture defaultTex = GetDefaultTextureForUsage(usage);
+        const uint32_t key = static_cast<uint32_t>(defaultTex);
+        auto it = s_DefaultTextureDescriptorCache.find(key);
+        if (it != s_DefaultTextureDescriptorCache.end())
+            return it->second;
+
+        DescriptorHandle srvHandle = Renderer::s_TextureHeap.Alloc(1);
+        const uint32_t descriptorIndex = Renderer::s_TextureHeap.GetOffsetOfHandle(srvHandle);
+        g_Device->CopyDescriptorsSimple(1, srvHandle, GetDefaultTexture(defaultTex), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        s_DefaultTextureDescriptorCache.emplace(key, descriptorIndex);
+        return descriptorIndex;
+    }
+} // namespace
+
+void Renderer::ResetMaterialBindingDescriptorCaches()
+{
+    s_SamplerDescriptorCache.clear();
+    s_DefaultTextureDescriptorCache.clear();
 }
 
-static std::vector<uint32_t> LoadMaterialsInternal(Model& model,
-    const std::vector<MaterialTextureData>& materialTextures,
+static bool LoadMaterialsInternal(Model& model,
+    const std::vector<MaterialConstants>& materialConstants,
+    const std::vector<MaterialTextureBindingData>& materialBindings,
     const std::vector<std::wstring>& textureNames,
     const std::vector<uint8_t>& textureOptions,
     const std::wstring& basePath,
     const std::wstring& nyxvtFilePath,
     bool forceRebuildTextures)
 {
-    //static_assert((_alignof(MaterialConstants) & 255) == 0, "CBVs need 256 byte alignment");
-
     // Load textures
     uint32_t maxTextureSize = 0;
     CommandLineArgs::GetInteger(L"textureMaxSize", maxTextureSize);
@@ -63,6 +122,20 @@ static std::vector<uint32_t> LoadMaterialsInternal(Model& model,
     }
     Utility::Printf("Model texture maximum dimension: %u (0 = original).\n", maxTextureSize);
     const uint32_t numTextures = (uint32_t)textureNames.size();
+    for (const MaterialTextureBindingData& binding : materialBindings)
+    {
+        if (!IsValidTextureAddressMode(binding.AddressU) || !IsValidTextureAddressMode(binding.AddressV))
+        {
+            Utility::Printf("Error: Invalid material texture address mode (U=%u, V=%u).\n", binding.AddressU, binding.AddressV);
+            return false;
+        }
+        if (binding.TextureId != MATERIAL_INVALID_TEXTURE_ID && binding.TextureId >= numTextures)
+        {
+            Utility::Printf("Error: Material textureId %u out of range (numTextures=%u).\n", binding.TextureId, numTextures);
+            return false;
+        }
+    }
+
     model.textures.resize(numTextures);
     model.m_VtContainer.reset();
 
@@ -109,87 +182,105 @@ static std::vector<uint32_t> LoadMaterialsInternal(Model& model,
         model.textures[ti] = TextureManager::LoadDDSFromFile(ddsFile, kMagenta2D, false, maxTextureSize);
     }
 
-    // Generate descriptor tables and record offsets for each material
-    const uint32_t numMaterials = (uint32_t)materialTextures.size();
-    std::vector<uint32_t> tableOffsets(numMaterials);
+    model.m_MaterialTextureBindingsCPU.clear();
 
-    for (uint32_t matIdx = 0; matIdx < numMaterials; ++matIdx)
+    if (!materialBindings.empty())
     {
-        const MaterialTextureData& srcMat = materialTextures[matIdx];
-
-        DescriptorHandle TextureHandles = Renderer::s_TextureHeap.Alloc(kNumTextures);
-        uint32_t SRVDescriptorTable = Renderer::s_TextureHeap.GetOffsetOfHandle(TextureHandles);
-
-        uint32_t DestCount = kNumTextures;
-		uint32_t SourceCounts[kNumTextures];
-		std::fill_n(SourceCounts, kNumTextures, 1);
-
-        D3D12_CPU_DESCRIPTOR_HANDLE DefaultTextures[kNumTextures];
-        std::fill_n(DefaultTextures, kNumTextures, GetDefaultTexture(kWhiteOpaque2D));
-        DefaultTextures[kEmissive] = GetDefaultTexture(kBlackTransparent2D);
-        DefaultTextures[kNormal] = GetDefaultTexture(kDefaultNormalMap);
-
-        D3D12_CPU_DESCRIPTOR_HANDLE SourceTextures[kNumTextures];
-        for (uint32_t j = 0; j < kNumTextures; ++j)
+        // Allocate one shader-visible SRV per referenced scene texture and resolve the binding table.
+        std::vector<uint32_t> textureDescriptorIndices(numTextures, MATERIAL_INVALID_DESCRIPTOR_INDEX);
+        MaterialDescriptorLookup lookup;
+        lookup.ResolveTextureDescriptor = [&](uint32_t textureId) -> uint32_t
         {
-            if (srcMat.stringIdx[j] == 0xffff)
-                SourceTextures[j] = DefaultTextures[j];
-            else
-                SourceTextures[j] = model.textures[srcMat.stringIdx[j]].GetSRV();
-        }
-
-        g_Device->CopyDescriptors(1, &TextureHandles, &DestCount,
-            DestCount, SourceTextures, SourceCounts, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-        // See if this combination of samplers has been used before.  If not, allocate more from the heap
-        // and copy in the descriptors.
-        uint32_t addressModes = srcMat.addressModes;
-        auto samplerMapLookup = g_SamplerPermutations.find(addressModes);
-
-        if (samplerMapLookup == g_SamplerPermutations.end())
-        {
-            DescriptorHandle SamplerHandles = Renderer::s_SamplerHeap.Alloc(kNumTextures);
-            uint32_t SamplerDescriptorTable = Renderer::s_SamplerHeap.GetOffsetOfHandle(SamplerHandles);
-            g_SamplerPermutations[addressModes] = SamplerDescriptorTable;
-            tableOffsets[matIdx] = SRVDescriptorTable | SamplerDescriptorTable << 16;
-
-            D3D12_CPU_DESCRIPTOR_HANDLE SourceSamplers[kNumTextures];
-            for (uint32_t j = 0; j < kNumTextures; ++j)
+            ASSERT(textureId < numTextures, "Material textureId out of range");
+            uint32_t& cachedIdx = textureDescriptorIndices[textureId];
+            if (cachedIdx == MATERIAL_INVALID_DESCRIPTOR_INDEX)
             {
-                SourceSamplers[j] = GetSampler(addressModes & 0xF);
-                addressModes >>= 4;
+                DescriptorHandle srvHandle = Renderer::s_TextureHeap.Alloc(1);
+                cachedIdx = Renderer::s_TextureHeap.GetOffsetOfHandle(srvHandle);
+                g_Device->CopyDescriptorsSimple(
+                    1,
+                    srvHandle,
+                    model.textures[textureId].GetSRV(),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
-            g_Device->CopyDescriptors(1, &SamplerHandles, &DestCount,
-                DestCount, SourceSamplers, SourceCounts, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        }
-        else
+            return cachedIdx;
+        };
+        lookup.ResolveDefaultTextureDescriptor = [](uint32_t usage) -> uint32_t
         {
-            tableOffsets[matIdx] = SRVDescriptorTable | samplerMapLookup->second << 16;
+            return GetOrAllocDefaultTextureDescriptor(usage);
+        };
+        lookup.ResolveSamplerDescriptor = [](uint16_t addressU, uint16_t addressV) -> uint32_t
+        {
+            return GetOrAllocSamplerDescriptor(addressU, addressV);
+        };
+
+        std::string resolveError;
+        if (!ResolveMaterialTextureBindings(materialBindings, lookup, model.m_MaterialTextureBindingsCPU, &resolveError))
+        {
+            Utility::Printf("Error: Failed to resolve material texture binding table: %s\n", resolveError.c_str());
+            return false;
         }
     }
 
-    // Update table offsets for each mesh
-	//uint8_t* meshPtr = model.m_MeshData.get();
-	//for (uint32_t i = 0; i < model.m_NumMeshes; ++i)
-	//{
-	//	Mesh& mesh = *(Mesh*)meshPtr;
-	//	uint32_t offsetPair = tableOffsets[mesh.materialCBV];
-	//	mesh.srvTable = offsetPair & 0xFFFF;
-	//	mesh.samplerTable = offsetPair >> 16;
-	//	mesh.pso = Renderer::GetPSO(mesh.psoFlags);
-	//	meshPtr += sizeof(Mesh) + (mesh.numDraws - 1) * sizeof(Mesh::Draw);
-	//}
+    if (!materialConstants.empty())
+    {
+        model.m_MaterialConstants.Create(
+            L"Material Constants",
+            static_cast<uint32_t>(materialConstants.size()),
+            sizeof(MaterialConstants),
+            materialConstants.data());
+    }
+    else
+    {
+        MaterialConstants fallbackMaterial = {};
+        fallbackMaterial.baseColorFactor[0] = 1.0f;
+        fallbackMaterial.baseColorFactor[1] = 1.0f;
+        fallbackMaterial.baseColorFactor[2] = 1.0f;
+        fallbackMaterial.baseColorFactor[3] = 1.0f;
+        fallbackMaterial.normalTextureScale = 1.0f;
+        fallbackMaterial.metallicFactor = 1.0f;
+        fallbackMaterial.roughnessFactor = 1.0f;
+        fallbackMaterial.TextureBindingStartIndex = 0u;
+        fallbackMaterial.TextureBindingCount = 0u;
+        model.m_MaterialConstants.Create(
+            L"Material Constants (Fallback)",
+            1u,
+            sizeof(MaterialConstants),
+            &fallbackMaterial);
+    }
 
-    return tableOffsets;
+    if (!model.m_MaterialTextureBindingsCPU.empty())
+    {
+        model.m_MaterialTextureBindings.Create(
+            L"Material Texture Bindings",
+            static_cast<uint32_t>(model.m_MaterialTextureBindingsCPU.size()),
+            sizeof(MaterialTextureBinding),
+            model.m_MaterialTextureBindingsCPU.data());
+    }
+    else
+    {
+        const MaterialTextureBinding fallbackBinding = MakeMaterialTextureBinding(
+            MATERIAL_TEXTURE_USAGE_BASE_COLOR,
+            MATERIAL_INVALID_DESCRIPTOR_INDEX,
+            MATERIAL_INVALID_DESCRIPTOR_INDEX);
+        model.m_MaterialTextureBindings.Create(
+            L"Material Texture Bindings (Fallback)",
+            1u,
+            sizeof(MaterialTextureBinding),
+            &fallbackBinding);
+    }
+
+    return true;
 }
 
-std::vector<uint32_t> LoadMaterials(Model& model,
-    const std::vector<MaterialTextureData>& materialTextures,
+bool LoadMaterials(Model& model,
+    const std::vector<MaterialConstants>& materialConstants,
+    const std::vector<MaterialTextureBindingData>& materialBindings,
     const std::vector<std::wstring>& textureNames,
     const std::vector<uint8_t>& textureOptions,
     const std::wstring& basePath)
 {
-    return LoadMaterialsInternal(model, materialTextures, textureNames, textureOptions, basePath, L"", false);
+    return LoadMaterialsInternal(model, materialConstants, materialBindings, textureNames, textureOptions, basePath, L"", false);
 }
 
 std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool forceRebuild)
@@ -293,7 +384,8 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
     if (header.geometryBlobOffset > fileSize || header.geometryBlobSize > fileSize - header.geometryBlobOffset)
         return invalid("geometry blob exceeds actual file length");
     uint64_t minimumMetadata = sizeof(FileHeader) + uint64_t(header.numNodes) * sizeof(GraphNode) +
-        uint64_t(header.numMeshes) * sizeof(Mesh) + uint64_t(header.numMaterials) * (sizeof(MaterialConstantData) + sizeof(MaterialTextureData)) +
+        uint64_t(header.numMeshes) * sizeof(Mesh) + uint64_t(header.numMaterials) * sizeof(MaterialConstants) +
+        uint64_t(header.numMaterialBindings) * sizeof(MaterialTextureBindingData) +
         header.stringTableSize + uint64_t(header.numTextures) + uint64_t(header.numJoints) * (sizeof(uint16_t) + sizeof(Matrix4)) +
         uint64_t(header.numCameras) * sizeof(CameraData) + uint64_t(header.groupCount) * (sizeof(GroupMetadata) + sizeof(uint32_t)) +
         uint64_t(header.hierarchyNodeCount) * sizeof(HierarchyNode) + uint64_t(header.pageCount) * sizeof(PageMetadata);
@@ -351,22 +443,18 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
 		model->m_Meshes.push_back(mesh);
 	}
 
-    UploadBuffer materialConstants;
-	if (header.numMaterials > 0)
-	{
-		materialConstants.Create(L"Material Constant Upload", header.numMaterials * sizeof(MaterialConstants));
-		MaterialConstants* materialCBV = (MaterialConstants*)materialConstants.Map();
-		for (uint32_t i = 0; i < header.numMaterials; ++i)
-		{
-			inFile.read((char*)materialCBV, sizeof(MaterialConstantData));
-			materialCBV++;
-		}
-		materialConstants.Unmap();
-	}
+    std::vector<MaterialConstants> materialConstants(header.numMaterials);
+    if (header.numMaterials > 0)
+    {
+        inFile.read(reinterpret_cast<char*>(materialConstants.data()), header.numMaterials * sizeof(MaterialConstants));
+    }
 
-    // Read material texture and sampler properties so we can load the material
-    std::vector<MaterialTextureData> materialTextures(header.numMaterials);
-    inFile.read((char*)materialTextures.data(), header.numMaterials * sizeof(MaterialTextureData));
+    // Read serialized material texture binding table
+    std::vector<MaterialTextureBindingData> materialBindings(header.numMaterialBindings);
+    if (header.numMaterialBindings > 0)
+    {
+        inFile.read(reinterpret_cast<char*>(materialBindings.data()), header.numMaterialBindings * sizeof(MaterialTextureBindingData));
+    }
 
     std::vector<std::wstring> textureNames(header.numTextures);
     std::vector<char> strings(header.stringTableSize);
@@ -479,24 +567,22 @@ std::shared_ptr<Model> Renderer::LoadModel(const std::wstring& filePath, bool fo
             return invalid("compressed page exceeds blob");
         }
     }
-    for (const auto& material : materialTextures)
-        for (uint16_t texture : material.stringIdx)
-            if (texture != 0xffff && texture >= header.numTextures) return invalid("invalid material texture reference");
-    std::vector<uint32_t> tableOffsets = LoadMaterialsInternal(
-        *model, materialTextures, textureNames, textureOptions, basePath, model->m_NyxVtFilePath, forceRebuild);
-    if (header.numMaterials > 0)
+    for (const MaterialConstants& material : materialConstants)
     {
-        MaterialConstants* materialCBV = (MaterialConstants*)materialConstants.Map();
-        for (uint32_t i = 0; i < header.numMaterials; ++i)
-        {
-			const uint32_t offsetPair = tableOffsets[i];
-            materialCBV[i].TextureStartIndex = offsetPair & 0xFFFF;
-            materialCBV[i].SamplerStartIndex = offsetPair >> 16;
-        }
-
-        materialConstants.Unmap();
-        model->m_MaterialConstants.Create(L"Material Constants", header.numMaterials, sizeof(MaterialConstants), materialConstants);
+        if (material.TextureBindingStartIndex > header.numMaterialBindings ||
+            material.TextureBindingCount > header.numMaterialBindings - material.TextureBindingStartIndex)
+            return invalid("invalid material texture binding range");
     }
+    for (const MaterialTextureBindingData& binding : materialBindings)
+    {
+        if (binding.TextureId != MATERIAL_INVALID_TEXTURE_ID && binding.TextureId >= header.numTextures)
+            return invalid("invalid material texture reference");
+        if (!IsValidTextureAddressMode(binding.AddressU) || !IsValidTextureAddressMode(binding.AddressV))
+            return invalid("invalid material texture address mode");
+    }
+    if (!LoadMaterialsInternal(
+            *model, materialConstants, materialBindings, textureNames, textureOptions, basePath, model->m_NyxVtFilePath, forceRebuild))
+        return invalid("failed to build material binding table");
 
     return model;
 }

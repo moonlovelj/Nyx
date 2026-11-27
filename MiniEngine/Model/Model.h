@@ -26,6 +26,7 @@
 #include "MeshletStructs.h"
 #include <fstream>
 #include "ConstantBuffers.h"
+#include "MaterialBindingShared.h"
 #include "InstanceResourceManager.h"
 #include <cstdint>
 #include <map>
@@ -142,6 +143,8 @@ public:
     Math::AxisAlignedBox m_BoundingBox;
 
     ByteAddressBuffer m_MaterialConstants;
+    StructuredBuffer m_MaterialTextureBindings;
+    std::vector<Renderer::MaterialTextureBinding> m_MaterialTextureBindingsCPU;
 
     uint32_t m_NumNodes;
     uint32_t m_NumMeshes;

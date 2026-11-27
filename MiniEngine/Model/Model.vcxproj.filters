@@ -34,6 +34,9 @@
     <ClCompile Include="LightManager.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="MaterialBindingTable.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Animation.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -150,6 +153,12 @@
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="LightManager.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="MaterialBindingShared.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="MaterialBindingTable.h">
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="Animation.h">

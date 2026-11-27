@@ -169,6 +169,7 @@ namespace ModelInstanceManager
 			Renderer::SetBindlessResourceDescriptor(SRV_MESH_CONSTANTS_BUFFER, InstanceResourceManager::GetMeshConstantsBuffer().GetSRV());
 			Renderer::SetBindlessResourceDescriptor(SRV_JOINTS_BUFFER, InstanceResourceManager::GetJointsBuffer().GetSRV());
 			Renderer::SetBindlessResourceDescriptor(SRV_MATERIAL_CONSTANTS_BUFFER, sourceModel->m_MaterialConstants.GetSRV());
+			Renderer::SetBindlessResourceDescriptor(SRV_MATERIAL_TEXTURE_BINDINGS_BUFFER, sourceModel->m_MaterialTextureBindings.GetSRV());
 			Renderer::SetBindlessResourceDescriptor(SRV_INSTANCE_CONSTANTS_BUFFER, s_InstanceConstantsGPU.GetSRV());
 		}
 

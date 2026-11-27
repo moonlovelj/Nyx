@@ -163,7 +163,7 @@ float2 LoadVsmBaseColorUv(
     uint vertexStride,
     uint vertexId,
     uint psoFlags,
-    MaterialConstant material)
+    uint baseColorUvSet)
 {
     if ((psoFlags & PSO_ALPHA_TEST) == 0u)
         return float2(0.0f);
@@ -172,7 +172,7 @@ float2 LoadVsmBaseColorUv(
     if ((psoFlags & PSO_HAS_TANGENT) != 0u)
         uvOffset += 4u;
 
-    bool useUv1 = (material.flags & MAT_FLAG_BASE_COLOR_UV) != 0u &&
+    bool useUv1 = (baseColorUvSet == 1u) &&
         (psoFlags & PSO_HAS_UV1) != 0u;
     if (useUv1 && (psoFlags & PSO_HAS_UV0) != 0u)
         uvOffset += 4u;
@@ -215,6 +215,13 @@ void meshMain(
     uint indexByteOffset = groupDataLocation.ByteOffset + meshletHeader.TriangleOffset;
     uint vertexStride = meshletHeader.GetVertexStride();
     uint psoFlags = meshletHeader.GetPSOFlags();
+    uint baseColorUvSet = 0u;
+    if ((psoFlags & PSO_ALPHA_TEST) != 0u)
+    {
+        MaterialTextureBinding baseColorBinding;
+        if (TryFindMaterialTextureBinding(material, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
+            baseColorUvSet = baseColorBinding.UvSet;
+    }
 
     if (groupThreadId == 0u)
         s_VisiblePrimitiveCount = 0u;
@@ -268,7 +275,7 @@ void meshMain(
             vertexStride,
             vertexId,
             psoFlags,
-            material);
+            baseColorUvSet);
         output.PackedMaterialInfo = (meshletHeader.GetMaterialBufferIndex() & 0xffffu) |
             ((material.flags & 0xffu) << 16u);
 
@@ -292,10 +299,13 @@ void pixelMain(VsmRasterVertex input)
 
     uint materialIndex = input.PackedMaterialInfo & 0xffffu;
     MaterialConstant material = LoadMaterialConstant(materialIndex);
-    Texture2D<float4> baseColorTexture =
-        GetResourceDescriptorHandle<Texture2D<float4>>(material.TextureStartIndex);
-    SamplerState baseColorSampler = GetSamplerDescriptor(material.SamplerStartIndex);
-    float alpha = material.baseColorFactor.a * baseColorTexture.Sample(baseColorSampler, input.BaseColorUv).a;
+    MaterialTextureBinding baseColorBinding;
+    float sampledAlpha = 1.0f;
+    if (TryFindMaterialTextureBinding(material, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
+    {
+        sampledAlpha = SampleMaterialBinding(baseColorBinding, input.BaseColorUv, float4(1.0f, 1.0f, 1.0f, 1.0f)).a;
+    }
+    float alpha = material.baseColorFactor.a * sampledAlpha;
     float alphaCutoff = f16tof32(material.flags >> MAT_FLAG_ALPHA_REF_SHIFT);
     if (alpha < alphaCutoff)
         discard;

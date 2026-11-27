@@ -29,6 +29,8 @@ void Model::Destroy()
     m_Meshes.clear();
     m_BoundingSphere = BoundingSphere(kZero);
     m_MaterialConstants.Destroy();
+    m_MaterialTextureBindings.Destroy();
+    m_MaterialTextureBindingsCPU.clear();
     m_NumNodes = 0;
     m_NumMeshes = 0;
     m_SceneGraph = nullptr;

@@ -14,6 +14,7 @@
 #include "../StructsIO.h"
 #include "../MeshletStructs.h"
 #include "../GeometryStreamingShared.h"
+#include "../MaterialBindingShared.h"
 
 #define PSO_HAS_POSITION      0x0001
 #define PSO_HAS_NORMAL        0x0002
@@ -24,12 +25,6 @@
 #define PSO_ALPHA_TEST        0x0040
 #define PSO_TWO_SIDED         0x0080
 #define PSO_HAS_SKIN          0x0100
-
-#define MAT_FLAG_BASE_COLOR_UV         0x00000001
-#define MAT_FLAG_METALLIC_ROUGHNESS_UV 0x00000002
-#define MAT_FLAG_OCCLUSION_UV          0x00000004
-#define MAT_FLAG_EMISSIVE_UV           0x00000008
-#define MAT_FLAG_NORMAL_UV             0x00000010
 
 #define MAT_FLAG_TWO_SIDED             0x00000020
 #define MAT_FLAG_ALPHA_TEST            0x00000040
@@ -93,8 +88,8 @@ struct MaterialConstant
     float normalTextureScale;
     float2 metallicRoughnessFactor;
     uint flags;
-    uint TextureStartIndex;
-    uint SamplerStartIndex;
+    uint TextureBindingStartIndex;
+    uint TextureBindingCount;
 };
 
 struct Joint
@@ -272,6 +267,11 @@ ByteAddressBuffer GetMaterialConstantBufferSRV()
     return GetBindlessResourceHandle<ByteAddressBuffer>(SRV_MATERIAL_CONSTANTS_BUFFER);
 }
 
+StructuredBuffer<MaterialTextureBinding> GetMaterialTextureBindingBufferSRV()
+{
+    return GetBindlessResourceHandle<StructuredBuffer<MaterialTextureBinding>>(SRV_MATERIAL_TEXTURE_BINDINGS_BUFFER);
+}
+
 ByteAddressBuffer GetJointBufferSRV()
 {
     return GetBindlessResourceHandle<ByteAddressBuffer>(SRV_JOINTS_BUFFER);
@@ -379,6 +379,103 @@ MaterialConstant LoadMaterialConstant(ByteAddressBuffer materialConstantBuffer, 
 MaterialConstant LoadMaterialConstant(uint index)
 {
     return LoadMaterialConstant(GetMaterialConstantBufferSRV(), index);
+}
+
+bool TryFindMaterialTextureBinding(
+    StructuredBuffer<MaterialTextureBinding> bindingTable,
+    uint bindingStartIndex,
+    uint bindingCount,
+    uint usage,
+    out MaterialTextureBinding outBinding)
+{
+    if (usage < bindingCount)
+    {
+        MaterialTextureBinding candidate = bindingTable[bindingStartIndex + usage];
+        if (candidate.Usage == usage)
+        {
+            outBinding = candidate;
+            return true;
+        }
+    }
+
+    for (uint i = 0u; i < bindingCount; ++i)
+    {
+        MaterialTextureBinding candidate = bindingTable[bindingStartIndex + i];
+        if (candidate.Usage == usage)
+        {
+            outBinding = candidate;
+            return true;
+        }
+    }
+
+    outBinding = (MaterialTextureBinding)0;
+    outBinding.TextureDescriptorIndex = MATERIAL_INVALID_DESCRIPTOR_INDEX;
+    outBinding.SamplerDescriptorIndex = MATERIAL_INVALID_DESCRIPTOR_INDEX;
+    outBinding.FeedbackDescriptorIndex = MATERIAL_INVALID_DESCRIPTOR_INDEX;
+    outBinding.MinMipDescriptorIndex = MATERIAL_INVALID_DESCRIPTOR_INDEX;
+    outBinding.TextureId = MATERIAL_INVALID_TEXTURE_ID;
+    return false;
+}
+
+bool TryFindMaterialTextureBinding(
+    MaterialConstant materialConstant,
+    uint usage,
+    out MaterialTextureBinding outBinding)
+{
+    return TryFindMaterialTextureBinding(
+        GetMaterialTextureBindingBufferSRV(),
+        materialConstant.TextureBindingStartIndex,
+        materialConstant.TextureBindingCount,
+        usage,
+        outBinding);
+}
+
+float2 ApplyMaterialUvTransform(MaterialTextureBinding binding, float2 uv)
+{
+    if ((binding.Flags & MATERIAL_BINDING_FLAG_HAS_UV_TRANSFORM) != 0u)
+    {
+        return float2(
+            dot(binding.UvTransform0.xy, uv) + binding.UvOffsetAndReserved.x,
+            dot(binding.UvTransform0.zw, uv) + binding.UvOffsetAndReserved.y);
+    }
+    return uv;
+}
+
+void ApplyMaterialUvTransformWithDerivs(
+    MaterialTextureBinding binding,
+    inout float2 uv,
+    inout float2 uv_dx,
+    inout float2 uv_dy)
+{
+    if ((binding.Flags & MATERIAL_BINDING_FLAG_HAS_UV_TRANSFORM) != 0u)
+    {
+        float2 inUv = uv;
+        float2 inDx = uv_dx;
+        float2 inDy = uv_dy;
+        uv = float2(
+            dot(binding.UvTransform0.xy, inUv) + binding.UvOffsetAndReserved.x,
+            dot(binding.UvTransform0.zw, inUv) + binding.UvOffsetAndReserved.y);
+        uv_dx = float2(
+            dot(binding.UvTransform0.xy, inDx),
+            dot(binding.UvTransform0.zw, inDx));
+        uv_dy = float2(
+            dot(binding.UvTransform0.xy, inDy),
+            dot(binding.UvTransform0.zw, inDy));
+    }
+}
+
+float4 SampleMaterialBinding(MaterialTextureBinding binding, float2 uv, float4 fallbackValue)
+{
+    if (binding.TextureDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX ||
+        binding.SamplerDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX)
+    {
+        return fallbackValue;
+    }
+
+    float2 transformedUv = ApplyMaterialUvTransform(binding, uv);
+    Texture2D<float4> tex = GetResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
+    SamplerState samp = GetSamplerDescriptor(binding.SamplerDescriptorIndex);
+    return tex.Sample(samp, transformedUv);
 }
 
 Joint LoadJoint(ByteAddressBuffer jointBuffer, uint index)

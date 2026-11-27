@@ -27,13 +27,6 @@ struct VSOutput
     uint meshletIndex;
 };
 
-// Flag helpers
-static const uint BASECOLOR_UV_OFFSET = 0;
-static const uint METALLICROUGHNESS_UV_OFFSET = 1;
-static const uint OCCLUSION_UV_OFFSET = 2;
-static const uint EMISSIVE_UV_OFFSET = 3;
-static const uint NORMAL_UV_OFFSET = 4;
-
 struct Derivs
 {
     float2 uv; // Interpolated UV
@@ -41,46 +34,56 @@ struct Derivs
     float2 uv_dy;
 };
 
-float2 ParseUV(in VSOutput vsOutput, uint offset, uint flags, uint psoFlags)
-{
-    if ((psoFlags & PSO_HAS_UV1) != 0)
-    {
-        return lerp(vsOutput.uv0, vsOutput.uv1, (flags >> offset) & 1);
-    }
-
-    return vsOutput.uv0;
-}
-
 float4 SampleTextureWithDerivs(
     in VSOutput vsOutput,
     Texture2D<float4> texture,
     SamplerState texSampler,
-    uint offset,
-    uint flags,
+    MaterialTextureBinding binding,
     uint psoFlags)
 {
     float2 uv = vsOutput.uv0;
     float2 uv_dx = vsOutput.uv0_dx;
     float2 uv_dy = vsOutput.uv0_dy;
-    if ((psoFlags & PSO_HAS_UV1) != 0)
+    if ((psoFlags & PSO_HAS_UV1) != 0u && binding.UvSet == 1u)
     {
-        uv = lerp(vsOutput.uv0, vsOutput.uv1, (flags >> offset) & 1);
-        uv_dx = lerp(vsOutput.uv0_dx, vsOutput.uv1_dx, (flags >> offset) & 1);
-        uv_dy = lerp(vsOutput.uv0_dy, vsOutput.uv1_dy, (flags >> offset) & 1);
+        uv = vsOutput.uv1;
+        uv_dx = vsOutput.uv1_dx;
+        uv_dy = vsOutput.uv1_dy;
     }
+    ApplyMaterialUvTransformWithDerivs(binding, uv, uv_dx, uv_dy);
     // SampleGrad ignores implicit derivative bias: scale both gradients equally
     // to shift the selected mip while preserving the anisotropic footprint ratio.
     const float gradientScale = g_ResolveVBufferToGBuffer.MaterialGradientScale;
     return texture.SampleGrad(texSampler, uv, uv_dx * gradientScale, uv_dy * gradientScale);
 }
 
-float3 ComputeNormal(VSOutput vsOutput, Texture2D<float4> NormalTexture,
-    SamplerState NormalSampler, MeshletHeader meshletHeader, bool isFrontFacing)
+float4 SampleTextureWithDerivs(
+    in VSOutput vsOutput,
+    MaterialConstant materialConstant,
+    uint usage,
+    uint psoFlags,
+    float4 fallbackValue)
 {
-    MaterialConstant materilConstant = LoadMaterialConstant(meshletHeader.GetMaterialBufferIndex());
-    uint psoFlags = meshletHeader.GetPSOFlags();
-    float normalTextureScale = materilConstant.normalTextureScale;
-    uint flags = materilConstant.flags;
+    MaterialTextureBinding binding;
+    if (!TryFindMaterialTextureBinding(materialConstant, usage, binding) ||
+        binding.TextureDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX ||
+        binding.SamplerDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX)
+    {
+        return fallbackValue;
+    }
+
+    Texture2D<float4> tex = GetResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
+    SamplerState samp = GetSamplerDescriptor(binding.SamplerDescriptorIndex);
+    return SampleTextureWithDerivs(vsOutput, tex, samp, binding, psoFlags);
+}
+
+float3 ComputeNormal(
+    VSOutput vsOutput,
+    MaterialConstant materialConstant,
+    uint psoFlags,
+    bool isFrontFacing)
+{
+    float normalTextureScale = materialConstant.normalTextureScale;
 
     float3 normal = normalize(vsOutput.normal);
     if (!isFrontFacing && ((psoFlags & PSO_TWO_SIDED) != 0))
@@ -99,7 +102,12 @@ float3 ComputeNormal(VSOutput vsOutput, Texture2D<float4> NormalTexture,
     float3x3 tangentFrame = float3x3(tangent, bitangent, normal);
 
     // Read normal map and convert to SNORM (TODO:  convert all normal maps to R8G8B8A8_SNORM?)
-    normal = SampleTextureWithDerivs(vsOutput, NormalTexture, NormalSampler, NORMAL_UV_OFFSET, flags, psoFlags).rgb * 2.0 - 1.0;
+    normal = SampleTextureWithDerivs(
+        vsOutput,
+        materialConstant,
+        MATERIAL_TEXTURE_USAGE_NORMAL,
+        psoFlags,
+        float4(0.5f, 0.5f, 1.0f, 1.0f)).rgb * 2.0 - 1.0;
 
     // glTF spec says to normalize N before and after scaling, but that's excessive
     normal = normalize(normal * float3(normalTextureScale, normalTextureScale, 1));
@@ -120,37 +128,26 @@ struct MaterialProperties
 
 MaterialProperties GetMaterialProperties(VSOutput vsOutput, MeshletHeader meshletHeader, bool isFrontFacing)
 {
-    MaterialConstant materilConstant = LoadMaterialConstant(meshletHeader.GetMaterialBufferIndex());
+    MaterialConstant materialConstant = LoadMaterialConstant(meshletHeader.GetMaterialBufferIndex());
     uint psoFlags = meshletHeader.GetPSOFlags();
-    float4 baseColorFactor = materilConstant.baseColorFactor;
-    float3 emissiveFactor = materilConstant.emissiveFactor;
-    float2 metallicRoughnessFactor = materilConstant.metallicRoughnessFactor;
-    uint flags = materilConstant.flags;
-    uint TextureStartIndex = materilConstant.TextureStartIndex;
-    uint SamplerStartIndex = materilConstant.SamplerStartIndex;
-
-    Texture2D<float4> BaseColorTexture = GetResourceDescriptorHandle<Texture2D<float4>>(TextureStartIndex);
-    Texture2D<float4> MetallicRoughnessTexture = GetResourceDescriptorHandle<Texture2D<float4>>(TextureStartIndex + 1);
-    Texture2D<float4> OcclusionTexture = GetResourceDescriptorHandle<Texture2D<float4>>(TextureStartIndex + 2);
-    Texture2D<float4> EmissiveTexture = GetResourceDescriptorHandle<Texture2D<float4>>(TextureStartIndex + 3);
-    Texture2D<float4> NormalTexture = GetResourceDescriptorHandle<Texture2D<float4>>(TextureStartIndex + 4);
-
-    SamplerState BaseColorSampler = GetSamplerDescriptor(SamplerStartIndex);
-    SamplerState MetallicRoughnessSampler = GetSamplerDescriptor(SamplerStartIndex + 1);
-    SamplerState OcclusionSampler = GetSamplerDescriptor(SamplerStartIndex + 2);
-    SamplerState EmissiveSampler = GetSamplerDescriptor(SamplerStartIndex + 3);
-    SamplerState NormalSampler = GetSamplerDescriptor(SamplerStartIndex + 4);
+    float4 baseColorFactor = materialConstant.baseColorFactor;
+    float3 emissiveFactor = materialConstant.emissiveFactor;
+    float2 metallicRoughnessFactor = materialConstant.metallicRoughnessFactor;
 
     MaterialProperties MatProps;
-    MatProps.BaseColor = baseColorFactor * SampleTextureWithDerivs(vsOutput, BaseColorTexture, BaseColorSampler, BASECOLOR_UV_OFFSET, flags, psoFlags);
+    MatProps.BaseColor = baseColorFactor * SampleTextureWithDerivs(
+        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_BASE_COLOR, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f));
     float2 metallicRoughness = metallicRoughnessFactor *
-        SampleTextureWithDerivs(vsOutput, MetallicRoughnessTexture, MetallicRoughnessSampler, METALLICROUGHNESS_UV_OFFSET, flags, psoFlags).bg;
+        SampleTextureWithDerivs(
+            vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_METALLIC_ROUGHNESS, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).bg;
     metallicRoughness.y = max(0.001, metallicRoughness.y);
     MatProps.Metallic = metallicRoughness.x;
     MatProps.Roughness = metallicRoughness.y;
-    MatProps.Occlusion = SampleTextureWithDerivs(vsOutput, OcclusionTexture, OcclusionSampler, OCCLUSION_UV_OFFSET, flags, psoFlags).r;
-    MatProps.Emissive = emissiveFactor * SampleTextureWithDerivs(vsOutput, EmissiveTexture, EmissiveSampler, EMISSIVE_UV_OFFSET, flags, psoFlags).rgb;
-    MatProps.Normal = ComputeNormal(vsOutput, NormalTexture, NormalSampler, meshletHeader, isFrontFacing);
+    MatProps.Occlusion = SampleTextureWithDerivs(
+        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_OCCLUSION, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).r;
+    MatProps.Emissive = emissiveFactor * SampleTextureWithDerivs(
+        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_EMISSIVE, psoFlags, float4(0.0f, 0.0f, 0.0f, 0.0f)).rgb;
+    MatProps.Normal = ComputeNormal(vsOutput, materialConstant, psoFlags, isFrontFacing);
     return MatProps;
 }
 
