@@ -1,21 +1,48 @@
 #include "TextureStreaming.h"
 
+#include "Model.h"
+#include "Renderer.h"
 #include "../Core/CommandContext.h"
+#include "../Core/CommandListManager.h"
+#include "../Core/EngineTuning.h"
 #include "../Core/GraphicsCore.h"
 #include "../Core/Math/Common.h"
 #include "../Core/NyxVtLoader.h"
+#include "../Core/Util/CommandLineArg.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace TextureStreaming
 {
     namespace
     {
+        BoolVar s_EnableVirtualTexturing("Renderer/Virtual Texturing", true);
+        bool s_CheckedVtCommandLine = false;
+        FeedbackCollector s_SceneFeedbackCollector;
+
+        void EnsureVtCommandLineApplied()
+        {
+            if (s_CheckedVtCommandLine)
+                return;
+            s_CheckedVtCommandLine = true;
+
+            uint32_t cliVt = 1u;
+            if (CommandLineArgs::GetInteger(L"vt", cliVt))
+                s_EnableVirtualTexturing = (cliVt != 0u);
+        }
+
         void SetError(std::string* outError, const std::string& message)
         {
             if (outError != nullptr)
                 *outError = message;
+        }
+
+        bool IsValidD3D12AddressMode(D3D12_TEXTURE_ADDRESS_MODE mode)
+        {
+            return mode >= D3D12_TEXTURE_ADDRESS_MODE_WRAP &&
+                mode <= D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE;
         }
 
         void StageAndCopyBcRegion(
@@ -159,6 +186,83 @@ namespace TextureStreaming
         }
     } // namespace
 
+    bool AreVirtualTextureTiersSupported(
+        D3D12_TILED_RESOURCES_TIER tiledTier,
+        D3D12_SAMPLER_FEEDBACK_TIER feedbackTier)
+    {
+        return (tiledTier >= D3D12_TILED_RESOURCES_TIER_2) &&
+            (feedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9);
+    }
+
+    bool IsSamplerAddressModeAllowedForFeedback(
+        D3D12_SAMPLER_FEEDBACK_TIER feedbackTier,
+        D3D12_TEXTURE_ADDRESS_MODE addressU,
+        D3D12_TEXTURE_ADDRESS_MODE addressV)
+    {
+        if (feedbackTier < D3D12_SAMPLER_FEEDBACK_TIER_0_9)
+            return false;
+
+        if (!IsValidD3D12AddressMode(addressU) || !IsValidD3D12AddressMode(addressV))
+            return false;
+
+        if (feedbackTier == D3D12_SAMPLER_FEEDBACK_TIER_0_9)
+        {
+            const bool uAllowed =
+                (addressU == D3D12_TEXTURE_ADDRESS_MODE_WRAP) ||
+                (addressU == D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+            const bool vAllowed =
+                (addressV == D3D12_TEXTURE_ADDRESS_MODE_WRAP) ||
+                (addressV == D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+            return uAllowed && vAllowed;
+        }
+
+        return true;
+    }
+
+    bool ComputeSamplerFeedbackMipRegion(
+        uint32_t textureWidth,
+        uint32_t textureHeight,
+        uint32_t preferredTileWidthTexels,
+        uint32_t preferredTileHeightTexels,
+        D3D12_MIP_REGION& outRegion)
+    {
+        outRegion = {};
+        if (textureWidth < 8u || textureHeight < 8u ||
+            preferredTileWidthTexels == 0u || preferredTileHeightTexels == 0u)
+        {
+            return false;
+        }
+
+        const uint32_t maxAllowedW = textureWidth / 2u;
+        const uint32_t maxAllowedH = textureHeight / 2u;
+        uint32_t regionW = std::bit_floor(std::min(preferredTileWidthTexels, maxAllowedW));
+        uint32_t regionH = std::bit_floor(std::min(preferredTileHeightTexels, maxAllowedH));
+        if (regionW < 4u || regionH < 4u)
+            return false;
+
+        // D3D12 limits a 2D sampler feedback mip region to at most 65536 texels.
+        while (static_cast<uint64_t>(regionW) * static_cast<uint64_t>(regionH) > 65536ull)
+        {
+            if (regionW >= regionH && regionW > 4u)
+                regionW >>= 1u;
+            else if (regionH > 4u)
+                regionH >>= 1u;
+            else
+                return false;
+        }
+
+        outRegion.Width = regionW;
+        outRegion.Height = regionH;
+        outRegion.Depth = 1u;
+        return true;
+    }
+
+    bool IsVirtualTexturingEnabled()
+    {
+        EnsureVtCommandLineApplied();
+        return static_cast<bool>(s_EnableVirtualTexturing);
+    }
+
     uint32_t TextureTilingLayout::GetFirstResidentMip() const
     {
         if (PackedMipInfo.NumStandardMips == 0u)
@@ -206,7 +310,19 @@ namespace TextureStreaming
     {
         GpuResource::Destroy();
         m_ResidentTailHeap.Reset();
+        m_FeedbackResource.Reset();
+        m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        for (uint32_t i = 0u; i < kFeedbackReadbackSlotCount; ++i)
+        {
+            m_FeedbackReadbackBuffers[i].Reset();
+            m_FeedbackReadbackStates[i] = D3D12_RESOURCE_STATE_COMMON;
+        }
         m_SrvHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+        m_FeedbackClearUavCpu.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+        m_FeedbackUavShaderVisible = DescriptorHandle();
+        m_FeedbackDescriptorIndex = MATERIAL_INVALID_DESCRIPTOR_INDEX;
+        m_FeedbackMipRegion = {};
+        m_FeedbackGrid = {};
         m_Tiling = {};
         m_SourceDesc = {};
         m_GpuFormat = DXGI_FORMAT_UNKNOWN;
@@ -216,6 +332,39 @@ namespace TextureStreaming
         m_StartMip = 0;
         m_ResidentTailTileCount = 0;
         m_IsSparse = false;
+    }
+
+    uint32_t SparseTexture::GetReadbackBufferCount() const
+    {
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < kFeedbackReadbackSlotCount; ++i)
+        {
+            if (m_FeedbackReadbackBuffers[i] != nullptr)
+                ++count;
+        }
+        return count;
+    }
+
+    bool SparseTexture::BindFeedbackDescriptor(
+        ID3D12Device* device,
+        DescriptorHandle shaderVisibleHandle,
+        uint32_t descriptorIndex)
+    {
+        if (device == nullptr || !HasFeedback() || !shaderVisibleHandle.IsShaderVisible())
+            return false;
+
+        Microsoft::WRL::ComPtr<ID3D12Device8> device8;
+        if (FAILED(device->QueryInterface(MY_IID_PPV_ARGS(&device8))))
+            return false;
+
+        device8->CreateSamplerFeedbackUnorderedAccessView(
+            GetResource(),
+            m_FeedbackResource.Get(),
+            shaderVisibleHandle);
+
+        m_FeedbackUavShaderVisible = shaderVisibleHandle;
+        m_FeedbackDescriptorIndex = descriptorIndex;
+        return true;
     }
 
     bool IsVirtualTextureEligibleFormat(DXGI_FORMAT format)
@@ -443,7 +592,10 @@ namespace TextureStreaming
             ? Graphics::MakeNyxVtSrgbFormat(desc.Format)
             : desc.Format;
 
-        const bool vtHardwareSupported = options.EnableVirtualTexturing && Graphics::g_bVirtualTexturingSupported;
+        const bool vtHardwareSupported =
+            options.EnableVirtualTexturing &&
+            AreVirtualTextureTiersSupported(Graphics::g_TiledResourcesTier, Graphics::g_SamplerFeedbackTier) &&
+            options.SamplerAddressingCompatible;
         const bool eligibleFormat = IsVirtualTextureEligibleFormat(sourceFormat);
         const bool topMipAligned4 = (desc.Width % 4u == 0u) && (desc.Height % 4u == 0u);
         const bool sizeAllowsBc = topMipAligned4 || Graphics::g_bUnalignedBlockTexturesSupported;
@@ -486,6 +638,10 @@ namespace TextureStreaming
         if (!vtHardwareSupported || !eligibleFormat || !sizeAllowsBc)
             return createResidentFallback();
 
+        Microsoft::WRL::ComPtr<ID3D12Device8> device8;
+        if (FAILED(device->QueryInterface(MY_IID_PPV_ARGS(&device8))))
+            return createResidentFallback();
+
         // VT sparse textures ignore textureMaxSize and always build the full mip chain from disk mip 0.
         D3D12_RESOURCE_DESC texDesc = {};
         texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -523,6 +679,76 @@ namespace TextureStreaming
         // to ordinary resident textures to avoid 64 KiB sparse heap fragmentation.
         if (tiling.PackedMipInfo.NumStandardMips == 0u || !tiling.IsStreamable())
             return createResidentFallback();
+
+        // Compute legal SamplerFeedbackMipRegion (preferring standard tile shape, shrunk per-axis
+        // to a power of two in [4, mip0Dim / 2]); fall back if no legal region exists.
+        D3D12_MIP_REGION feedbackRegion = {};
+        if (!ComputeSamplerFeedbackMipRegion(
+            desc.Width,
+            desc.Height,
+            tiling.StandardTileShape.WidthInTexels,
+            tiling.StandardTileShape.HeightInTexels,
+            feedbackRegion))
+        {
+            return createResidentFallback();
+        }
+
+        const FeedbackGridDesc feedbackGrid = ComputeFeedbackGridDesc(
+            desc.Width,
+            desc.Height,
+            feedbackRegion.Width,
+            feedbackRegion.Height);
+        const UINT64 decodedByteSize =
+            static_cast<UINT64>(feedbackGrid.GridWidth) * static_cast<UINT64>(feedbackGrid.GridHeight);
+        if (decodedByteSize == 0ull)
+            return createResidentFallback();
+
+        // Create MIN_MIP_OPAQUE sampler feedback map paired with the reserved resource.
+        D3D12_RESOURCE_DESC1 feedbackDesc = {};
+        feedbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        feedbackDesc.Alignment = 0;
+        feedbackDesc.Width = desc.Width;
+        feedbackDesc.Height = desc.Height;
+        feedbackDesc.DepthOrArraySize = 1;
+        feedbackDesc.MipLevels = static_cast<UINT16>(desc.MipCount);
+        feedbackDesc.Format = DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
+        feedbackDesc.SampleDesc.Count = 1;
+        feedbackDesc.SampleDesc.Quality = 0;
+        feedbackDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        feedbackDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        feedbackDesc.SamplerFeedbackMipRegion = feedbackRegion;
+
+        const D3D12_HEAP_PROPERTIES defaultHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        Microsoft::WRL::ComPtr<ID3D12Resource> feedbackResource;
+        hr = device8->CreateCommittedResource2(
+            &defaultHeapProps,
+            D3D12_HEAP_FLAG_NONE,
+            &feedbackDesc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            nullptr,
+            nullptr,
+            MY_IID_PPV_ARGS(&feedbackResource));
+        if (FAILED(hr))
+            return createResidentFallback();
+
+        // Create ring-buffered CPU-readable resolve destination buffers using custom write-back heap
+        // properties so ResolveSubresourceRegion can write directly in D3D12_RESOURCE_STATE_RESOLVE_DEST.
+        const D3D12_HEAP_PROPERTIES readbackHeapProps =
+            device->GetCustomHeapProperties(0u, D3D12_HEAP_TYPE_READBACK);
+        const D3D12_RESOURCE_DESC readbackBufDesc = CD3DX12_RESOURCE_DESC::Buffer(decodedByteSize);
+        Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffers[kFeedbackReadbackSlotCount];
+        for (uint32_t slot = 0u; slot < kFeedbackReadbackSlotCount; ++slot)
+        {
+            hr = device->CreateCommittedResource(
+                &readbackHeapProps,
+                D3D12_HEAP_FLAG_NONE,
+                &readbackBufDesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                nullptr,
+                MY_IID_PPV_ARGS(&readbackBuffers[slot]));
+            if (FAILED(hr))
+                return createResidentFallback();
+        }
 
         const uint32_t firstResidentMip = tiling.GetFirstResidentMip();
         const uint32_t residentTileCount = tiling.GetResidentTileCount();
@@ -707,13 +933,35 @@ namespace TextureStreaming
         srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
         device->CreateShaderResourceView(outTexture.GetResource(), &srvDesc, srvHandle);
 
+        // Allocate non-shader-visible CPU UAV descriptor required by ClearUnorderedAccessViewUint.
+        const D3D12_CPU_DESCRIPTOR_HANDLE clearUavCpu =
+            Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        device8->CreateSamplerFeedbackUnorderedAccessView(
+            outTexture.GetResource(),
+            feedbackResource.Get(),
+            clearUavCpu);
+
         const std::wstring debugName = container.GetFilePath() + L"#vt_sparse_tex" + std::to_wstring(textureId);
         outTexture.GetResource()->SetName(debugName.c_str());
         const std::wstring heapName = debugName + L"_ResidentTailHeap";
         residentTailHeap->SetName(heapName.c_str());
+        const std::wstring fbName = debugName + L"_FeedbackMinMip";
+        feedbackResource->SetName(fbName.c_str());
+        for (uint32_t slot = 0u; slot < kFeedbackReadbackSlotCount; ++slot)
+        {
+            const std::wstring rbName = debugName + L"_FeedbackReadback_" + std::to_wstring(slot);
+            readbackBuffers[slot]->SetName(rbName.c_str());
+            outTexture.m_FeedbackReadbackBuffers[slot] = std::move(readbackBuffers[slot]);
+            outTexture.m_FeedbackReadbackStates[slot] = D3D12_RESOURCE_STATE_COMMON;
+        }
 
         outTexture.m_ResidentTailHeap = std::move(residentTailHeap);
+        outTexture.m_FeedbackResource = std::move(feedbackResource);
+        outTexture.m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         outTexture.m_SrvHandle = srvHandle;
+        outTexture.m_FeedbackClearUavCpu = clearUavCpu;
+        outTexture.m_FeedbackMipRegion = feedbackRegion;
+        outTexture.m_FeedbackGrid = feedbackGrid;
         outTexture.m_Tiling = std::move(tiling);
         outTexture.m_SourceDesc = desc;
         outTexture.m_GpuFormat = sourceFormat;
@@ -850,5 +1098,308 @@ namespace TextureStreaming
             tileData,
             tileDataSize,
             outError);
+    }
+
+    void FeedbackCollector::Reset()
+    {
+        m_Entries.clear();
+        for (ReadbackSlot& slot : m_Slots)
+        {
+            slot.Pending = false;
+            slot.FenceValue = 0u;
+            slot.CapturedEntries.clear();
+        }
+        m_NextWriteSlot = 0u;
+        m_NextReadSlot = 0u;
+        m_ActiveSlot = UINT32_MAX;
+        m_HasActiveCapture = false;
+        m_ActiveResolved = false;
+    }
+
+    void FeedbackCollector::RegisterTexture(uint32_t textureId, SparseTexture* texture)
+    {
+        if (texture == nullptr || !texture->HasFeedback())
+            return;
+
+        for (const RegisteredEntry& existing : m_Entries)
+        {
+            if (existing.Texture == texture)
+                return;
+        }
+        m_Entries.push_back(RegisteredEntry{ textureId, texture });
+    }
+
+    bool FeedbackCollector::BeginCapture(CommandContext& ctx, ID3D12DescriptorHeap* shaderVisibleHeap)
+    {
+        if (m_HasActiveCapture || m_Entries.empty() || shaderVisibleHeap == nullptr)
+            return false;
+
+        ReadbackSlot& slot = m_Slots[m_NextWriteSlot];
+        if (slot.Pending)
+            return false; // All readback ring slots are still in flight on GPU.
+
+        slot.CapturedEntries.clear();
+        slot.CapturedEntries.reserve(m_Entries.size());
+        for (const RegisteredEntry& entry : m_Entries)
+        {
+            if (entry.Texture != nullptr &&
+                entry.Texture->HasFeedback() &&
+                entry.Texture->m_FeedbackUavShaderVisible.IsShaderVisible() &&
+                entry.Texture->m_FeedbackClearUavCpu.ptr != D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
+            {
+                slot.CapturedEntries.push_back(entry);
+            }
+        }
+
+        if (slot.CapturedEntries.empty())
+            return false;
+
+        ctx.FlushResourceBarriers();
+        ctx.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, shaderVisibleHeap);
+
+        ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
+
+        // Batch any transitions needed to ensure all feedback maps are in UNORDERED_ACCESS.
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.reserve(slot.CapturedEntries.size());
+        for (const RegisteredEntry& entry : slot.CapturedEntries)
+        {
+            SparseTexture* tex = entry.Texture;
+            if (tex->m_FeedbackState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                    tex->m_FeedbackResource.Get(),
+                    tex->m_FeedbackState,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                tex->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+        }
+        if (!barriers.empty())
+            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+
+        // Clear every feedback map once before the first writing pass (0xFF = unaccessed).
+        const UINT clearValues[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+        for (const RegisteredEntry& entry : slot.CapturedEntries)
+        {
+            SparseTexture* tex = entry.Texture;
+            cmdList->ClearUnorderedAccessViewUint(
+                tex->m_FeedbackUavShaderVisible,
+                tex->m_FeedbackClearUavCpu,
+                tex->m_FeedbackResource.Get(),
+                clearValues,
+                0u,
+                nullptr);
+        }
+
+        // Batch UAV barriers after clearing so subsequent passes observe the cleared state.
+        barriers.clear();
+        for (const RegisteredEntry& entry : slot.CapturedEntries)
+        {
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(entry.Texture->m_FeedbackResource.Get()));
+        }
+        cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+
+        m_ActiveSlot = m_NextWriteSlot;
+        m_HasActiveCapture = true;
+        m_ActiveResolved = false;
+        return true;
+    }
+
+    bool FeedbackCollector::ResolveCapture(CommandContext& ctx)
+    {
+        if (!m_HasActiveCapture || m_ActiveResolved || m_ActiveSlot >= kFeedbackReadbackSlotCount)
+            return false;
+
+        ReadbackSlot& slot = m_Slots[m_ActiveSlot];
+        if (slot.CapturedEntries.empty())
+            return false;
+
+        ctx.FlushResourceBarriers();
+        ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> cmdList1;
+        if (FAILED(cmdList->QueryInterface(MY_IID_PPV_ARGS(&cmdList1))))
+            return false;
+
+        // Batch all pre-resolve barriers: feedback UAV -> RESOLVE_SOURCE and destination buffers -> RESOLVE_DEST.
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.reserve(slot.CapturedEntries.size() * 2u);
+        for (const RegisteredEntry& entry : slot.CapturedEntries)
+        {
+            SparseTexture* tex = entry.Texture;
+            if (tex->m_FeedbackState != D3D12_RESOURCE_STATE_RESOLVE_SOURCE)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                    tex->m_FeedbackResource.Get(),
+                    tex->m_FeedbackState,
+                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE));
+                tex->m_FeedbackState = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+            }
+            if (tex->m_FeedbackReadbackStates[m_ActiveSlot] != D3D12_RESOURCE_STATE_RESOLVE_DEST)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                    tex->m_FeedbackReadbackBuffers[m_ActiveSlot].Get(),
+                    tex->m_FeedbackReadbackStates[m_ActiveSlot],
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST));
+                tex->m_FeedbackReadbackStates[m_ActiveSlot] = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+            }
+        }
+        if (!barriers.empty())
+            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+
+        // Decode each feedback map once into this slot's readback buffer.
+        for (const RegisteredEntry& entry : slot.CapturedEntries)
+        {
+            SparseTexture* tex = entry.Texture;
+            cmdList1->ResolveSubresourceRegion(
+                tex->m_FeedbackReadbackBuffers[m_ActiveSlot].Get(),
+                0u,
+                0u,
+                0u,
+                tex->m_FeedbackResource.Get(),
+                0u,
+                nullptr,
+                DXGI_FORMAT_R8_UINT,
+                D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK);
+        }
+
+        // Batch all post-resolve barriers: feedback RESOLVE_SOURCE -> UNORDERED_ACCESS.
+        barriers.clear();
+        for (const RegisteredEntry& entry : slot.CapturedEntries)
+        {
+            SparseTexture* tex = entry.Texture;
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                tex->m_FeedbackResource.Get(),
+                D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            tex->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        if (!barriers.empty())
+            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+
+        m_ActiveResolved = true;
+        return true;
+    }
+
+    void FeedbackCollector::CommitCapture(uint64_t fenceValue)
+    {
+        if (!m_HasActiveCapture || m_ActiveSlot >= kFeedbackReadbackSlotCount)
+            return;
+
+        ReadbackSlot& slot = m_Slots[m_ActiveSlot];
+        if (m_ActiveResolved && fenceValue != 0u)
+        {
+            slot.Pending = true;
+            slot.FenceValue = fenceValue;
+            m_NextWriteSlot = (m_NextWriteSlot + 1u) % kFeedbackReadbackSlotCount;
+        }
+        else
+        {
+            slot.CapturedEntries.clear();
+        }
+
+        m_HasActiveCapture = false;
+        m_ActiveResolved = false;
+        m_ActiveSlot = UINT32_MAX;
+    }
+
+    bool FeedbackCollector::PollCompletedFeedback(std::vector<FeedbackReadbackResult>& outResults)
+    {
+        outResults.clear();
+
+        while (m_Slots[m_NextReadSlot].Pending)
+        {
+            ReadbackSlot& slot = m_Slots[m_NextReadSlot];
+            if (!Graphics::g_CommandManager.IsFenceComplete(slot.FenceValue))
+                break;
+
+            for (const RegisteredEntry& entry : slot.CapturedEntries)
+            {
+                SparseTexture* tex = entry.Texture;
+                if (tex == nullptr || !tex->HasFeedback())
+                    continue;
+
+                ID3D12Resource* readbackBuf = tex->m_FeedbackReadbackBuffers[m_NextReadSlot].Get();
+                if (readbackBuf == nullptr)
+                    continue;
+
+                const FeedbackGridDesc& grid = tex->GetFeedbackGrid();
+                const size_t byteCount = static_cast<size_t>(grid.GridWidth) * static_cast<size_t>(grid.GridHeight);
+                if (byteCount == 0u)
+                    continue;
+
+                const D3D12_RANGE readRange = { 0u, byteCount };
+                const D3D12_RANGE emptyWriteRange = { 0u, 0u };
+                void* mapped = nullptr;
+                if (SUCCEEDED(readbackBuf->Map(0u, &readRange, &mapped)) && mapped != nullptr)
+                {
+                    FeedbackReadbackResult result;
+                    result.TextureId = entry.TextureId;
+                    result.Texture = tex;
+                    result.Grid = grid;
+                    result.MinMipData.resize(byteCount);
+                    std::memcpy(result.MinMipData.data(), mapped, byteCount);
+                    readbackBuf->Unmap(0u, &emptyWriteRange);
+
+                    ResolveMinMipPageRequests(
+                        tex->GetTilingLayout(),
+                        grid.RegionWidthTexels,
+                        grid.RegionHeightTexels,
+                        result.MinMipData.data(),
+                        result.MinMipData.size(),
+                        result.RequestedTiles);
+                    outResults.push_back(std::move(result));
+                }
+            }
+
+            slot.Pending = false;
+            slot.FenceValue = 0u;
+            slot.CapturedEntries.clear();
+            m_NextReadSlot = (m_NextReadSlot + 1u) % kFeedbackReadbackSlotCount;
+        }
+
+        return !outResults.empty();
+    }
+
+    void InitializeSceneFeedback(const Model& model)
+    {
+        s_SceneFeedbackCollector.Reset();
+        for (size_t i = 0; i < model.m_SparseTextures.size(); ++i)
+        {
+            if (model.m_SparseTextures[i] != nullptr && model.m_SparseTextures[i]->HasFeedback())
+            {
+                s_SceneFeedbackCollector.RegisterTexture(
+                    static_cast<uint32_t>(i),
+                    model.m_SparseTextures[i].get());
+            }
+        }
+    }
+
+    void ShutdownSceneFeedback()
+    {
+        s_SceneFeedbackCollector.Reset();
+    }
+
+    bool PollSceneFeedback(std::vector<FeedbackReadbackResult>* outResults)
+    {
+        if (outResults != nullptr)
+            return s_SceneFeedbackCollector.PollCompletedFeedback(*outResults);
+
+        std::vector<FeedbackReadbackResult> discarded;
+        return s_SceneFeedbackCollector.PollCompletedFeedback(discarded);
+    }
+
+    bool BeginSceneFeedbackCapture(CommandContext& ctx)
+    {
+        return s_SceneFeedbackCollector.BeginCapture(ctx, Renderer::s_TextureHeap.GetHeapPointer());
+    }
+
+    bool ResolveSceneFeedbackCapture(CommandContext& ctx)
+    {
+        return s_SceneFeedbackCollector.ResolveCapture(ctx);
+    }
+
+    void CommitSceneFeedbackCapture(uint64_t fenceValue)
+    {
+        s_SceneFeedbackCollector.CommitCapture(fenceValue);
     }
 }

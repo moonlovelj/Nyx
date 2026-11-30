@@ -16,6 +16,7 @@
 
 #include "ModelLoader.h"
 #include "MaterialBindingTable.h"
+#include "TextureStreaming.h"
 #include "GeometryPageLayout.h"
 #include "Renderer.h"
 #include "Model.h"
@@ -136,7 +137,33 @@ static bool LoadMaterialsInternal(Model& model,
         }
     }
 
+    const bool vtEnabled =
+        TextureStreaming::IsVirtualTexturingEnabled() &&
+        Graphics::g_bVirtualTexturingSupported;
+    if (vtEnabled && maxTextureSize != 0u)
+    {
+        Utility::Printf(
+            "Virtual Texturing enabled: ignoring -textureMaxSize (%u) for sparse VT textures (resident fallbacks still honor it).\n",
+            maxTextureSize);
+    }
+
+    std::vector<bool> textureSamplerCompatible(numTextures, true);
+    for (const MaterialTextureBindingData& binding : materialBindings)
+    {
+        if (binding.TextureId == MATERIAL_INVALID_TEXTURE_ID || binding.TextureId >= numTextures)
+            continue;
+        const auto addrU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(binding.AddressU);
+        const auto addrV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(binding.AddressV);
+        if (!TextureStreaming::IsSamplerAddressModeAllowedForFeedback(
+                Graphics::g_SamplerFeedbackTier, addrU, addrV))
+        {
+            textureSamplerCompatible[binding.TextureId] = false;
+        }
+    }
+
     model.textures.resize(numTextures);
+    model.m_SparseTextures.clear();
+    model.m_SparseTextures.resize(numTextures);
     model.m_VtContainer.reset();
 
     if (!nyxvtFilePath.empty() && numTextures > 0)
@@ -167,6 +194,47 @@ static bool LoadMaterialsInternal(Model& model,
             Graphics::NyxVtTextureDesc vtDesc;
             if (model.m_VtContainer->GetTextureDesc(static_cast<uint32_t>(ti), vtDesc) && vtDesc.IsValid())
             {
+                if (vtEnabled)
+                {
+                    auto sparseTex = std::make_unique<TextureStreaming::SparseTexture>();
+                    TextureStreaming::SparseTextureCreateOptions vtOpts;
+                    vtOpts.FallbackMaxSize = maxTextureSize;
+                    vtOpts.ForceSRGB = false;
+                    vtOpts.EnableVirtualTexturing = true;
+                    vtOpts.SamplerAddressingCompatible = textureSamplerCompatible[ti];
+
+                    const D3D12_CPU_DESCRIPTOR_HANDLE srvHandle =
+                        Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    std::string vtError;
+                    if (SUCCEEDED(TextureStreaming::CreateSparseTextureFromNyxVt(
+                        g_Device,
+                        g_CommandManager.GetGraphicsQueue().GetCommandQueue(),
+                        *model.m_VtContainer,
+                        static_cast<uint32_t>(ti),
+                        vtOpts,
+                        srvHandle,
+                        *sparseTex,
+                        &vtError)))
+                    {
+                        if (sparseTex->HasFeedback())
+                        {
+                            DescriptorHandle feedbackUav = Renderer::s_TextureHeap.Alloc(1);
+                            const uint32_t feedbackIndex = Renderer::s_TextureHeap.GetOffsetOfHandle(feedbackUav);
+                            if (!sparseTex->BindFeedbackDescriptor(g_Device, feedbackUav, feedbackIndex))
+                            {
+                                Utility::Printf("Warning: Failed to bind sampler feedback UAV for texture %zu.\n", ti);
+                            }
+                        }
+                        model.m_SparseTextures[ti] = std::move(sparseTex);
+                        continue;
+                    }
+                    else if (!vtError.empty())
+                    {
+                        Utility::Printf("Warning: Sparse VT load failed for texture %zu (%s); falling back to resident.\n",
+                            ti, vtError.c_str());
+                    }
+                }
+
                 model.textures[ti] = TextureManager::LoadNyxVtTexture(
                     model.m_VtContainer, static_cast<uint32_t>(ti), kMagenta2D, false, maxTextureSize);
                 continue;
@@ -197,10 +265,14 @@ static bool LoadMaterialsInternal(Model& model,
             {
                 DescriptorHandle srvHandle = Renderer::s_TextureHeap.Alloc(1);
                 cachedIdx = Renderer::s_TextureHeap.GetOffsetOfHandle(srvHandle);
+                const D3D12_CPU_DESCRIPTOR_HANDLE srcSrv =
+                    (model.m_SparseTextures[textureId] != nullptr && model.m_SparseTextures[textureId]->IsValid())
+                        ? model.m_SparseTextures[textureId]->GetSRV()
+                        : model.textures[textureId].GetSRV();
                 g_Device->CopyDescriptorsSimple(
                     1,
                     srvHandle,
-                    model.textures[textureId].GetSRV(),
+                    srcSrv,
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
             return cachedIdx;
@@ -219,6 +291,22 @@ static bool LoadMaterialsInternal(Model& model,
         {
             Utility::Printf("Error: Failed to resolve material texture binding table: %s\n", resolveError.c_str());
             return false;
+        }
+
+        for (MaterialTextureBinding& binding : model.m_MaterialTextureBindingsCPU)
+        {
+            if (binding.TextureId == MATERIAL_INVALID_TEXTURE_ID || binding.TextureId >= numTextures)
+                continue;
+            const TextureStreaming::SparseTexture* sparseTex = model.m_SparseTextures[binding.TextureId].get();
+            if (sparseTex != nullptr &&
+                sparseTex->HasFeedback() &&
+                sparseTex->GetFeedbackDescriptorIndex() != MATERIAL_INVALID_DESCRIPTOR_INDEX)
+            {
+                binding.Flags |= MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE;
+                binding.FeedbackDescriptorIndex = sparseTex->GetFeedbackDescriptorIndex();
+                binding.UvOffsetAndReserved[2] =
+                    static_cast<float>(sparseTex->GetTilingLayout().GetFirstResidentMip());
+            }
         }
     }
 

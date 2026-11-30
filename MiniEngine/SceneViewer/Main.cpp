@@ -27,6 +27,7 @@
 #include "TextureConvert.h"
 #include "ModelInstanceManager.h"
 #include "GeometryStreaming.h"
+#include "TextureStreaming.h"
 #include "imgui.h"
 #include <chrono>
 #include <algorithm>
@@ -700,6 +701,9 @@ void SceneViewer::RenderScene( void )
             gfxContext.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, true);
             gfxContext.ClearColor(g_SceneColorBuffer);
 
+            TextureStreaming::PollSceneFeedback();
+            TextureStreaming::BeginSceneFeedbackCapture(gfxContext);
+
             Renderer::RenderVisibility(gfxContext, mainView, frameConstants);
 
             Renderer::VirtualShadowMap::MarkRequestedPages(gfxContext, mainView);
@@ -709,6 +713,8 @@ void SceneViewer::RenderScene( void )
             Renderer::ResolveVBufferToGBuffer(gfxContext, mainView, frameConstants);
 
             Renderer::VirtualShadowMap::RenderDirectionalPhysicalPagesDepth(gfxContext, frameConstants);
+
+            TextureStreaming::ResolveSceneFeedbackCapture(gfxContext);
 
             XeGTAO::Render(gfxContext, viewConstants.ProjMatrix);
 
@@ -750,7 +756,8 @@ void SceneViewer::RenderScene( void )
             MotionBlur::RenderObjectBlur(gfxContext, g_VelocityBuffer);
     }
 
-    gfxContext.Finish();
+    const uint64_t sceneRenderFence = gfxContext.Finish();
+    TextureStreaming::CommitSceneFeedbackCapture(sceneRenderFence);
     Reconstruction::Render();
     Reconstruction::CaptureDiagnostics(m_Camera.GetNearClip(), m_Camera.GetFarClip());
     ModelInstanceManager::CommitRenderedTransforms();

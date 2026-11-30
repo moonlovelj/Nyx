@@ -27,6 +27,7 @@
 #include <fstream>
 #include "ConstantBuffers.h"
 #include "MaterialBindingShared.h"
+#include "TextureStreaming.h"
 #include "InstanceResourceManager.h"
 #include <cstdint>
 #include <map>
@@ -154,6 +155,7 @@ public:
 
     std::unique_ptr<GraphNode[]> m_SceneGraph;
     std::vector<TextureRef> textures;
+    std::vector<std::unique_ptr<TextureStreaming::SparseTexture>> m_SparseTextures;
     std::unique_ptr<uint8_t[]> m_KeyFrameData;
     std::unique_ptr<AnimationCurve[]> m_CurveData;
     std::unique_ptr<AnimationSet[]> m_Animations;

@@ -6,6 +6,7 @@
 #include "ConstantBuffers.h"
 #include "CommandBucketer.h"
 #include "GeometryStreaming.h"
+#include "TextureStreaming.h"
 #include "ObjectMotion.h"
 #include "../Core/Math/Random.h"
 
@@ -181,6 +182,7 @@ namespace ModelInstanceManager
             Cleanup();
             return false;
         }
+        TextureStreaming::InitializeSceneFeedback(*sourceModel);
         return true;
 	}
 
@@ -266,6 +268,7 @@ namespace ModelInstanceManager
         s_SceneObjectUpdates.clear();
         s_HasPublishedMeshTransforms = false;
 		GeometryStreaming::Shutdown();
+        TextureStreaming::ShutdownSceneFeedback();
 		s_ModelInstances.clear();
 		s_SourceModel.reset();
 		InstanceResourceManager::Cleanup();

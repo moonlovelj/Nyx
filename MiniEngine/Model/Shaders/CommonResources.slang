@@ -60,9 +60,19 @@ DescriptorHandle<T> GetResourceDescriptorHandle<T : IOpaqueDescriptor>(uint desc
     return DescriptorHandle<T>(uint2(descriptorIndex, 0));
 }
 
+DescriptorHandle<T> GetNonUniformResourceDescriptorHandle<T : IOpaqueDescriptor>(uint descriptorIndex)
+{
+    return DescriptorHandle<T>(uint2(NonUniformResourceIndex(descriptorIndex), 0));
+}
+
 SamplerState GetSamplerDescriptor(uint descriptorIndex)
 {
     return DescriptorHandle<SamplerState>(uint2(descriptorIndex, 0));
+}
+
+SamplerState GetNonUniformSamplerDescriptor(uint descriptorIndex)
+{
+    return DescriptorHandle<SamplerState>(uint2(NonUniformResourceIndex(descriptorIndex), 0));
 }
 
 // Mirrors C++ InstanceConstants in ConstantBuffers.h.
@@ -473,8 +483,26 @@ float4 SampleMaterialBinding(MaterialTextureBinding binding, float2 uv, float4 f
     }
 
     float2 transformedUv = ApplyMaterialUvTransform(binding, uv);
-    Texture2D<float4> tex = GetResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
-    SamplerState samp = GetSamplerDescriptor(binding.SamplerDescriptorIndex);
+    Texture2D<float4> tex = GetNonUniformResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
+    SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
+
+    if ((binding.Flags & MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE) != 0u &&
+        binding.FeedbackDescriptorIndex != MATERIAL_INVALID_DESCRIPTOR_INDEX)
+    {
+        FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP> feedbackTex =
+            GetNonUniformResourceDescriptorHandle<FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP>>(
+                binding.FeedbackDescriptorIndex);
+        feedbackTex.WriteSamplerFeedback(tex, samp, transformedUv);
+
+        uint status = 0u;
+        float4 sampled = tex.Sample(samp, transformedUv, int2(0, 0), 0.0f, status);
+        if (!CheckAccessFullyMapped(status))
+        {
+            sampled = tex.Sample(samp, transformedUv, int2(0, 0), binding.UvOffsetAndReserved.z);
+        }
+        return sampled;
+    }
+
     return tex.Sample(samp, transformedUv);
 }
 

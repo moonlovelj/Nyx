@@ -48,7 +48,7 @@ struct MaterialTextureBinding
     uint32_t Flags;                   // MATERIAL_BINDING_FLAG_*
     uint32_t TextureId;               // Scene texture / .nyxvt textureId (INVALID for default textures)
     float UvTransform0[4];            // xy = row0 (m00, m01), zw = row1 (m10, m11); identity = (1, 0, 0, 1)
-    float UvOffsetAndReserved[4];     // xy = offset (tx, ty), zw = reserved (0, 0)
+    float UvOffsetAndReserved[4];     // xy = offset (tx, ty), z = resident mip fallback (VT), w = reserved (0)
 #else
     uint Usage;
     uint TextureDescriptorIndex;

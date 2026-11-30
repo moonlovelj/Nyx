@@ -54,7 +54,28 @@ float4 SampleTextureWithDerivs(
     // SampleGrad ignores implicit derivative bias: scale both gradients equally
     // to shift the selected mip while preserving the anisotropic footprint ratio.
     const float gradientScale = g_ResolveVBufferToGBuffer.MaterialGradientScale;
-    return texture.SampleGrad(texSampler, uv, uv_dx * gradientScale, uv_dy * gradientScale);
+    const float2 scaledDx = uv_dx * gradientScale;
+    const float2 scaledDy = uv_dy * gradientScale;
+
+    if ((binding.Flags & MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE) != 0u &&
+        binding.FeedbackDescriptorIndex != MATERIAL_INVALID_DESCRIPTOR_INDEX)
+    {
+        FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP> feedbackTex =
+            GetNonUniformResourceDescriptorHandle<FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP>>(
+                binding.FeedbackDescriptorIndex);
+        feedbackTex.WriteSamplerFeedbackGrad(texture, texSampler, uv, scaledDx, scaledDy);
+
+        uint status = 0u;
+        float4 sampled = texture.SampleGrad(texSampler, uv, scaledDx, scaledDy, int2(0, 0), 0.0f, status);
+        if (!CheckAccessFullyMapped(status))
+        {
+            sampled = texture.SampleGrad(
+                texSampler, uv, scaledDx, scaledDy, int2(0, 0), binding.UvOffsetAndReserved.z);
+        }
+        return sampled;
+    }
+
+    return texture.SampleGrad(texSampler, uv, scaledDx, scaledDy);
 }
 
 float4 SampleTextureWithDerivs(
@@ -72,8 +93,8 @@ float4 SampleTextureWithDerivs(
         return fallbackValue;
     }
 
-    Texture2D<float4> tex = GetResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
-    SamplerState samp = GetSamplerDescriptor(binding.SamplerDescriptorIndex);
+    Texture2D<float4> tex = GetNonUniformResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
+    SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
     return SampleTextureWithDerivs(vsOutput, tex, samp, binding, psoFlags);
 }
 

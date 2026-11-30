@@ -34,6 +34,7 @@ void Model::Destroy()
     m_NumNodes = 0;
     m_NumMeshes = 0;
     m_SceneGraph = nullptr;
+    m_SparseTextures.clear();
     m_VtContainer.reset();
     m_NyxVtFilePath.clear();
 }
