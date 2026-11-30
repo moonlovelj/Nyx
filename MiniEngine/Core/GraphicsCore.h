@@ -57,6 +57,9 @@ namespace Graphics
     extern bool g_bTypedUAVLoadSupport_R11G11B10_FLOAT;
     extern bool g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT;
     extern bool g_bUnalignedBlockTexturesSupported;
+    extern D3D12_TILED_RESOURCES_TIER g_TiledResourcesTier;
+    extern D3D12_SAMPLER_FEEDBACK_TIER g_SamplerFeedbackTier;
+    extern bool g_bVirtualTexturingSupported;
 
     extern DescriptorAllocator g_DescriptorAllocator[];
     inline D3D12_CPU_DESCRIPTOR_HANDLE AllocateDescriptor( D3D12_DESCRIPTOR_HEAP_TYPE Type, UINT Count = 1 )

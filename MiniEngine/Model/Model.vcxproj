@@ -131,6 +131,7 @@
     <ClInclude Include="Renderer.h" />
     <ClInclude Include="StructsIO.h" />
     <ClInclude Include="TextureConvert.h" />
+    <ClInclude Include="TextureStreaming.h" />
     <ClInclude Include="VirtualShadowMap.h" />
     <ClInclude Include="VirtualShadowMapCullShared.h" />
     <ClInclude Include="VirtualShadowMapShared.h" />
@@ -173,6 +174,7 @@
     <ClCompile Include="ParticleEffects.cpp" />
     <ClCompile Include="Renderer.cpp" />
     <ClCompile Include="TextureConvert.cpp" />
+    <ClCompile Include="TextureStreaming.cpp" />
     <ClCompile Include="VirtualShadowMap.cpp" />
   </ItemGroup>
   <ItemGroup>

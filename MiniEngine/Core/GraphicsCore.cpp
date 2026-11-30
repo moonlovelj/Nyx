@@ -51,6 +51,9 @@ namespace Graphics
     bool g_bTypedUAVLoadSupport_R11G11B10_FLOAT = false;
     bool g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT = false;
     bool g_bUnalignedBlockTexturesSupported = false;
+    D3D12_TILED_RESOURCES_TIER g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    D3D12_SAMPLER_FEEDBACK_TIER g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+    bool g_bVirtualTexturingSupported = false;
 
     ID3D12Device2* g_Device = nullptr;
     static ComPtr<IDXGIAdapter3> s_MemoryAdapter;
@@ -411,9 +414,15 @@ void Graphics::Initialize(bool RequireDXRSupport)
     // need to either have the hardware do typed UAV loads of R11G11B10_FLOAT or we need to manually
     // decode an R32_UINT representation of the same buffer.  This code determines if we get the hardware
     // load support.
+    g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+    g_bVirtualTexturingSupported = false;
+
     D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureData = {};
     if (SUCCEEDED(g_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureData, sizeof(FeatureData))))
     {
+        g_TiledResourcesTier = FeatureData.TiledResourcesTier;
+
         if (FeatureData.TypedUAVLoadAdditionalFormats)
         {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT Support =
@@ -436,6 +445,20 @@ void Graphics::Initialize(bool RequireDXRSupport)
             }
         }
     }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 Options7 = {};
+    if (SUCCEEDED(g_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &Options7, sizeof(Options7))))
+    {
+        g_SamplerFeedbackTier = Options7.SamplerFeedbackTier;
+    }
+
+    g_bVirtualTexturingSupported =
+        (g_TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2) &&
+        (g_SamplerFeedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9);
+    Utility::Printf("D3D12 VirtualTexturingSupported: %s (TiledResourcesTier=%u, SamplerFeedbackTier=%u)\n",
+        g_bVirtualTexturingSupported ? "true" : "false",
+        static_cast<uint32_t>(g_TiledResourcesTier),
+        static_cast<uint32_t>(g_SamplerFeedbackTier));
 
     g_bUnalignedBlockTexturesSupported = QueryUnalignedBlockTexturesSupported(g_Device);
     Utility::Printf("D3D12 UnalignedBlockTexturesSupported: %s\n", g_bUnalignedBlockTexturesSupported ? "true" : "false");
@@ -488,6 +511,10 @@ void Graphics::Shutdown( void )
 
     s_MemoryAdapter.Reset();
     s_DedicatedVideoMemory = 0;
+    g_bUnalignedBlockTexturesSupported = false;
+    g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+    g_bVirtualTexturingSupported = false;
     if (g_Device != nullptr)
     {
         g_Device->Release();
