@@ -5,6 +5,7 @@
 #include "../Core/ReadbackBuffer.h"
 #include "../Core/GraphicsCore.h"
 #include "../Core/EngineTuning.h"
+#include "../Core/TemporalEffects.h"
 #include "Model.h"
 #include "Renderer.h"
 #include "ModelInstanceManager.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <intrin.h>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -58,14 +60,54 @@ namespace GeometryStreaming
 	};
 	std::vector<PageResidency> m_PageTableCPU;
 
+    static BoolVar s_AdaptiveLod("Renderer/Geometry Streaming/Adaptive LOD", true);
+    static float s_SmoothedVramLoad = 0.0f;
+    static float s_AdaptiveLodScale = 1.0f;
+
+    static float QueryVramLoad()
+    {
+        Graphics::VideoMemoryInfo memory{};
+        return (Graphics::QueryVideoMemoryInfo(memory) && memory.Budget > 0)
+            ? static_cast<float>(static_cast<double>(memory.CurrentUsage) / static_cast<double>(memory.Budget))
+            : 0.0f;
+    }
+
+    static bool IsVramPressured()
+    {
+        return s_AdaptiveLod && s_SmoothedVramLoad > 0.85f;
+    }
+
+    static void UpdateAdaptiveLod()
+    {
+        if (!s_AdaptiveLod)
+        {
+            s_AdaptiveLodScale = 1.0f;
+            s_SmoothedVramLoad = QueryVramLoad();
+            return;
+        }
+        if (Renderer::IsCullFrozen())
+            return;
+
+        const float load = QueryVramLoad();
+        s_SmoothedVramLoad += (load - s_SmoothedVramLoad) * 0.05f;
+        if (s_SmoothedVramLoad > 0.85f)
+            s_AdaptiveLodScale *= 1.02f;
+        else if (s_SmoothedVramLoad < 0.70f)
+            s_AdaptiveLodScale *= 0.995f;
+        s_AdaptiveLodScale = std::clamp(s_AdaptiveLodScale, 1.0f, 64.0f);
+    }
+
     static ReadOnlyVar s_StreamingInfo("Renderer/Geometry Streaming", [] {
         uint64_t residentPages = 0;
         for (size_t index = 0; index < s_ChunkLifetimes.size(); ++index)
             if (m_GeometryChunksGPU[index].GetResource())
                 residentPages += m_SlotsPerChunk - s_ChunkLifetimes[index].FreeSlots.size();
         // Allocated bytes include empty chunks and resources awaiting their retirement fence.
+        char adaptiveText[96];
+        std::snprintf(adaptiveText, sizeof(adaptiveText), " | LOD scale: %.2fx | VRAM: %.0f%% (avg %.0f%%)",
+            GetAdaptiveLodScale(), QueryVramLoad() * 100.0f, s_SmoothedVramLoad * 100.0f);
         return std::to_string(residentPages) + " pages | " +
-            std::to_string(s_AllocatedBytes >> 20) + " MiB (chunks)";
+            std::to_string(s_AllocatedBytes >> 20) + " MiB (chunks)" + adaptiveText;
     });
 
     std::deque<uint32_t> m_PagesToLoad;
@@ -231,8 +273,9 @@ namespace GeometryStreaming
                 continue;
             }
             if (!m_GeometryChunksGPU[index].GetResource()) continue;
+            const auto retireDelay = IsVramPressured() ? std::chrono::seconds(1) : std::chrono::seconds(5);
             if (lifetime.FreeSlots.size() != m_SlotsPerChunk ||
-                now - lifetime.EmptySince < std::chrono::seconds(5) ||
+                now - lifetime.EmptySince < retireDelay ||
                 s_FreeSlotCount - m_SlotsPerChunk < m_PendingPageCount) continue;
             s_FreeSlotCount -= m_SlotsPerChunk;
             lifetime.FreeSlots.clear();
@@ -495,6 +538,11 @@ uint32_t GeometryStreaming::GetUploadVersion()
 	return s_UploadVersion;
 }
 
+float GeometryStreaming::GetAdaptiveLodScale()
+{
+    return s_AdaptiveLod ? s_AdaptiveLodScale : 1.0f;
+}
+
 bool GeometryStreaming::Initialize(const Model& model)
 {
 
@@ -528,6 +576,8 @@ bool GeometryStreaming::Initialize(const Model& model)
 	m_GeometryChunksGPU.clear();
     s_AllocatedBytes = 0;
     s_LastAllocationResult = S_OK;
+    s_SmoothedVramLoad = QueryVramLoad();
+    s_AdaptiveLodScale = 1.0f;
 
 	uint32_t numNodes = static_cast<uint32_t>(nodes.size());
 	m_HierarchyNodesGPU.Create(L"Hierarchy Nodes GPU", numNodes, sizeof(Renderer::HierarchyNode), nodes.data());
@@ -654,6 +704,8 @@ void GeometryStreaming::Shutdown()
     s_ChunkLifetimes.clear();
     s_AllocatedBytes = 0;
     s_LastAllocationResult = S_OK;
+    s_SmoothedVramLoad = 0.0f;
+    s_AdaptiveLodScale = 1.0f;
 	m_HierarchyNodesGPU.Destroy();
     m_GroupNodeIndicesGPU.Destroy();
 	for (auto& chunk : m_GeometryChunksGPU)
@@ -682,6 +734,8 @@ void GeometryStreaming::Update(uint32_t frameIndex)
 
 	Model* sourceModel = ModelInstanceManager::GetSourceModel();
 	if (nullptr == sourceModel) return;
+
+    UpdateAdaptiveLod();
 
 	// A frozen/absent main-view cull cannot refresh the pages referenced by
 	// its cached visible list. On resume, wait for feedback from a new cull.
@@ -791,7 +845,9 @@ namespace GeometryStreaming
 {
     static bool CanEvict(const PageResidency& page, uint32_t frame)
     {
-        return !page.IsPinned && !page.IsLoading && frame >= page.LastUsedFrame && frame - page.LastUsedFrame > 32;
+        const uint32_t evictAge = std::max(32u,
+            TemporalEffects::GetFrameState().sequenceLength + kNumReadbackBuffers);
+        return !page.IsPinned && !page.IsLoading && frame >= page.LastUsedFrame && frame - page.LastUsedFrame > evictAge;
     }
 
     static void EvictPage(uint32_t pageIndex, Renderer::GroupDataLocation* locations)

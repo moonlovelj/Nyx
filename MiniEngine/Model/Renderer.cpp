@@ -794,7 +794,8 @@ void Renderer::DAGCull(
     constants["ViewProjMatrix"].Set(viewConstants.ViewProjMatrix);
     constants["ViewerPos"].Set(viewConstants.ViewerPos);
     constants["LodScale"].Set(viewConstants.LodScale);
-    constants["PixelErrorThreshold"].Set(static_cast<float>(PixelErrorThreshold));
+    constants["PixelErrorThreshold"].Set(
+        static_cast<float>(PixelErrorThreshold) * GeometryStreaming::GetAdaptiveLodScale());
     constants["ProjectionType"].Set(static_cast<uint32_t>(viewConstants.Projection));
     constants["ViewportWidth"].Set(viewConstants.ViewportWidth);
     constants["ViewportHeight"].Set(viewConstants.ViewportHeight);

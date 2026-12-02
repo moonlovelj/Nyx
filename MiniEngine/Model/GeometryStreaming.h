@@ -22,4 +22,5 @@ namespace GeometryStreaming
 	// Called when the main view records a fresh visibility cull.
 	void NotifyCullFrame();
 	uint32_t GetUploadVersion();
+	float GetAdaptiveLodScale();
 }

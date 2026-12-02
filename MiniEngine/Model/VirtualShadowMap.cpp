@@ -2535,7 +2535,8 @@ namespace Renderer::VirtualShadowMap
                 context.SetPipelineState(dagCullPSO);
                 SetCommonResources(binder, frame);
                 ProgramVar constants = binder["g_DAGCull"];
-                constants["PixelErrorThreshold"].Set(static_cast<float>(s_PixelErrorThreshold));
+                constants["PixelErrorThreshold"].Set(
+                    static_cast<float>(s_PixelErrorThreshold) * GeometryStreaming::GetAdaptiveLodScale());
                 constants["ViewportWidth"].Set(kPageSize);
                 constants["ViewportHeight"].Set(kPageSize);
                 BindPhysicalHZBConstants(constants, hzbResources);
