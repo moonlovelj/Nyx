@@ -348,6 +348,7 @@ namespace TextureStreaming
         m_GpuFormat = DXGI_FORMAT_UNKNOWN;
         m_GpuWidth = m_GpuHeight = m_GpuMipCount = m_StartMip = m_ResidentTailTileCount = 0u;
         m_IsSparse = false;
+        m_FeedbackInitialized = false;
     }
 
     uint32_t SparseTexture::GetReadbackBufferCount() const
@@ -372,6 +373,7 @@ namespace TextureStreaming
         device8->CreateSamplerFeedbackUnorderedAccessView(GetResource(), m_FeedbackResource.Get(), shaderVisibleHandle);
         m_FeedbackUavShaderVisible = shaderVisibleHandle;
         m_FeedbackDescriptorIndex = descriptorIndex;
+        m_FeedbackInitialized = false;
         return true;
     }
 

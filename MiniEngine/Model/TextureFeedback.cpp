@@ -177,16 +177,56 @@ namespace TextureStreaming
     }
 
     // -------------------------------------------------------------------------
-    // FeedbackCollector (time-sliced batched Clear / Resolve / Readback)
+    // FeedbackCollector (time-sliced batched Resolve / post-resolve Clear / Readback)
     // -------------------------------------------------------------------------
+
+    void FeedbackCollector::ClearFeedbackTextures(
+        CommandContext& ctx,
+        ID3D12DescriptorHeap* shaderVisibleHeap,
+        const std::vector<SparseTexture*>& textures)
+    {
+        if (textures.empty() || shaderVisibleHeap == nullptr)
+            return;
+
+        ctx.FlushResourceBarriers();
+        ctx.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, shaderVisibleHeap);
+        ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
+
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.reserve(textures.size());
+        for (SparseTexture* tex : textures)
+        {
+            if (tex->m_FeedbackState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                    tex->m_FeedbackResource.Get(), tex->m_FeedbackState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                tex->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+        }
+        if (!barriers.empty())
+            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+
+        const UINT clearValues[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+        barriers.clear();
+        for (SparseTexture* tex : textures)
+        {
+            cmdList->ClearUnorderedAccessViewUint(
+                tex->m_FeedbackUavShaderVisible, tex->m_FeedbackClearUavCpu,
+                tex->m_FeedbackResource.Get(), clearValues, 0u, nullptr);
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(tex->m_FeedbackResource.Get()));
+            tex->m_FeedbackInitialized = true;
+        }
+        cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    }
 
     void FeedbackCollector::Reset()
     {
         m_Entries.clear();
         for (ReadbackSlot& slot : m_Slots)
             slot = {};
-        m_NextBatchCursor = m_NextWriteSlot = m_NextReadSlot = 0u;
+        m_NextBatchCursor = m_PendingBatchCursor = m_NextWriteSlot = m_NextReadSlot = 0u;
         m_ActiveSlot = UINT32_MAX;
+        m_ActiveShaderVisibleHeap = nullptr;
         m_HasActiveCapture = m_ActiveResolved = false;
     }
 
@@ -198,6 +238,7 @@ namespace TextureStreaming
             return;
         for (const RegisteredEntry& e : m_Entries)
             if (e.Texture == texture) return;
+        texture->m_FeedbackInitialized = false;
         m_Entries.push_back(RegisteredEntry{ textureId, texture });
     }
 
@@ -205,20 +246,30 @@ namespace TextureStreaming
     {
         if (m_HasActiveCapture || m_Entries.empty() || shaderVisibleHeap == nullptr)
             return false;
-        ReadbackSlot& slot = m_Slots[m_NextWriteSlot];
-        if (slot.Pending)
-            return false;
 
         std::vector<RegisteredEntry> eligible;
         eligible.reserve(m_Entries.size());
+        std::vector<SparseTexture*> uninitialized;
         for (const RegisteredEntry& e : m_Entries)
         {
             if (e.Texture != nullptr && e.Texture->HasFeedback() &&
                 e.Texture->m_FeedbackUavShaderVisible.IsShaderVisible() &&
                 e.Texture->m_FeedbackClearUavCpu.ptr != D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
+            {
                 eligible.push_back(e);
+                if (!e.Texture->m_FeedbackInitialized)
+                    uninitialized.push_back(e.Texture);
+            }
         }
         if (eligible.empty())
+            return false;
+
+        // One-time 0xFF initialization across all newly registered textures so feedback written
+        // before a texture's first Resolve slice accumulates validly instead of touching undefined data.
+        ClearFeedbackTextures(ctx, shaderVisibleHeap, uninitialized);
+
+        ReadbackSlot& slot = m_Slots[m_NextWriteSlot];
+        if (slot.Pending)
             return false;
 
         const uint32_t n = static_cast<uint32_t>(eligible.size());
@@ -230,38 +281,10 @@ namespace TextureStreaming
         slot.CapturedEntries.reserve(batchCount);
         for (uint32_t i = 0u; i < batchCount; ++i)
             slot.CapturedEntries.push_back(eligible[(m_NextBatchCursor + i) % n]);
-        m_NextBatchCursor = (m_NextBatchCursor + batchCount) % n;
-
-        ctx.FlushResourceBarriers();
-        ctx.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, shaderVisibleHeap);
-        ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
-
-        std::vector<D3D12_RESOURCE_BARRIER> barriers;
-        barriers.reserve(batchCount);
-        for (const RegisteredEntry& e : slot.CapturedEntries)
-        {
-            if (e.Texture->m_FeedbackState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-            {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
-                    e.Texture->m_FeedbackResource.Get(), e.Texture->m_FeedbackState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                e.Texture->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            }
-        }
-        if (!barriers.empty())
-            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-
-        const UINT clearValues[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
-        barriers.clear();
-        for (const RegisteredEntry& e : slot.CapturedEntries)
-        {
-            cmdList->ClearUnorderedAccessViewUint(
-                e.Texture->m_FeedbackUavShaderVisible, e.Texture->m_FeedbackClearUavCpu,
-                e.Texture->m_FeedbackResource.Get(), clearValues, 0u, nullptr);
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(e.Texture->m_FeedbackResource.Get()));
-        }
-        cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        m_PendingBatchCursor = (m_NextBatchCursor + batchCount) % n;
 
         m_ActiveSlot = m_NextWriteSlot;
+        m_ActiveShaderVisibleHeap = shaderVisibleHeap;
         m_HasActiveCapture = true;
         m_ActiveResolved = false;
         return true;
@@ -304,6 +327,8 @@ namespace TextureStreaming
             cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
         barriers.clear();
+        std::vector<SparseTexture*> resolvedTextures;
+        resolvedTextures.reserve(slot.CapturedEntries.size());
         for (const RegisteredEntry& e : slot.CapturedEntries)
         {
             SparseTexture* tex = e.Texture;
@@ -314,8 +339,13 @@ namespace TextureStreaming
             barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
                 tex->m_FeedbackResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             tex->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            resolvedTextures.push_back(tex);
         }
         cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+
+        // Clear after Resolve so textures outside the current time-slice retain accumulated
+        // MIN_MIP feedback (e.g., from cached VSM shadow page renders) until their slice runs.
+        ClearFeedbackTextures(ctx, m_ActiveShaderVisibleHeap, resolvedTextures);
 
         m_ActiveResolved = true;
         return true;
@@ -331,6 +361,7 @@ namespace TextureStreaming
             slot.Pending = true;
             slot.FenceValue = fenceValue;
             m_NextWriteSlot = (m_NextWriteSlot + 1u) % kFeedbackReadbackSlotCount;
+            m_NextBatchCursor = m_PendingBatchCursor;
         }
         else
         {
@@ -338,6 +369,7 @@ namespace TextureStreaming
         }
         m_HasActiveCapture = m_ActiveResolved = false;
         m_ActiveSlot = UINT32_MAX;
+        m_ActiveShaderVisibleHeap = nullptr;
     }
 
     bool FeedbackCollector::PollCompletedFeedback(std::vector<FeedbackReadbackResult>& outResults)

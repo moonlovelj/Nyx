@@ -158,6 +158,7 @@ namespace TextureStreaming
         uint32_t m_StartMip = 0;
         uint32_t m_ResidentTailTileCount = 0;
         bool m_IsSparse = false;
+        bool m_FeedbackInitialized = false;
     };
 
     bool AreVirtualTextureTiersSupported(

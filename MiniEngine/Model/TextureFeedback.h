@@ -19,7 +19,7 @@ namespace TextureStreaming
         std::vector<VirtualTileCoord> RequestedTiles;
     };
 
-    // Time-sliced batched Clear / Resolve / fence-gated CPU Readback across streamable VTs.
+    // Time-sliced batched Resolve / post-resolve Clear / fence-gated CPU Readback across streamable VTs.
     class FeedbackCollector
     {
     public:
@@ -46,13 +46,20 @@ namespace TextureStreaming
             std::vector<RegisteredEntry> CapturedEntries;
         };
 
+        static void ClearFeedbackTextures(
+            CommandContext& ctx,
+            ID3D12DescriptorHeap* shaderVisibleHeap,
+            const std::vector<SparseTexture*>& textures);
+
         std::vector<RegisteredEntry> m_Entries;
         ReadbackSlot m_Slots[kFeedbackReadbackSlotCount];
         uint32_t m_MaxTexturesPerCapture = 0u;
         uint32_t m_NextBatchCursor = 0u;
+        uint32_t m_PendingBatchCursor = 0u;
         uint32_t m_NextWriteSlot = 0u;
         uint32_t m_NextReadSlot = 0u;
         uint32_t m_ActiveSlot = UINT32_MAX;
+        ID3D12DescriptorHeap* m_ActiveShaderVisibleHeap = nullptr;
         bool m_HasActiveCapture = false;
         bool m_ActiveResolved = false;
     };
