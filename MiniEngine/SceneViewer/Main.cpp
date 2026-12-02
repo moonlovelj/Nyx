@@ -632,6 +632,7 @@ void SceneViewer::RenderScene( void )
 
         Renderer::FrameConstants frameConstants;
         frameConstants.EnableSunVsmSampling = g_EnableSunVsmSampling ? 1u : 0u;
+        TextureStreaming::UpdateSceneStreaming(gfxContext);
         Renderer::VirtualShadowMap::BeginFrame();
 
         Renderer::VirtualShadowMap::DirectionalVsmClipmapDesc vsmClipmapDesc;
@@ -701,7 +702,6 @@ void SceneViewer::RenderScene( void )
             gfxContext.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, true);
             gfxContext.ClearColor(g_SceneColorBuffer);
 
-            TextureStreaming::PollSceneFeedback();
             TextureStreaming::BeginSceneFeedbackCapture(gfxContext);
 
             Renderer::RenderVisibility(gfxContext, mainView, frameConstants);
@@ -757,7 +757,7 @@ void SceneViewer::RenderScene( void )
     }
 
     const uint64_t sceneRenderFence = gfxContext.Finish();
-    TextureStreaming::CommitSceneFeedbackCapture(sceneRenderFence);
+    TextureStreaming::CommitSceneStreamingFrame(sceneRenderFence);
     Reconstruction::Render();
     Reconstruction::CaptureDiagnostics(m_Camera.GetNearClip(), m_Camera.GetFarClip());
     ModelInstanceManager::CommitRenderedTransforms();

@@ -10,6 +10,12 @@
     <ClCompile Include="TextureConvert.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="SparseTexture.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TextureFeedback.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="TextureStreaming.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -129,6 +135,12 @@
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="TextureConvert.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SparseTexture.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="TextureFeedback.h">
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="TextureStreaming.h">

@@ -224,6 +224,16 @@ static bool LoadMaterialsInternal(Model& model,
                             {
                                 Utility::Printf("Warning: Failed to bind sampler feedback UAV for texture %zu.\n", ti);
                             }
+
+                            if (sparseTex->HasMinMip())
+                            {
+                                DescriptorHandle minMipSrv = Renderer::s_TextureHeap.Alloc(1);
+                                const uint32_t minMipIndex = Renderer::s_TextureHeap.GetOffsetOfHandle(minMipSrv);
+                                if (!sparseTex->BindMinMipDescriptor(g_Device, minMipSrv, minMipIndex))
+                                {
+                                    Utility::Printf("Warning: Failed to bind MinMip residency SRV for texture %zu.\n", ti);
+                                }
+                            }
                         }
                         model.m_SparseTextures[ti] = std::move(sparseTex);
                         continue;
@@ -293,8 +303,9 @@ static bool LoadMaterialsInternal(Model& model,
             return false;
         }
 
-        for (MaterialTextureBinding& binding : model.m_MaterialTextureBindingsCPU)
+        for (size_t i = 0; i < model.m_MaterialTextureBindingsCPU.size(); ++i)
         {
+            MaterialTextureBinding& binding = model.m_MaterialTextureBindingsCPU[i];
             if (binding.TextureId == MATERIAL_INVALID_TEXTURE_ID || binding.TextureId >= numTextures)
                 continue;
             const TextureStreaming::SparseTexture* sparseTex = model.m_SparseTextures[binding.TextureId].get();
@@ -302,10 +313,9 @@ static bool LoadMaterialsInternal(Model& model,
                 sparseTex->HasFeedback() &&
                 sparseTex->GetFeedbackDescriptorIndex() != MATERIAL_INVALID_DESCRIPTOR_INDEX)
             {
-                binding.Flags |= MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE;
-                binding.FeedbackDescriptorIndex = sparseTex->GetFeedbackDescriptorIndex();
-                binding.UvOffsetAndReserved[2] =
-                    static_cast<float>(sparseTex->GetTilingLayout().GetFirstResidentMip());
+                const auto addrU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(materialBindings[i].AddressU);
+                const auto addrV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(materialBindings[i].AddressV);
+                TextureStreaming::PopulateMaterialBindingVirtualTexture(binding, *sparseTex, addrU, addrV);
             }
         }
     }

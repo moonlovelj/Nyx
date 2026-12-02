@@ -6,21 +6,992 @@
 #include "../Core/CommandListManager.h"
 #include "../Core/EngineTuning.h"
 #include "../Core/GraphicsCore.h"
-#include "../Core/Math/Common.h"
-#include "../Core/NyxVtLoader.h"
 #include "../Core/Util/CommandLineArg.h"
 
 #include <algorithm>
-#include <bit>
-#include <cstring>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace TextureStreaming
 {
     namespace
     {
-        BoolVar s_EnableVirtualTexturing("Renderer/Virtual Texturing", true);
+        using Clock = std::chrono::steady_clock;
+
+        constexpr uint32_t kDefaultTilesPerHeap = 512u; // 32 MiB per heap chunk (512 * 64 KiB)
+        constexpr uint32_t kAmpleEvictAgeFrames = 120u;
+        constexpr uint32_t kTightEvictAgeFrames = 60u;
+        constexpr auto kEmptyHeapRetireDelay = std::chrono::seconds(5);
+
+        enum class MemoryPressure : uint8_t { Ample, Tight, OverBudget };
+
+        struct TileSlotRef
+        {
+            uint16_t HeapIdx = UINT16_MAX;
+            uint16_t SlotIdx = UINT16_MAX;
+            bool IsValid() const { return HeapIdx != UINT16_MAX && SlotIdx != UINT16_MAX; }
+        };
+
+        struct HeapChunk
+        {
+            Microsoft::WRL::ComPtr<ID3D12Heap> Heap;
+            std::vector<uint16_t> FreeSlots;
+            uint32_t PendingDeferredCount = 0u;
+            Clock::time_point EmptySince{};
+            uint64_t RetireFence = 0u;
+            Microsoft::WRL::ComPtr<ID3D12Heap> RetiredHeap;
+
+            bool IsActive() const { return Heap != nullptr; }
+            bool IsCompletelyEmpty(uint32_t tilesPerHeap) const
+            {
+                return IsActive() && FreeSlots.size() == tilesPerHeap && PendingDeferredCount == 0u;
+            }
+        };
+
+        MemoryPressure QueryMemoryPressure(uint64_t heapChunkBytes)
+        {
+            Graphics::VideoMemoryInfo mem = {};
+            if (!Graphics::QueryVideoMemoryInfo(mem) || mem.Budget == 0u)
+                return MemoryPressure::Ample;
+            if (mem.CurrentUsage > mem.Budget)
+                return MemoryPressure::OverBudget;
+            const uint64_t headroom = std::max<uint64_t>(256ull << 20, mem.Budget / 10u);
+            return (mem.CurrentUsage + heapChunkBytes + headroom <= mem.Budget)
+                ? MemoryPressure::Ample
+                : MemoryPressure::Tight;
+        }
+
+        // Dynamic chunked physical page pool, background ReadTile + LZ4 I/O workers, time-sliced LRU
+        // eviction with VRAM-pressure watermarks, fence-gated slot/heap reclamation, and SceneGeneration filtering.
+        struct TextureStreamer
+        {
+            enum class TileState : uint8_t { Unmapped, QueuedOrReading, ReadyToUpload, Mapped };
+            using StagingBufferPtr = std::unique_ptr<std::array<uint8_t, kTileStagingBufferBytes>>;
+
+            struct ManagedTile
+            {
+                VirtualTileCoord Coord = {};
+                TileState State = TileState::Unmapped;
+                TileSlotRef Slot = {};
+                uint32_t UnusedCollections = 0u;
+                uint64_t LastUsedFrame = 0u;
+                uint64_t LastTouchedTick = 0u;
+                uint64_t RetryNotBeforeFrame = 0u;
+            };
+
+            struct ManagedTexture
+            {
+                uint32_t NyxVtTextureId = 0u;
+                SparseTexture* Texture = nullptr;
+                std::vector<uint32_t> MipTileOffsets;
+                std::vector<ManagedTile> Tiles;
+                std::vector<uint8_t> TileResidentFlags;
+                std::vector<uint8_t> MinMipCpuData;
+                bool MinMipDirty = false;
+            };
+
+            struct IoReadRequest
+            {
+                uint64_t SceneGeneration = 0u;
+                std::shared_ptr<const Graphics::NyxVtContainer> Container;
+                uint32_t ManagedTexIdx = 0u;
+                uint32_t NyxVtTexId = 0u;
+                VirtualTileCoord Coord = {};
+                uint32_t FlatTileIdx = 0u;
+            };
+
+            struct IoReadResult
+            {
+                uint64_t SceneGeneration = 0u;
+                uint32_t ManagedTexIdx = 0u;
+                uint32_t FlatTileIdx = 0u;
+                StagingBufferPtr StagingBuffer;
+                uint32_t ValidBytes = 0u;
+                bool Success = false;
+            };
+
+            struct ReadyTile
+            {
+                uint32_t ManagedTexIdx = 0u;
+                uint32_t FlatTileIdx = 0u;
+                StagingBufferPtr StagingBuffer;
+                uint32_t ValidBytes = 0u;
+            };
+
+            bool Initialized = false;
+            ID3D12Device* Device = nullptr;
+            uint32_t TilesPerHeap = kDefaultTilesPerHeap;
+            uint32_t MaxTileUploadsPerFrame = 32u;
+            uint32_t MaxTileEvictionsPerFrame = 32u;
+            uint32_t MaxPendingIoReads = 128u;
+            uint32_t MaxFeedbackTexturesPerFrame = 256u; // 0 = unlimited
+            uint32_t FailedTileRetryCooldownFrames = 30u;
+
+            std::vector<HeapChunk> Heaps;
+            uint32_t ActiveHeapCount = 0u;
+            uint32_t TotalFreeSlots = 0u;
+            uint32_t AllocatedTiles = 0u;
+            uint32_t ResidentTailTiles = 0u;
+            HRESULT LastHeapAllocResult = S_OK;
+
+            std::deque<std::pair<TileSlotRef, uint64_t>> DeferredFreeSlots;
+            std::vector<TileSlotRef> PendingEvictedThisFrame;
+
+            std::shared_ptr<const Graphics::NyxVtContainer> Container;
+            std::vector<ManagedTexture> Textures;
+            FeedbackCollector Collector;
+            std::vector<ReadyTile> ReadyQueue;
+
+            mutable std::mutex IoMutex;
+            std::condition_variable IoCv;
+            std::deque<IoReadRequest> PendingReads;
+            std::deque<IoReadResult> CompletedReads;
+            std::vector<StagingBufferPtr> StagingPool;
+            std::vector<std::thread> Workers;
+            uint32_t ActiveWorkerReads = 0u;
+            bool StopWorkers = false;
+
+            std::atomic<uint64_t> AtomicSceneGen{ 0u };
+            std::atomic<uint32_t> UploadVersion{ 0u };
+            uint64_t SceneGeneration = 0u;
+            uint64_t FrameCounter = 0u;
+            uint64_t TouchTick = 0u;
+            uint64_t LastSubmittedFence = 0u;
+
+            ~TextureStreamer() { Shutdown(); }
+
+            StagingBufferPtr AcquireStaging()
+            {
+                std::lock_guard<std::mutex> lock(IoMutex);
+                if (!StagingPool.empty())
+                {
+                    StagingBufferPtr b = std::move(StagingPool.back());
+                    StagingPool.pop_back();
+                    return b;
+                }
+                return std::make_unique<std::array<uint8_t, kTileStagingBufferBytes>>();
+            }
+
+            void ReleaseStaging(StagingBufferPtr buf)
+            {
+                if (buf == nullptr) return;
+                std::lock_guard<std::mutex> lock(IoMutex);
+                if (StagingPool.size() < static_cast<size_t>(MaxPendingIoReads) + MaxTileUploadsPerFrame)
+                    StagingPool.push_back(std::move(buf));
+            }
+
+            uint16_t AllocateHeapChunk()
+            {
+                if (Device == nullptr || TilesPerHeap == 0u || TilesPerHeap > UINT16_MAX)
+                    return UINT16_MAX;
+
+                uint32_t idx = 0u;
+                while (idx < Heaps.size() && (Heaps[idx].IsActive() || Heaps[idx].RetireFence != 0u))
+                    ++idx;
+                if (idx >= UINT16_MAX)
+                    return UINT16_MAX;
+
+                Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+                const HRESULT hr = Detail::CreateDefaultTextureTileHeap(Device, TilesPerHeap, heap);
+                if (FAILED(hr))
+                {
+                    if (hr != LastHeapAllocResult)
+                        Utility::Printf("TextureStreaming: heap chunk allocation failed (0x%08X)\n", hr);
+                    LastHeapAllocResult = hr;
+                    return UINT16_MAX;
+                }
+                LastHeapAllocResult = S_OK;
+                heap->SetName((L"VT Physical Page Pool Heap #" + std::to_wstring(idx)).c_str());
+
+                if (idx == Heaps.size())
+                    Heaps.emplace_back();
+                HeapChunk& chunk = Heaps[idx];
+                chunk.Heap = std::move(heap);
+                chunk.FreeSlots.resize(TilesPerHeap);
+                for (uint32_t i = 0u; i < TilesPerHeap; ++i)
+                    chunk.FreeSlots[i] = static_cast<uint16_t>(TilesPerHeap - 1u - i);
+                chunk.PendingDeferredCount = 0u;
+                chunk.EmptySince = Clock::now();
+                ++ActiveHeapCount;
+                TotalFreeSlots += TilesPerHeap;
+                return static_cast<uint16_t>(idx);
+            }
+
+            // Best-Fit: prefer the fullest active heap so holes drain out of sparse tail heaps.
+            uint16_t FindAllocationHeap() const
+            {
+                uint16_t best = UINT16_MAX;
+                for (uint32_t i = 0u; i < Heaps.size(); ++i)
+                {
+                    const HeapChunk& h = Heaps[i];
+                    if (!h.IsActive() || h.FreeSlots.empty()) continue;
+                    if (best == UINT16_MAX || h.FreeSlots.size() < Heaps[best].FreeSlots.size())
+                        best = static_cast<uint16_t>(i);
+                }
+                return best;
+            }
+
+            TileSlotRef PopFreeSlot(uint16_t heapIdx)
+            {
+                HeapChunk& h = Heaps[heapIdx];
+                const uint16_t slotIdx = h.FreeSlots.back();
+                h.FreeSlots.pop_back();
+                h.EmptySince = {};
+                --TotalFreeSlots;
+                ++AllocatedTiles;
+                return TileSlotRef{ heapIdx, slotIdx };
+            }
+
+            void ReturnSlotImmediate(TileSlotRef ref, Clock::time_point now)
+            {
+                if (!ref.IsValid() || ref.HeapIdx >= Heaps.size()) return;
+                HeapChunk& h = Heaps[ref.HeapIdx];
+                if (!h.IsActive()) return;
+                h.FreeSlots.push_back(ref.SlotIdx);
+                ++TotalFreeSlots;
+                if (h.IsCompletelyEmpty(TilesPerHeap))
+                    h.EmptySince = now;
+            }
+
+            void ReclaimDeferredSlots(Clock::time_point now)
+            {
+                while (!DeferredFreeSlots.empty())
+                {
+                    const auto [ref, fence] = DeferredFreeSlots.front();
+                    if (fence != 0u && !Graphics::g_CommandManager.IsFenceComplete(fence))
+                        break;
+                    DeferredFreeSlots.pop_front();
+                    if (ref.IsValid() && ref.HeapIdx < Heaps.size())
+                    {
+                        --Heaps[ref.HeapIdx].PendingDeferredCount;
+                        ReturnSlotImmediate(ref, now);
+                    }
+                }
+            }
+
+            void RetireEmptyHeaps(Clock::time_point now, MemoryPressure pressure)
+            {
+                // Spread retired heap destruction across frames (at most one per frame).
+                for (HeapChunk& h : Heaps)
+                {
+                    if (h.RetireFence != 0u && Graphics::g_CommandManager.IsFenceComplete(h.RetireFence))
+                    {
+                        h.RetiredHeap.Reset();
+                        h.RetireFence = 0u;
+                        break;
+                    }
+                }
+
+                if (ActiveHeapCount <= 1u)
+                    return;
+
+                // Retire tail-most completely empty heap first; keep at least 1 active heap.
+                for (size_t i = Heaps.size(); i-- > 0u;)
+                {
+                    HeapChunk& h = Heaps[i];
+                    if (!h.IsCompletelyEmpty(TilesPerHeap))
+                        continue;
+                    if (pressure != MemoryPressure::OverBudget &&
+                        (h.EmptySince == Clock::time_point{} || now - h.EmptySince < kEmptyHeapRetireDelay))
+                        continue;
+
+                    TotalFreeSlots -= TilesPerHeap;
+                    --ActiveHeapCount;
+                    h.FreeSlots.clear();
+                    h.EmptySince = {};
+                    h.RetireFence = Graphics::g_CommandManager.GetGraphicsQueue().IncrementFence();
+                    h.RetiredHeap = std::move(h.Heap);
+                    break;
+                }
+            }
+
+            void ResetScene(uint64_t nextGen)
+            {
+                SceneGeneration = (nextGen > SceneGeneration) ? nextGen : (SceneGeneration + 1u);
+                AtomicSceneGen.store(SceneGeneration, std::memory_order_release);
+
+                {
+                    std::lock_guard<std::mutex> lock(IoMutex);
+                    PendingReads.clear();
+                }
+
+                const Clock::time_point now = Clock::now();
+                const bool gpuBusy = (LastSubmittedFence != 0u) &&
+                    !Graphics::g_CommandManager.IsFenceComplete(LastSubmittedFence);
+
+                for (TileSlotRef ref : PendingEvictedThisFrame)
+                {
+                    if (!ref.IsValid() || ref.HeapIdx >= Heaps.size()) continue;
+                    if (gpuBusy)
+                    {
+                        DeferredFreeSlots.emplace_back(ref, LastSubmittedFence);
+                    }
+                    else
+                    {
+                        --Heaps[ref.HeapIdx].PendingDeferredCount;
+                        ReturnSlotImmediate(ref, now);
+                    }
+                }
+                PendingEvictedThisFrame.clear();
+
+                for (ManagedTexture& tex : Textures)
+                {
+                    for (ManagedTile& tile : tex.Tiles)
+                    {
+                        if (tile.State != TileState::Mapped || !tile.Slot.IsValid()) continue;
+                        if (gpuBusy)
+                        {
+                            ++Heaps[tile.Slot.HeapIdx].PendingDeferredCount;
+                            DeferredFreeSlots.emplace_back(tile.Slot, LastSubmittedFence);
+                        }
+                        else
+                        {
+                            ReturnSlotImmediate(tile.Slot, now);
+                        }
+                    }
+                }
+
+                for (ReadyTile& r : ReadyQueue) ReleaseStaging(std::move(r.StagingBuffer));
+                ReadyQueue.clear();
+                Textures.clear();
+                Container.reset();
+                AllocatedTiles = ResidentTailTiles = 0u;
+                Collector.Reset();
+                Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
+                ReclaimDeferredSlots(now);
+            }
+
+            void IoWorkerMain()
+            {
+                while (true)
+                {
+                    IoReadRequest req;
+                    {
+                        std::unique_lock<std::mutex> lock(IoMutex);
+                        IoCv.wait(lock, [this]() { return StopWorkers || !PendingReads.empty(); });
+                        if (StopWorkers) break;
+                        req = std::move(PendingReads.front());
+                        PendingReads.pop_front();
+                        ++ActiveWorkerReads;
+                    }
+
+                    IoReadResult res{ req.SceneGeneration, req.ManagedTexIdx, req.FlatTileIdx };
+                    if (req.SceneGeneration == AtomicSceneGen.load(std::memory_order_acquire) &&
+                        req.Container != nullptr && req.Container->IsOpen())
+                    {
+                        Graphics::NyxVtTileInfo info;
+                        if (req.Container->GetTileInfo(req.NyxVtTexId, req.Coord.MipLevel, req.Coord.TileX, req.Coord.TileY, info) &&
+                            info.UncompressedBytes > 0u && info.UncompressedBytes <= kTileStagingBufferBytes)
+                        {
+                            StagingBufferPtr buf = AcquireStaging();
+                            if (req.Container->ReadTile(req.NyxVtTexId, req.Coord.MipLevel, req.Coord.TileX, req.Coord.TileY,
+                                    buf->data(), kTileStagingBufferBytes))
+                            {
+                                res.StagingBuffer = std::move(buf);
+                                res.ValidBytes = info.UncompressedBytes;
+                                res.Success = true;
+                            }
+                            else
+                            {
+                                ReleaseStaging(std::move(buf));
+                            }
+                        }
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lock(IoMutex);
+                        --ActiveWorkerReads;
+                        CompletedReads.push_back(std::move(res));
+                    }
+                }
+            }
+
+            void ProcessFeedback(const std::vector<FeedbackReadbackResult>& results)
+            {
+                if (results.empty() || Textures.empty() || Container == nullptr)
+                    return;
+
+                std::unordered_map<const SparseTexture*, uint32_t> lookup;
+                lookup.reserve(Textures.size());
+                for (uint32_t i = 0u; i < Textures.size(); ++i)
+                    lookup.emplace(Textures[i].Texture, i);
+
+                std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> candidates; // (mip, texIdx, flatIdx)
+
+                // Only collected textures advance UnusedCollections; skipped textures do not age.
+                for (const FeedbackReadbackResult& fb : results)
+                {
+                    auto it = lookup.find(fb.Texture);
+                    if (it == lookup.end()) continue;
+
+                    ManagedTexture& tex = Textures[it->second];
+                    const TextureTilingLayout& tiling = tex.Texture->GetTilingLayout();
+                    ++TouchTick;
+
+                    std::vector<uint8_t> reqMask(tex.Tiles.size(), 0u);
+                    for (const VirtualTileCoord& c : fb.RequestedTiles)
+                    {
+                        if (c.MipLevel >= tex.MipTileOffsets.size()) continue;
+                        const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[c.MipLevel];
+                        if (c.TileX < sub.WidthInTiles && c.TileY < sub.HeightInTiles)
+                            reqMask[tex.MipTileOffsets[c.MipLevel] + c.TileY * sub.WidthInTiles + c.TileX] = 1u;
+                    }
+
+                    for (uint32_t fi = 0u; fi < tex.Tiles.size(); ++fi)
+                    {
+                        ManagedTile& tile = tex.Tiles[fi];
+                        if (reqMask[fi] != 0u)
+                        {
+                            tile.UnusedCollections = 0u;
+                            tile.LastUsedFrame = FrameCounter;
+                            tile.LastTouchedTick = TouchTick;
+                            if (tile.State == TileState::Unmapped && FrameCounter >= tile.RetryNotBeforeFrame)
+                                candidates.emplace_back(tile.Coord.MipLevel, it->second, fi);
+                        }
+                        else if ((tile.State == TileState::Mapped || tile.State == TileState::ReadyToUpload) &&
+                            tile.UnusedCollections < UINT32_MAX)
+                        {
+                            ++tile.UnusedCollections;
+                        }
+                    }
+                }
+
+                if (candidates.empty()) return;
+                std::stable_sort(candidates.begin(), candidates.end(),
+                    [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+
+                uint32_t enqueued = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(IoMutex);
+                    size_t inFlight = PendingReads.size() + ActiveWorkerReads + ReadyQueue.size();
+                    for (const auto& [mip, texIdx, flatIdx] : candidates)
+                    {
+                        if (inFlight >= MaxPendingIoReads) break;
+                        ManagedTile& tile = Textures[texIdx].Tiles[flatIdx];
+                        if (tile.State != TileState::Unmapped) continue;
+                        tile.State = TileState::QueuedOrReading;
+                        PendingReads.push_back(IoReadRequest{
+                            SceneGeneration, Container, texIdx, Textures[texIdx].NyxVtTextureId, tile.Coord, flatIdx });
+                        ++inFlight;
+                        ++enqueued;
+                    }
+                }
+                if (enqueued > 0u) IoCv.notify_all();
+            }
+
+            void DrainCompletedIo()
+            {
+                std::deque<IoReadResult> completed;
+                {
+                    std::lock_guard<std::mutex> lock(IoMutex);
+                    completed.swap(CompletedReads);
+                }
+
+                for (IoReadResult& res : completed)
+                {
+                    if (res.SceneGeneration != SceneGeneration ||
+                        res.ManagedTexIdx >= Textures.size() ||
+                        res.FlatTileIdx >= Textures[res.ManagedTexIdx].Tiles.size())
+                    {
+                        ReleaseStaging(std::move(res.StagingBuffer));
+                        continue;
+                    }
+                    ManagedTile& tile = Textures[res.ManagedTexIdx].Tiles[res.FlatTileIdx];
+                    if (tile.State != TileState::QueuedOrReading)
+                    {
+                        ReleaseStaging(std::move(res.StagingBuffer));
+                        continue;
+                    }
+                    if (!res.Success || res.StagingBuffer == nullptr || res.ValidBytes == 0u)
+                    {
+                        tile.State = TileState::Unmapped;
+                        tile.RetryNotBeforeFrame = FrameCounter + FailedTileRetryCooldownFrames;
+                        ReleaseStaging(std::move(res.StagingBuffer));
+                        continue;
+                    }
+                    tile.State = TileState::ReadyToUpload;
+                    ReadyQueue.push_back(ReadyTile{ res.ManagedTexIdx, res.FlatTileIdx, std::move(res.StagingBuffer), res.ValidBytes });
+                }
+            }
+
+            // Priority: cold before active -> higher UnusedCollections -> finer mip -> older touch.
+            bool FindEvictionVictim(uint32_t incomingMip, uint32_t& outTexIdx, uint32_t& outFlatIdx) const
+            {
+                using Key = std::tuple<bool, uint32_t, uint32_t, uint64_t>;
+                bool found = false;
+                Key bestKey = {};
+
+                for (uint32_t ti = 0u; ti < Textures.size(); ++ti)
+                {
+                    const auto& tiles = Textures[ti].Tiles;
+                    for (uint32_t fi = 0u; fi < tiles.size(); ++fi)
+                    {
+                        const ManagedTile& t = tiles[fi];
+                        if (t.State != TileState::Mapped || !t.Slot.IsValid()) continue;
+                        const bool isCold = (t.UnusedCollections > 0u);
+                        if (!isCold && incomingMip <= t.Coord.MipLevel) continue;
+
+                        const Key k = { isCold, t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick };
+                        if (!found || k > bestKey)
+                        {
+                            found = true;
+                            bestKey = k;
+                            outTexIdx = ti;
+                            outFlatIdx = fi;
+                        }
+                    }
+                }
+                return found;
+            }
+
+            bool Initialize(
+                ID3D12Device* device,
+                uint32_t tilesPerHeap,
+                uint32_t maxUploads,
+                uint32_t maxFeedbackTexturesPerFrame,
+                uint32_t workerThreads = 0u)
+            {
+                Shutdown();
+                if (device == nullptr || tilesPerHeap == 0u || tilesPerHeap > UINT16_MAX)
+                    return false;
+
+                Device = device;
+                TilesPerHeap = tilesPerHeap;
+                MaxTileUploadsPerFrame = std::max(1u, maxUploads);
+                MaxTileEvictionsPerFrame = MaxTileUploadsPerFrame;
+                MaxFeedbackTexturesPerFrame = maxFeedbackTexturesPerFrame;
+                workerThreads = (workerThreads == 0u)
+                    ? std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 8u)
+                    : std::clamp(workerThreads, 1u, 8u);
+
+                Heaps.clear();
+                ActiveHeapCount = TotalFreeSlots = AllocatedTiles = ResidentTailTiles = 0u;
+                LastHeapAllocResult = S_OK;
+                DeferredFreeSlots.clear();
+                PendingEvictedThisFrame.clear();
+                FrameCounter = TouchTick = LastSubmittedFence = 0u;
+                Collector.Reset();
+                Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
+
+                if (AllocateHeapChunk() == UINT16_MAX)
+                {
+                    Device = nullptr;
+                    return false;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(IoMutex);
+                    StopWorkers = false;
+                    ActiveWorkerReads = 0u;
+                    PendingReads.clear();
+                    CompletedReads.clear();
+                    StagingPool.clear();
+                }
+                Workers.reserve(workerThreads);
+                for (uint32_t i = 0u; i < workerThreads; ++i)
+                    Workers.emplace_back(&TextureStreamer::IoWorkerMain, this);
+
+                Initialized = true;
+                return true;
+            }
+
+            void Shutdown()
+            {
+                if (!Initialized && Workers.empty() && Heaps.empty())
+                    return;
+
+                ResetScene(SceneGeneration + 1u);
+                {
+                    std::lock_guard<std::mutex> lock(IoMutex);
+                    StopWorkers = true;
+                }
+                IoCv.notify_all();
+                for (std::thread& w : Workers)
+                    if (w.joinable()) w.join();
+                Workers.clear();
+
+                {
+                    std::lock_guard<std::mutex> lock(IoMutex);
+                    CompletedReads.clear();
+                    StagingPool.clear();
+                    ActiveWorkerReads = 0u;
+                }
+
+                if (LastSubmittedFence != 0u)
+                    Graphics::g_CommandManager.WaitForFence(LastSubmittedFence);
+                for (HeapChunk& h : Heaps)
+                    if (h.RetireFence != 0u)
+                        Graphics::g_CommandManager.WaitForFence(h.RetireFence);
+
+                DeferredFreeSlots.clear();
+                PendingEvictedThisFrame.clear();
+                Heaps.clear();
+                ActiveHeapCount = TotalFreeSlots = AllocatedTiles = ResidentTailTiles = 0u;
+                Device = nullptr;
+                Initialized = false;
+            }
+
+            void BeginScene(
+                uint64_t sceneGeneration,
+                std::shared_ptr<const Graphics::NyxVtContainer> container,
+                const std::vector<std::pair<uint32_t, SparseTexture*>>& sparseTextures)
+            {
+                if (!Initialized) return;
+                ResetScene(sceneGeneration);
+                Container = std::move(container);
+                if (Container == nullptr || !Container->IsOpen()) return;
+
+                Textures.reserve(sparseTextures.size());
+                for (const auto& [texId, sparseTex] : sparseTextures)
+                {
+                    if (sparseTex == nullptr || !sparseTex->IsSparse() || !sparseTex->HasFeedback() || !sparseTex->HasMinMip())
+                        continue;
+
+                    const TextureTilingLayout& tiling = sparseTex->GetTilingLayout();
+                    ManagedTexture m;
+                    uint32_t totalTiles = 0u;
+                    if (!Detail::BuildMipTileOffsets(tiling, m.MipTileOffsets, totalTiles))
+                        continue;
+
+                    m.NyxVtTextureId = texId;
+                    m.Texture = sparseTex;
+                    m.Tiles.resize(totalTiles);
+                    for (uint32_t mip = 0u; mip < m.MipTileOffsets.size(); ++mip)
+                    {
+                        const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+                        for (uint32_t ty = 0u; ty < sub.HeightInTiles; ++ty)
+                            for (uint32_t tx = 0u; tx < sub.WidthInTiles; ++tx)
+                                m.Tiles[m.MipTileOffsets[mip] + ty * sub.WidthInTiles + tx].Coord = { mip, tx, ty };
+                    }
+                    m.TileResidentFlags.assign(totalTiles, 0u);
+                    const FeedbackGridDesc& grid = sparseTex->GetFeedbackGrid();
+                    m.MinMipCpuData.assign(
+                        static_cast<size_t>(grid.GridWidth) * grid.GridHeight,
+                        static_cast<uint8_t>(std::min<uint32_t>(tiling.GetFirstResidentMip(), 255u)));
+
+                    ResidentTailTiles += sparseTex->GetResidentTailTileCount();
+                    Collector.RegisterTexture(texId, sparseTex);
+                    Textures.push_back(std::move(m));
+                }
+            }
+
+            void SetTuning(uint32_t maxFeedbackTexturesPerFrame, uint32_t maxUploads)
+            {
+                MaxFeedbackTexturesPerFrame = maxFeedbackTexturesPerFrame;
+                MaxTileUploadsPerFrame = std::max(1u, maxUploads);
+                MaxTileEvictionsPerFrame = MaxTileUploadsPerFrame;
+                Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
+            }
+
+            bool Update(CommandContext& ctx, ID3D12CommandQueue* commandQueue)
+            {
+                if (!Initialized || commandQueue == nullptr)
+                    return false;
+
+                ++FrameCounter;
+                const Clock::time_point now = Clock::now();
+                if (!PendingEvictedThisFrame.empty())
+                {
+                    const uint64_t f = Graphics::g_CommandManager.GetGraphicsQueue().GetNextFenceValue();
+                    for (TileSlotRef ref : PendingEvictedThisFrame) DeferredFreeSlots.emplace_back(ref, f);
+                    PendingEvictedThisFrame.clear();
+                }
+
+                ReclaimDeferredSlots(now);
+
+                const uint64_t heapBytes = static_cast<uint64_t>(TilesPerHeap) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+                const MemoryPressure pressure = QueryMemoryPressure(heapBytes);
+
+                std::vector<FeedbackReadbackResult> polled;
+                if (Collector.PollCompletedFeedback(polled))
+                    ProcessFeedback(polled);
+
+                DrainCompletedIo();
+                if (Textures.empty())
+                {
+                    RetireEmptyHeaps(now, pressure);
+                    return false;
+                }
+
+                struct UnmapOp { uint32_t TexIdx, FlatIdx; };
+                struct UploadOp { uint32_t TexIdx, FlatIdx; TileSlotRef Slot; uint32_t ValidBytes; StagingBufferPtr Buf; };
+                std::vector<UnmapOp> unmaps;
+                std::vector<UploadOp> uploads;
+                std::vector<uint32_t> dirtyMinMipTextures;
+
+                auto markMinMipDirty = [&](uint32_t ti)
+                {
+                    if (!Textures[ti].MinMipDirty)
+                    {
+                        Textures[ti].MinMipDirty = true;
+                        dirtyMinMipTextures.push_back(ti);
+                    }
+                };
+
+                auto evictTile = [&](uint32_t ti, uint32_t fi)
+                {
+                    auto& tex = Textures[ti];
+                    auto& tile = tex.Tiles[fi];
+                    ++Heaps[tile.Slot.HeapIdx].PendingDeferredCount;
+                    PendingEvictedThisFrame.push_back(tile.Slot);
+                    tile.Slot = {};
+                    tile.State = TileState::Unmapped;
+                    tile.UnusedCollections = 0u;
+                    tex.TileResidentFlags[fi] = 0u;
+                    markMinMipDirty(ti);
+                    --AllocatedTiles;
+                    unmaps.push_back({ ti, fi });
+                };
+
+                // A. Every frame (regardless of uploads), proactively evict cold pages according to VRAM watermark.
+                {
+                    const uint32_t proactiveBudget = (pressure == MemoryPressure::OverBudget)
+                        ? (MaxTileEvictionsPerFrame * 2u) : MaxTileEvictionsPerFrame;
+                    using ColdKey = std::tuple<uint32_t, uint32_t, uint64_t, uint32_t, uint32_t>;
+                    std::vector<ColdKey> coldCandidates;
+
+                    for (uint32_t ti = 0u; ti < Textures.size(); ++ti)
+                    {
+                        const auto& tiles = Textures[ti].Tiles;
+                        for (uint32_t fi = 0u; fi < tiles.size(); ++fi)
+                        {
+                            const ManagedTile& t = tiles[fi];
+                            if (t.State != TileState::Mapped || !t.Slot.IsValid() || t.UnusedCollections == 0u)
+                                continue;
+                            const uint64_t ageFrames = (FrameCounter > t.LastUsedFrame) ? (FrameCounter - t.LastUsedFrame) : 0u;
+                            const bool eligible =
+                                (pressure == MemoryPressure::OverBudget) ||
+                                (pressure == MemoryPressure::Tight && ageFrames > kTightEvictAgeFrames) ||
+                                (t.UnusedCollections >= 2u && ageFrames > kAmpleEvictAgeFrames);
+                            if (eligible)
+                                coldCandidates.emplace_back(t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick, ti, fi);
+                        }
+                    }
+
+                    if (!coldCandidates.empty())
+                    {
+                        const size_t evictCount = std::min<size_t>(coldCandidates.size(), proactiveBudget);
+                        std::partial_sort(coldCandidates.begin(), coldCandidates.begin() + evictCount, coldCandidates.end(),
+                            [](const ColdKey& a, const ColdKey& b) { return a > b; });
+                        for (size_t i = 0u; i < evictCount; ++i)
+                            evictTile(std::get<3>(coldCandidates[i]), std::get<4>(coldCandidates[i]));
+                    }
+                }
+
+                // B. Allocate slots for ready tiles; grow at most 1 heap per frame when Ample, else evict on demand.
+                std::stable_sort(ReadyQueue.begin(), ReadyQueue.end(), [this](const ReadyTile& a, const ReadyTile& b)
+                {
+                    const auto& ta = Textures[a.ManagedTexIdx].Tiles[a.FlatTileIdx];
+                    const auto& tb = Textures[b.ManagedTexIdx].Tiles[b.FlatTileIdx];
+                    return std::tuple(ta.UnusedCollections == 0u, ta.Coord.MipLevel, ta.LastTouchedTick) >
+                        std::tuple(tb.UnusedCollections == 0u, tb.Coord.MipLevel, tb.LastTouchedTick);
+                });
+
+                std::vector<ReadyTile> remaining;
+                remaining.reserve(ReadyQueue.size());
+                uint32_t hotWaiting = 0u;
+                for (const ReadyTile& r : ReadyQueue)
+                    if (Textures[r.ManagedTexIdx].Tiles[r.FlatTileIdx].State == TileState::ReadyToUpload &&
+                        Textures[r.ManagedTexIdx].Tiles[r.FlatTileIdx].UnusedCollections == 0u)
+                        ++hotWaiting;
+
+                bool grewHeapThisFrame = false;
+                uint32_t demandEvictions = 0u;
+                for (ReadyTile& r : ReadyQueue)
+                {
+                    auto& tex = Textures[r.ManagedTexIdx];
+                    auto& tile = tex.Tiles[r.FlatTileIdx];
+                    if (tile.State != TileState::ReadyToUpload) { ReleaseStaging(std::move(r.StagingBuffer)); continue; }
+                    if (uploads.size() >= MaxTileUploadsPerFrame) { remaining.push_back(std::move(r)); continue; }
+
+                    if (TotalFreeSlots == 0u && pressure == MemoryPressure::Ample && !grewHeapThisFrame)
+                    {
+                        if (AllocateHeapChunk() != UINT16_MAX)
+                            grewHeapThisFrame = true;
+                    }
+
+                    if (TotalFreeSlots > 0u)
+                    {
+                        const uint16_t heapIdx = FindAllocationHeap();
+                        const TileSlotRef slot = PopFreeSlot(heapIdx);
+                        tile.State = TileState::Mapped;
+                        tile.Slot = slot;
+                        tex.TileResidentFlags[r.FlatTileIdx] = 1u;
+                        markMinMipDirty(r.ManagedTexIdx);
+                        if (tile.UnusedCollections == 0u && hotWaiting > 0u) --hotWaiting;
+                        uploads.push_back({ r.ManagedTexIdx, r.FlatTileIdx, slot, r.ValidBytes, std::move(r.StagingBuffer) });
+                        continue;
+                    }
+
+                    if (tile.UnusedCollections > 0u)
+                    {
+                        tile.State = TileState::Unmapped;
+                        ReleaseStaging(std::move(r.StagingBuffer));
+                        continue;
+                    }
+
+                    if (grewHeapThisFrame)
+                    {
+                        remaining.push_back(std::move(r));
+                        continue;
+                    }
+
+                    const size_t inFlightReclaim = DeferredFreeSlots.size() + PendingEvictedThisFrame.size();
+                    uint32_t vTex = 0u, vFlat = 0u;
+                    const bool hasVictim = FindEvictionVictim(tile.Coord.MipLevel, vTex, vFlat);
+                    if (hasVictim && demandEvictions < MaxTileEvictionsPerFrame && inFlightReclaim < hotWaiting)
+                    {
+                        evictTile(vTex, vFlat);
+                        ++demandEvictions;
+                        remaining.push_back(std::move(r));
+                    }
+                    else if (hasVictim || inFlightReclaim > 0u)
+                    {
+                        remaining.push_back(std::move(r));
+                    }
+                    else
+                    {
+                        tile.State = TileState::Unmapped;
+                        tile.RetryNotBeforeFrame = FrameCounter + 2u;
+                        ReleaseStaging(std::move(r.StagingBuffer));
+                        if (hotWaiting > 0u) --hotWaiting;
+                    }
+                }
+                ReadyQueue = std::move(remaining);
+
+                // Give new requests first use of empty capacity before retiring surplus heaps.
+                RetireEmptyHeaps(now, pressure);
+
+                if (unmaps.empty() && uploads.empty() && dirtyMinMipTextures.empty())
+                    return false;
+
+                // C. Graphics Queue UpdateTileMappings (unmaps per texture, maps per (texture, heap)) BEFORE upload.
+                std::sort(unmaps.begin(), unmaps.end(), [](const UnmapOp& a, const UnmapOp& b) { return a.TexIdx < b.TexIdx; });
+                for (size_t i = 0u, j = 0u; i < unmaps.size(); i = j)
+                {
+                    const uint32_t ti = unmaps[i].TexIdx;
+                    while (j < unmaps.size() && unmaps[j].TexIdx == ti) ++j;
+                    const UINT n = static_cast<UINT>(j - i);
+                    std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords(n);
+                    std::vector<D3D12_TILE_REGION_SIZE> regions(n, { 1u, TRUE, 1u, 1u, 1u });
+                    for (UINT k = 0u; k < n; ++k)
+                    {
+                        const VirtualTileCoord& c = Textures[ti].Tiles[unmaps[i + k].FlatIdx].Coord;
+                        coords[k] = { c.TileX, c.TileY, 0u, c.MipLevel };
+                    }
+                    const D3D12_TILE_RANGE_FLAGS nullFlag = D3D12_TILE_RANGE_FLAG_NULL;
+                    commandQueue->UpdateTileMappings(
+                        Textures[ti].Texture->GetResource(), n, coords.data(), regions.data(),
+                        nullptr, 1u, &nullFlag, nullptr, &n, D3D12_TILE_MAPPING_FLAG_NONE);
+                }
+
+                std::sort(uploads.begin(), uploads.end(), [](const UploadOp& a, const UploadOp& b)
+                {
+                    return std::tie(a.TexIdx, a.Slot.HeapIdx) < std::tie(b.TexIdx, b.Slot.HeapIdx);
+                });
+                for (size_t i = 0u, j = 0u; i < uploads.size(); i = j)
+                {
+                    const uint32_t ti = uploads[i].TexIdx;
+                    const uint16_t hi = uploads[i].Slot.HeapIdx;
+                    while (j < uploads.size() && uploads[j].TexIdx == ti && uploads[j].Slot.HeapIdx == hi) ++j;
+                    const UINT n = static_cast<UINT>(j - i);
+                    std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords(n);
+                    std::vector<D3D12_TILE_REGION_SIZE> regions(n, { 1u, TRUE, 1u, 1u, 1u });
+                    std::vector<D3D12_TILE_RANGE_FLAGS> flags(n, D3D12_TILE_RANGE_FLAG_NONE);
+                    std::vector<UINT> offsets(n), counts(n, 1u);
+                    for (UINT k = 0u; k < n; ++k)
+                    {
+                        const VirtualTileCoord& c = Textures[ti].Tiles[uploads[i + k].FlatIdx].Coord;
+                        coords[k] = { c.TileX, c.TileY, 0u, c.MipLevel };
+                        offsets[k] = uploads[i + k].Slot.SlotIdx;
+                    }
+                    commandQueue->UpdateTileMappings(
+                        Textures[ti].Texture->GetResource(), n, coords.data(), regions.data(),
+                        Heaps[hi].Heap.Get(), n, flags.data(), offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+                }
+
+                // D. Command list COPY_DEST barriers -> tile & MinMip uploads -> GENERIC_READ barriers.
+                for (const UploadOp& u : uploads)
+                    ctx.TransitionResource(*Textures[u.TexIdx].Texture, D3D12_RESOURCE_STATE_COPY_DEST);
+                for (uint32_t ti : dirtyMinMipTextures)
+                    ctx.TransitionResource(Textures[ti].Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_COPY_DEST);
+                ctx.FlushResourceBarriers();
+
+                for (UploadOp& u : uploads)
+                {
+                    const VirtualTileCoord& c = Textures[u.TexIdx].Tiles[u.FlatIdx].Coord;
+                    UploadStandardTile(ctx, *Textures[u.TexIdx].Texture, c.MipLevel, c.TileX, c.TileY, u.Buf->data(), u.ValidBytes);
+                    ReleaseStaging(std::move(u.Buf));
+                }
+
+                for (uint32_t ti : dirtyMinMipTextures)
+                {
+                    auto& m = Textures[ti];
+                    const FeedbackGridDesc& grid = m.Texture->GetFeedbackGrid();
+                    ComputeMinMipResidencyMap(m.Texture->GetTilingLayout(), grid, m.TileResidentFlags.data(), m.TileResidentFlags.size(), m.MinMipCpuData);
+                    Detail::StageAndCopyTextureRegion(
+                        ctx, m.Texture->GetMinMipTexture().GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UINT,
+                        grid.GridWidth, grid.GridHeight, m.MinMipCpuData.data(), grid.GridWidth, grid.GridHeight);
+                    m.MinMipDirty = false;
+                    ctx.TransitionResource(m.Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_GENERIC_READ);
+                }
+                for (const UploadOp& u : uploads)
+                    ctx.TransitionResource(*Textures[u.TexIdx].Texture, D3D12_RESOURCE_STATE_GENERIC_READ);
+                ctx.FlushResourceBarriers();
+
+                if (!uploads.empty())
+                    UploadVersion.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+
+            void CommitFrame(uint64_t fenceValue)
+            {
+                if (!Initialized) return;
+                Collector.CommitCapture(fenceValue);
+                if (fenceValue != 0u) LastSubmittedFence = fenceValue;
+                const uint64_t slotFence = (fenceValue != 0u) ? fenceValue : Graphics::g_CommandManager.GetGraphicsQueue().GetNextFenceValue();
+                for (TileSlotRef ref : PendingEvictedThisFrame)
+                    DeferredFreeSlots.emplace_back(ref, slotFence);
+                PendingEvictedThisFrame.clear();
+            }
+        };
+
+        BoolVar s_EnableVirtualTexturing("Renderer/Virtual Texturing/Enable", true);
+        IntVar s_VtMaxUploadsPerFrame("Renderer/Virtual Texturing/Max Uploads Per Frame", 32, 1, 256, 4);
+        IntVar s_VtMaxFeedbackTexturesPerFrame("Renderer/Virtual Texturing/Max Feedback Textures Per Frame", 256, 0, 4096, 32);
+
         bool s_CheckedVtCommandLine = false;
-        FeedbackCollector s_SceneFeedbackCollector;
+        TextureStreamer s_Streamer;
+        uint64_t s_NextSceneGeneration = 1u;
+
+        ReadOnlyVar s_VtStreamingInfo("Renderer/Virtual Texturing/Stats", []() -> std::string
+        {
+            if (!s_Streamer.Initialized)
+                return "inactive";
+            uint32_t inFlightIo = 0u;
+            {
+                std::lock_guard<std::mutex> lock(s_Streamer.IoMutex);
+                inFlightIo = static_cast<uint32_t>(s_Streamer.PendingReads.size() + s_Streamer.ActiveWorkerReads);
+            }
+            const uint32_t capTiles = s_Streamer.ActiveHeapCount * s_Streamer.TilesPerHeap;
+            const size_t deferred = s_Streamer.DeferredFreeSlots.size() + s_Streamer.PendingEvictedThisFrame.size();
+            return std::to_string(s_Streamer.AllocatedTiles) + "/" + std::to_string(capTiles) +
+                " tiles (" + std::to_string(s_Streamer.ActiveHeapCount) + " heaps, " +
+                std::to_string((capTiles * 64ull) >> 10) + " MiB) | tail " +
+                std::to_string((s_Streamer.ResidentTailTiles * 64ull) >> 10) + " MiB | deferred " +
+                std::to_string(deferred) + " | io " + std::to_string(inFlightIo);
+        });
 
         void EnsureVtCommandLineApplied()
         {
@@ -28,234 +999,12 @@ namespace TextureStreaming
                 return;
             s_CheckedVtCommandLine = true;
 
-            uint32_t cliVt = 1u;
-            if (CommandLineArgs::GetInteger(L"vt", cliVt))
-                s_EnableVirtualTexturing = (cliVt != 0u);
-        }
-
-        void SetError(std::string* outError, const std::string& message)
-        {
-            if (outError != nullptr)
-                *outError = message;
-        }
-
-        bool IsValidD3D12AddressMode(D3D12_TEXTURE_ADDRESS_MODE mode)
-        {
-            return mode >= D3D12_TEXTURE_ADDRESS_MODE_WRAP &&
-                mode <= D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE;
-        }
-
-        void StageAndCopyBcRegion(
-            CommandContext& ctx,
-            ID3D12Resource* dstTexture,
-            UINT dstSubresource,
-            UINT dstX,
-            UINT dstY,
-            DXGI_FORMAT format,
-            UINT boxWidthTexels,
-            UINT boxHeightTexels,
-            const uint8_t* srcData,
-            UINT srcRowPitchBytes,
-            UINT rowCount)
-        {
-            const UINT dstRowPitch = static_cast<UINT>(
-                Math::AlignUp(static_cast<size_t>(srcRowPitchBytes), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            const size_t copyBytes = static_cast<size_t>(dstRowPitch) * rowCount;
-
-            DynAlloc alloc = ctx.ReserveUploadMemory(copyBytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-            const size_t alignedOffset = Math::AlignUp(alloc.Offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-            const size_t offsetDelta = alignedOffset - alloc.Offset;
-            uint8_t* dstBase = static_cast<uint8_t*>(alloc.DataPtr) + offsetDelta;
-
-            for (UINT row = 0; row < rowCount; ++row)
-            {
-                std::memcpy(
-                    dstBase + static_cast<size_t>(row) * dstRowPitch,
-                    srcData + static_cast<size_t>(row) * srcRowPitchBytes,
-                    srcRowPitchBytes);
-            }
-
-            D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-            srcLoc.pResource = alloc.Buffer.GetResource();
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            srcLoc.PlacedFootprint.Offset = alignedOffset;
-            srcLoc.PlacedFootprint.Footprint.Format = format;
-            srcLoc.PlacedFootprint.Footprint.Width = boxWidthTexels;
-            srcLoc.PlacedFootprint.Footprint.Height = boxHeightTexels;
-            srcLoc.PlacedFootprint.Footprint.Depth = 1;
-            srcLoc.PlacedFootprint.Footprint.RowPitch = dstRowPitch;
-
-            D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-            dstLoc.pResource = dstTexture;
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dstLoc.SubresourceIndex = dstSubresource;
-
-            D3D12_BOX srcBox = {};
-            srcBox.left = 0;
-            srcBox.top = 0;
-            srcBox.front = 0;
-            srcBox.right = boxWidthTexels;
-            srcBox.bottom = boxHeightTexels;
-            srcBox.back = 1;
-
-            ctx.GetCommandList()->CopyTextureRegion(&dstLoc, dstX, dstY, 0, &srcLoc, &srcBox);
-        }
-
-        bool ValidateStreamableTileCoord(
-            const SparseTexture& texture,
-            uint32_t mip,
-            uint32_t tileX,
-            uint32_t tileY,
-            std::string* outError)
-        {
-            if (!texture.IsValid() || !texture.IsSparse())
-            {
-                SetError(outError, "Texture is not a valid sparse virtual texture");
-                return false;
-            }
-
-            const TextureTilingLayout& tiling = texture.GetTilingLayout();
-            const uint32_t firstResidentMip = tiling.GetFirstResidentMip();
-            if (mip >= firstResidentMip || mip >= tiling.SubresourceTilings.size())
-            {
-                SetError(outError, "Tile mip index is out of streamable range (resident tail cannot be modified)");
-                return false;
-            }
-
-            const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
-            if (tileX >= sub.WidthInTiles || tileY >= sub.HeightInTiles)
-            {
-                SetError(outError, "Tile coordinate exceeds actual GetResourceTiling grid for mip");
-                return false;
-            }
-
-            return true;
-        }
-
-        bool UploadTilePayloadForMip(
-            CommandContext& ctx,
-            ID3D12Resource* dstResource,
-            DXGI_FORMAT gpuFormat,
-            const Graphics::NyxVtTextureDesc& sourceDesc,
-            uint32_t mip,
-            uint32_t originX,
-            uint32_t originY,
-            uint32_t tileWidthTexels,
-            uint32_t tileHeightTexels,
-            const uint8_t* tileData,
-            size_t tileDataSize,
-            std::string* outError)
-        {
-            const uint32_t mipW = Graphics::ComputeNyxVtMipExtent(sourceDesc.Width, mip);
-            const uint32_t mipH = Graphics::ComputeNyxVtMipExtent(sourceDesc.Height, mip);
-            if (originX >= mipW || originY >= mipH)
-            {
-                SetError(outError, "Tile origin lies outside mip extents");
-                return false;
-            }
-
-            const uint32_t validW = std::min(tileWidthTexels, mipW - originX);
-            const uint32_t validH = std::min(tileHeightTexels, mipH - originY);
-            const uint32_t blocksW = Graphics::ComputeNyxVtBlockCount(validW, sourceDesc.BlockWidthTexels);
-            const uint32_t blocksH = Graphics::ComputeNyxVtBlockCount(validH, sourceDesc.BlockHeightTexels);
-            const uint32_t srcRowPitch = blocksW * sourceDesc.BytesPerBlock;
-            const size_t requiredBytes = static_cast<size_t>(srcRowPitch) * blocksH;
-
-            if (tileData == nullptr || tileDataSize < requiredBytes)
-            {
-                SetError(outError, "Tile buffer is null or smaller than required BC block payload");
-                return false;
-            }
-
-            const UINT boxW = blocksW * sourceDesc.BlockWidthTexels;
-            const UINT boxH = blocksH * sourceDesc.BlockHeightTexels;
-
-            StageAndCopyBcRegion(
-                ctx,
-                dstResource,
-                static_cast<UINT>(mip),
-                static_cast<UINT>(originX),
-                static_cast<UINT>(originY),
-                gpuFormat,
-                boxW,
-                boxH,
-                tileData,
-                static_cast<UINT>(srcRowPitch),
-                static_cast<UINT>(blocksH));
-            return true;
+            uint32_t v = 0u;
+            if (CommandLineArgs::GetInteger(L"vt", v)) s_EnableVirtualTexturing = (v != 0u);
+            if (CommandLineArgs::GetInteger(L"vtUploadsPerFrame", v)) s_VtMaxUploadsPerFrame = static_cast<int32_t>(std::clamp(v, 1u, 256u));
+            if (CommandLineArgs::GetInteger(L"vtFeedbackPerFrame", v)) s_VtMaxFeedbackTexturesPerFrame = static_cast<int32_t>(std::min(v, 4096u));
         }
     } // namespace
-
-    bool AreVirtualTextureTiersSupported(
-        D3D12_TILED_RESOURCES_TIER tiledTier,
-        D3D12_SAMPLER_FEEDBACK_TIER feedbackTier)
-    {
-        return (tiledTier >= D3D12_TILED_RESOURCES_TIER_2) &&
-            (feedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9);
-    }
-
-    bool IsSamplerAddressModeAllowedForFeedback(
-        D3D12_SAMPLER_FEEDBACK_TIER feedbackTier,
-        D3D12_TEXTURE_ADDRESS_MODE addressU,
-        D3D12_TEXTURE_ADDRESS_MODE addressV)
-    {
-        if (feedbackTier < D3D12_SAMPLER_FEEDBACK_TIER_0_9)
-            return false;
-
-        if (!IsValidD3D12AddressMode(addressU) || !IsValidD3D12AddressMode(addressV))
-            return false;
-
-        if (feedbackTier == D3D12_SAMPLER_FEEDBACK_TIER_0_9)
-        {
-            const bool uAllowed =
-                (addressU == D3D12_TEXTURE_ADDRESS_MODE_WRAP) ||
-                (addressU == D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-            const bool vAllowed =
-                (addressV == D3D12_TEXTURE_ADDRESS_MODE_WRAP) ||
-                (addressV == D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-            return uAllowed && vAllowed;
-        }
-
-        return true;
-    }
-
-    bool ComputeSamplerFeedbackMipRegion(
-        uint32_t textureWidth,
-        uint32_t textureHeight,
-        uint32_t preferredTileWidthTexels,
-        uint32_t preferredTileHeightTexels,
-        D3D12_MIP_REGION& outRegion)
-    {
-        outRegion = {};
-        if (textureWidth < 8u || textureHeight < 8u ||
-            preferredTileWidthTexels == 0u || preferredTileHeightTexels == 0u)
-        {
-            return false;
-        }
-
-        const uint32_t maxAllowedW = textureWidth / 2u;
-        const uint32_t maxAllowedH = textureHeight / 2u;
-        uint32_t regionW = std::bit_floor(std::min(preferredTileWidthTexels, maxAllowedW));
-        uint32_t regionH = std::bit_floor(std::min(preferredTileHeightTexels, maxAllowedH));
-        if (regionW < 4u || regionH < 4u)
-            return false;
-
-        // D3D12 limits a 2D sampler feedback mip region to at most 65536 texels.
-        while (static_cast<uint64_t>(regionW) * static_cast<uint64_t>(regionH) > 65536ull)
-        {
-            if (regionW >= regionH && regionW > 4u)
-                regionW >>= 1u;
-            else if (regionH > 4u)
-                regionH >>= 1u;
-            else
-                return false;
-        }
-
-        outRegion.Width = regionW;
-        outRegion.Height = regionH;
-        outRegion.Depth = 1u;
-        return true;
-    }
 
     bool IsVirtualTexturingEnabled()
     {
@@ -263,1143 +1012,69 @@ namespace TextureStreaming
         return static_cast<bool>(s_EnableVirtualTexturing);
     }
 
-    uint32_t TextureTilingLayout::GetFirstResidentMip() const
+    void InitializeSceneStreaming(const Model& model)
     {
-        if (PackedMipInfo.NumStandardMips == 0u)
-            return 0u;
-        if (HasPackedMipTail())
-            return PackedMipInfo.NumStandardMips;
-        return static_cast<uint32_t>(PackedMipInfo.NumStandardMips) - 1u;
-    }
-
-    uint32_t TextureTilingLayout::GetStreamableMipCount() const
-    {
-        return GetFirstResidentMip();
-    }
-
-    uint32_t TextureTilingLayout::GetResidentTileCount() const
-    {
-        if (HasPackedMipTail())
-            return PackedMipInfo.NumTilesForPackedMips;
-
-        if (PackedMipInfo.NumStandardMips == 0u)
-            return 0u;
-
-        const uint32_t coarsestMip = static_cast<uint32_t>(PackedMipInfo.NumStandardMips) - 1u;
-        if (coarsestMip >= SubresourceTilings.size())
-            return 0u;
-
-        const D3D12_SUBRESOURCE_TILING& sub = SubresourceTilings[coarsestMip];
-        return static_cast<uint32_t>(sub.WidthInTiles) *
-            static_cast<uint32_t>(sub.HeightInTiles) *
-            static_cast<uint32_t>(sub.DepthInTiles);
-    }
-
-    bool TextureTilingLayout::IsStreamable() const
-    {
-        const uint32_t streamableMips = GetStreamableMipCount();
-        return streamableMips > 0u &&
-            TextureWidth > 0u &&
-            TextureHeight > 0u &&
-            StandardTileShape.WidthInTexels > 0u &&
-            StandardTileShape.HeightInTexels > 0u &&
-            SubresourceTilings.size() >= streamableMips;
-    }
-
-    void SparseTexture::Destroy()
-    {
-        GpuResource::Destroy();
-        m_ResidentTailHeap.Reset();
-        m_FeedbackResource.Reset();
-        m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        for (uint32_t i = 0u; i < kFeedbackReadbackSlotCount; ++i)
+        EnsureVtCommandLineApplied();
+        std::vector<std::pair<uint32_t, SparseTexture*>> sparseTextures;
+        for (size_t i = 0u; i < model.m_SparseTextures.size(); ++i)
         {
-            m_FeedbackReadbackBuffers[i].Reset();
-            m_FeedbackReadbackStates[i] = D3D12_RESOURCE_STATE_COMMON;
-        }
-        m_SrvHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
-        m_FeedbackClearUavCpu.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
-        m_FeedbackUavShaderVisible = DescriptorHandle();
-        m_FeedbackDescriptorIndex = MATERIAL_INVALID_DESCRIPTOR_INDEX;
-        m_FeedbackMipRegion = {};
-        m_FeedbackGrid = {};
-        m_Tiling = {};
-        m_SourceDesc = {};
-        m_GpuFormat = DXGI_FORMAT_UNKNOWN;
-        m_GpuWidth = 0;
-        m_GpuHeight = 0;
-        m_GpuMipCount = 0;
-        m_StartMip = 0;
-        m_ResidentTailTileCount = 0;
-        m_IsSparse = false;
-    }
-
-    uint32_t SparseTexture::GetReadbackBufferCount() const
-    {
-        uint32_t count = 0u;
-        for (uint32_t i = 0u; i < kFeedbackReadbackSlotCount; ++i)
-        {
-            if (m_FeedbackReadbackBuffers[i] != nullptr)
-                ++count;
-        }
-        return count;
-    }
-
-    bool SparseTexture::BindFeedbackDescriptor(
-        ID3D12Device* device,
-        DescriptorHandle shaderVisibleHandle,
-        uint32_t descriptorIndex)
-    {
-        if (device == nullptr || !HasFeedback() || !shaderVisibleHandle.IsShaderVisible())
-            return false;
-
-        Microsoft::WRL::ComPtr<ID3D12Device8> device8;
-        if (FAILED(device->QueryInterface(MY_IID_PPV_ARGS(&device8))))
-            return false;
-
-        device8->CreateSamplerFeedbackUnorderedAccessView(
-            GetResource(),
-            m_FeedbackResource.Get(),
-            shaderVisibleHandle);
-
-        m_FeedbackUavShaderVisible = shaderVisibleHandle;
-        m_FeedbackDescriptorIndex = descriptorIndex;
-        return true;
-    }
-
-    bool IsVirtualTextureEligibleFormat(DXGI_FORMAT format)
-    {
-        switch (format)
-        {
-        case DXGI_FORMAT_BC6H_UF16:
-        case DXGI_FORMAT_BC6H_SF16:
-        case DXGI_FORMAT_BC7_UNORM:
-        case DXGI_FORMAT_BC7_UNORM_SRGB:
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    bool QueryResourceTilingLayout(
-        ID3D12Device* device,
-        ID3D12Resource* resource,
-        TextureTilingLayout& outLayout)
-    {
-        outLayout = {};
-        if (device == nullptr || resource == nullptr)
-            return false;
-
-        const D3D12_RESOURCE_DESC desc = resource->GetDesc();
-        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-            desc.Width == 0u ||
-            desc.Height == 0u ||
-            desc.MipLevels == 0u ||
-            desc.DepthOrArraySize != 1u)
-        {
-            return false;
+            SparseTexture* t = model.m_SparseTextures[i].get();
+            if (t != nullptr && t->IsSparse() && t->HasFeedback() && t->HasMinMip())
+                sparseTextures.emplace_back(static_cast<uint32_t>(i), t);
         }
 
-        outLayout.TextureWidth = static_cast<uint32_t>(desc.Width);
-        outLayout.TextureHeight = desc.Height;
-        outLayout.MipCount = desc.MipLevels;
-
-        UINT numSubresourceTilings = desc.MipLevels;
-        outLayout.SubresourceTilings.resize(numSubresourceTilings);
-        device->GetResourceTiling(
-            resource,
-            &outLayout.NumTilesForEntireResource,
-            &outLayout.PackedMipInfo,
-            &outLayout.StandardTileShape,
-            &numSubresourceTilings,
-            0u,
-            outLayout.SubresourceTilings.data());
-        outLayout.SubresourceTilings.resize(numSubresourceTilings);
-
-        return outLayout.StandardTileShape.WidthInTexels > 0u &&
-            outLayout.StandardTileShape.HeightInTexels > 0u;
-    }
-
-    FeedbackGridDesc ComputeFeedbackGridDesc(
-        uint32_t textureWidth,
-        uint32_t textureHeight,
-        uint32_t regionWidthTexels,
-        uint32_t regionHeightTexels)
-    {
-        FeedbackGridDesc grid = {};
-        if (textureWidth == 0u || textureHeight == 0u || regionWidthTexels == 0u || regionHeightTexels == 0u)
-            return grid;
-
-        grid.RegionWidthTexels = regionWidthTexels;
-        grid.RegionHeightTexels = regionHeightTexels;
-        grid.GridWidth = (textureWidth + regionWidthTexels - 1u) / regionWidthTexels;
-        grid.GridHeight = (textureHeight + regionHeightTexels - 1u) / regionHeightTexels;
-        return grid;
-    }
-
-    void ResolveMinMipPageRequests(
-        const TextureTilingLayout& tiling,
-        uint32_t regionWidthTexels,
-        uint32_t regionHeightTexels,
-        const uint8_t* minMipFeedbackData,
-        size_t minMipFeedbackSize,
-        std::vector<VirtualTileCoord>& outRequests,
-        uint32_t feedbackRowPitchBytes)
-    {
-        outRequests.clear();
-
-        if (minMipFeedbackData == nullptr || !tiling.IsStreamable())
-            return;
-
-        const FeedbackGridDesc grid = ComputeFeedbackGridDesc(
-            tiling.TextureWidth,
-            tiling.TextureHeight,
-            regionWidthTexels,
-            regionHeightTexels);
-        if (grid.GridWidth == 0u || grid.GridHeight == 0u)
-            return;
-
-        const uint32_t rowPitch = (feedbackRowPitchBytes == 0u) ? grid.GridWidth : feedbackRowPitchBytes;
-        if (rowPitch < grid.GridWidth)
-            return;
-
-        const size_t requiredFeedbackBytes =
-            static_cast<size_t>(grid.GridHeight - 1u) * rowPitch + grid.GridWidth;
-        if (minMipFeedbackSize < requiredFeedbackBytes)
-            return;
-
-        const uint32_t streamableMips = tiling.GetStreamableMipCount();
-        const uint32_t tileW = tiling.StandardTileShape.WidthInTexels;
-        const uint32_t tileH = tiling.StandardTileShape.HeightInTexels;
-
-        std::vector<uint32_t> mipTileOffsets(streamableMips, 0u);
-        uint32_t totalStreamableTiles = 0u;
-        for (uint32_t mip = 0u; mip < streamableMips; ++mip)
+        if (sparseTextures.empty() || model.m_VtContainer == nullptr)
         {
-            const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
-            if (sub.WidthInTiles == 0u || sub.HeightInTiles == 0u)
+            if (s_Streamer.Initialized) s_Streamer.ResetScene(s_Streamer.SceneGeneration + 1u);
+            return;
+        }
+
+        const uint32_t uploads = static_cast<uint32_t>(std::max<int32_t>(1, s_VtMaxUploadsPerFrame));
+        const uint32_t maxFeedback = static_cast<uint32_t>(std::max<int32_t>(0, s_VtMaxFeedbackTexturesPerFrame));
+        if (!s_Streamer.Initialized)
+        {
+            if (!s_Streamer.Initialize(Graphics::g_Device, kDefaultTilesPerHeap, uploads, maxFeedback))
+            {
+                Utility::Printf("Warning: Failed to initialize VT physical page pool.\n");
                 return;
-            mipTileOffsets[mip] = totalStreamableTiles;
-            totalStreamableTiles += static_cast<uint32_t>(sub.WidthInTiles) * static_cast<uint32_t>(sub.HeightInTiles);
-        }
-
-        if (totalStreamableTiles == 0u)
-            return;
-
-        std::vector<uint64_t> requestedBits((totalStreamableTiles + 63u) / 64u, 0ull);
-
-        for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
-        {
-            const uint8_t* feedbackRow = minMipFeedbackData + static_cast<size_t>(ry) * rowPitch;
-            const uint32_t y0 = ry * regionHeightTexels;
-            const uint32_t y1 = std::min(tiling.TextureHeight, y0 + regionHeightTexels);
-            if (y0 >= y1)
-                continue;
-
-            for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
-            {
-                const uint8_t minMip = feedbackRow[rx];
-                if (minMip == kMinMipFeedbackUnused || minMip >= streamableMips)
-                    continue;
-
-                const uint32_t x0 = rx * regionWidthTexels;
-                const uint32_t x1 = std::min(tiling.TextureWidth, x0 + regionWidthTexels);
-                if (x0 >= x1)
-                    continue;
-
-                // Locate target virtual tile(s) at minMip and fill all parent tiles up to
-                // (but excluding) the permanently resident mip level.
-                for (uint32_t mip = minMip; mip < streamableMips; ++mip)
-                {
-                    const uint32_t mipW = Graphics::ComputeNyxVtMipExtent(tiling.TextureWidth, mip);
-                    const uint32_t mipH = Graphics::ComputeNyxVtMipExtent(tiling.TextureHeight, mip);
-                    const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
-
-                    const uint32_t minTexelX = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(x0) * mipW) / tiling.TextureWidth);
-                    const uint32_t maxTexelX = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(x1 - 1u) * mipW) / tiling.TextureWidth);
-                    const uint32_t minTexelY = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(y0) * mipH) / tiling.TextureHeight);
-                    const uint32_t maxTexelY = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(y1 - 1u) * mipH) / tiling.TextureHeight);
-
-                    const uint32_t minTileX = std::min(minTexelX / tileW, static_cast<uint32_t>(sub.WidthInTiles) - 1u);
-                    const uint32_t maxTileX = std::min(maxTexelX / tileW, static_cast<uint32_t>(sub.WidthInTiles) - 1u);
-                    const uint32_t minTileY = std::min(minTexelY / tileH, static_cast<uint32_t>(sub.HeightInTiles) - 1u);
-                    const uint32_t maxTileY = std::min(maxTexelY / tileH, static_cast<uint32_t>(sub.HeightInTiles) - 1u);
-
-                    const uint32_t mipBase = mipTileOffsets[mip];
-                    for (uint32_t ty = minTileY; ty <= maxTileY; ++ty)
-                    {
-                        const uint32_t rowBase = mipBase + ty * sub.WidthInTiles;
-                        for (uint32_t tx = minTileX; tx <= maxTileX; ++tx)
-                        {
-                            const uint32_t bitIndex = rowBase + tx;
-                            requestedBits[bitIndex >> 6u] |= (1ull << (bitIndex & 63u));
-                        }
-                    }
-                }
             }
-        }
-
-        // Emit deduplicated virtual pages coarse-to-fine so parent pages precede child pages.
-        for (uint32_t mip = streamableMips; mip-- > 0u;)
-        {
-            const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
-            const uint32_t mipBase = mipTileOffsets[mip];
-            for (uint32_t ty = 0u; ty < sub.HeightInTiles; ++ty)
-            {
-                const uint32_t rowBase = mipBase + ty * sub.WidthInTiles;
-                for (uint32_t tx = 0u; tx < sub.WidthInTiles; ++tx)
-                {
-                    const uint32_t bitIndex = rowBase + tx;
-                    if ((requestedBits[bitIndex >> 6u] & (1ull << (bitIndex & 63u))) != 0ull)
-                    {
-                        outRequests.push_back(VirtualTileCoord{ mip, tx, ty });
-                    }
-                }
-            }
-        }
-    }
-
-    HRESULT CreateSparseTextureFromNyxVt(
-        ID3D12Device* device,
-        ID3D12CommandQueue* commandQueue,
-        const Graphics::NyxVtContainer& container,
-        uint32_t textureId,
-        const SparseTextureCreateOptions& options,
-        D3D12_CPU_DESCRIPTOR_HANDLE srvHandle,
-        SparseTexture& outTexture,
-        std::string* outError)
-    {
-        outTexture.Destroy();
-
-        if (device == nullptr || commandQueue == nullptr || !container.IsOpen())
-        {
-            SetError(outError, "Invalid device, command queue, or closed .nyxvt container");
-            return E_INVALIDARG;
-        }
-
-        Graphics::NyxVtTextureDesc desc;
-        if (!container.GetTextureDesc(textureId, desc) || !desc.IsValid())
-        {
-            SetError(outError, "Invalid or unused textureId in .nyxvt container");
-            return E_INVALIDARG;
-        }
-
-        const DXGI_FORMAT sourceFormat = options.ForceSRGB
-            ? Graphics::MakeNyxVtSrgbFormat(desc.Format)
-            : desc.Format;
-
-        const bool vtHardwareSupported =
-            options.EnableVirtualTexturing &&
-            AreVirtualTextureTiersSupported(Graphics::g_TiledResourcesTier, Graphics::g_SamplerFeedbackTier) &&
-            options.SamplerAddressingCompatible;
-        const bool eligibleFormat = IsVirtualTextureEligibleFormat(sourceFormat);
-        const bool topMipAligned4 = (desc.Width % 4u == 0u) && (desc.Height % 4u == 0u);
-        const bool sizeAllowsBc = topMipAligned4 || Graphics::g_bUnalignedBlockTexturesSupported;
-
-        auto createResidentFallback = [&]() -> HRESULT
-        {
-            Graphics::NyxVtLoadOptions residentOpts;
-            residentOpts.MaxSize = options.FallbackMaxSize;
-            residentOpts.ForceSRGB = options.ForceSRGB;
-
-            Microsoft::WRL::ComPtr<ID3D12Resource> residentResource;
-            Graphics::NyxVtLoadResult loadResult = {};
-            const HRESULT hr = Graphics::CreateResidentTextureFromNyxVt(
-                device,
-                container,
-                textureId,
-                residentOpts,
-                residentResource.GetAddressOf(),
-                srvHandle,
-                &loadResult,
-                outError);
-            if (FAILED(hr))
-                return hr;
-
-            outTexture.m_pResource = std::move(residentResource);
-            outTexture.m_UsageState = D3D12_RESOURCE_STATE_GENERIC_READ;
-            outTexture.m_TransitioningState = static_cast<D3D12_RESOURCE_STATES>(-1);
-            outTexture.m_SrvHandle = srvHandle;
-            outTexture.m_SourceDesc = desc;
-            outTexture.m_GpuFormat = loadResult.GpuFormat;
-            outTexture.m_GpuWidth = loadResult.GpuWidth;
-            outTexture.m_GpuHeight = loadResult.GpuHeight;
-            outTexture.m_GpuMipCount = loadResult.GpuMipCount;
-            outTexture.m_StartMip = loadResult.StartMip;
-            outTexture.m_ResidentTailTileCount = 0u;
-            outTexture.m_IsSparse = false;
-            return S_OK;
-        };
-
-        if (!vtHardwareSupported || !eligibleFormat || !sizeAllowsBc)
-            return createResidentFallback();
-
-        Microsoft::WRL::ComPtr<ID3D12Device8> device8;
-        if (FAILED(device->QueryInterface(MY_IID_PPV_ARGS(&device8))))
-            return createResidentFallback();
-
-        // VT sparse textures ignore textureMaxSize and always build the full mip chain from disk mip 0.
-        D3D12_RESOURCE_DESC texDesc = {};
-        texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        texDesc.Alignment = 0;
-        texDesc.Width = desc.Width;
-        texDesc.Height = desc.Height;
-        texDesc.DepthOrArraySize = 1;
-        texDesc.MipLevels = static_cast<UINT16>(desc.MipCount);
-        texDesc.Format = sourceFormat;
-        texDesc.SampleDesc.Count = 1;
-        texDesc.SampleDesc.Quality = 0;
-        texDesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
-        texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-        Microsoft::WRL::ComPtr<ID3D12Resource> reservedResource;
-        HRESULT hr = device->CreateReservedResource(
-            &texDesc,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            nullptr,
-            MY_IID_PPV_ARGS(&reservedResource));
-        if (FAILED(hr))
-        {
-            SetError(outError, "CreateReservedResource failed for .nyxvt sparse texture");
-            return hr;
-        }
-
-        TextureTilingLayout tiling;
-        if (!QueryResourceTilingLayout(device, reservedResource.Get(), tiling))
-        {
-            SetError(outError, "GetResourceTiling returned invalid layout");
-            return E_FAIL;
-        }
-
-        // All-packed small textures (NumStandardMips == 0) or non-streamable layouts fall back
-        // to ordinary resident textures to avoid 64 KiB sparse heap fragmentation.
-        if (tiling.PackedMipInfo.NumStandardMips == 0u || !tiling.IsStreamable())
-            return createResidentFallback();
-
-        // Compute legal SamplerFeedbackMipRegion (preferring standard tile shape, shrunk per-axis
-        // to a power of two in [4, mip0Dim / 2]); fall back if no legal region exists.
-        D3D12_MIP_REGION feedbackRegion = {};
-        if (!ComputeSamplerFeedbackMipRegion(
-            desc.Width,
-            desc.Height,
-            tiling.StandardTileShape.WidthInTexels,
-            tiling.StandardTileShape.HeightInTexels,
-            feedbackRegion))
-        {
-            return createResidentFallback();
-        }
-
-        const FeedbackGridDesc feedbackGrid = ComputeFeedbackGridDesc(
-            desc.Width,
-            desc.Height,
-            feedbackRegion.Width,
-            feedbackRegion.Height);
-        const UINT64 decodedByteSize =
-            static_cast<UINT64>(feedbackGrid.GridWidth) * static_cast<UINT64>(feedbackGrid.GridHeight);
-        if (decodedByteSize == 0ull)
-            return createResidentFallback();
-
-        // Create MIN_MIP_OPAQUE sampler feedback map paired with the reserved resource.
-        D3D12_RESOURCE_DESC1 feedbackDesc = {};
-        feedbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        feedbackDesc.Alignment = 0;
-        feedbackDesc.Width = desc.Width;
-        feedbackDesc.Height = desc.Height;
-        feedbackDesc.DepthOrArraySize = 1;
-        feedbackDesc.MipLevels = static_cast<UINT16>(desc.MipCount);
-        feedbackDesc.Format = DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
-        feedbackDesc.SampleDesc.Count = 1;
-        feedbackDesc.SampleDesc.Quality = 0;
-        feedbackDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        feedbackDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        feedbackDesc.SamplerFeedbackMipRegion = feedbackRegion;
-
-        const D3D12_HEAP_PROPERTIES defaultHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-        Microsoft::WRL::ComPtr<ID3D12Resource> feedbackResource;
-        hr = device8->CreateCommittedResource2(
-            &defaultHeapProps,
-            D3D12_HEAP_FLAG_NONE,
-            &feedbackDesc,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            nullptr,
-            nullptr,
-            MY_IID_PPV_ARGS(&feedbackResource));
-        if (FAILED(hr))
-            return createResidentFallback();
-
-        // Create ring-buffered CPU-readable resolve destination buffers using custom write-back heap
-        // properties so ResolveSubresourceRegion can write directly in D3D12_RESOURCE_STATE_RESOLVE_DEST.
-        const D3D12_HEAP_PROPERTIES readbackHeapProps =
-            device->GetCustomHeapProperties(0u, D3D12_HEAP_TYPE_READBACK);
-        const D3D12_RESOURCE_DESC readbackBufDesc = CD3DX12_RESOURCE_DESC::Buffer(decodedByteSize);
-        Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffers[kFeedbackReadbackSlotCount];
-        for (uint32_t slot = 0u; slot < kFeedbackReadbackSlotCount; ++slot)
-        {
-            hr = device->CreateCommittedResource(
-                &readbackHeapProps,
-                D3D12_HEAP_FLAG_NONE,
-                &readbackBufDesc,
-                D3D12_RESOURCE_STATE_COMMON,
-                nullptr,
-                MY_IID_PPV_ARGS(&readbackBuffers[slot]));
-            if (FAILED(hr))
-                return createResidentFallback();
-        }
-
-        const uint32_t firstResidentMip = tiling.GetFirstResidentMip();
-        const uint32_t residentTileCount = tiling.GetResidentTileCount();
-        if (residentTileCount == 0u || firstResidentMip >= desc.MipCount)
-        {
-            SetError(outError, "Invalid resident tail tile count from GetResourceTiling");
-            return E_FAIL;
-        }
-
-        // Separate resident tail heap (independent from any streamable physical page pool).
-        D3D12_HEAP_DESC tailHeapDesc = {};
-        tailHeapDesc.SizeInBytes =
-            static_cast<UINT64>(residentTileCount) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
-        tailHeapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-        tailHeapDesc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        tailHeapDesc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        tailHeapDesc.Properties.CreationNodeMask = 1;
-        tailHeapDesc.Properties.VisibleNodeMask = 1;
-        tailHeapDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        tailHeapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
-
-        Microsoft::WRL::ComPtr<ID3D12Heap> residentTailHeap;
-        hr = device->CreateHeap(&tailHeapDesc, MY_IID_PPV_ARGS(&residentTailHeap));
-        if (FAILED(hr))
-        {
-            SetError(outError, "CreateHeap failed for sparse texture resident tail heap");
-            return hr;
-        }
-
-        // Map complete packed mip tail (or pin the coarsest mip when there is no packed tail).
-        D3D12_TILED_RESOURCE_COORDINATE tailCoord = {};
-        D3D12_TILE_REGION_SIZE tailRegionSize = {};
-        if (tiling.HasPackedMipTail())
-        {
-            tailCoord.Subresource = tiling.PackedMipInfo.NumStandardMips;
-            tailCoord.X = 0;
-            tailCoord.Y = 0;
-            tailCoord.Z = 0;
-
-            tailRegionSize.NumTiles = residentTileCount;
-            tailRegionSize.UseBox = FALSE;
         }
         else
         {
-            const D3D12_SUBRESOURCE_TILING& coarsestSub = tiling.SubresourceTilings[firstResidentMip];
-            tailCoord.Subresource = firstResidentMip;
-            tailCoord.X = 0;
-            tailCoord.Y = 0;
-            tailCoord.Z = 0;
-
-            tailRegionSize.NumTiles = residentTileCount;
-            tailRegionSize.UseBox = TRUE;
-            tailRegionSize.Width = coarsestSub.WidthInTiles;
-            tailRegionSize.Height = coarsestSub.HeightInTiles;
-            tailRegionSize.Depth = coarsestSub.DepthInTiles;
+            s_Streamer.SetTuning(maxFeedback, uploads);
         }
 
-        const D3D12_TILE_RANGE_FLAGS rangeFlag = D3D12_TILE_RANGE_FLAG_NONE;
-        const UINT heapRangeStartOffset = 0u;
-        const UINT rangeTileCount = residentTileCount;
-        commandQueue->UpdateTileMappings(
-            reservedResource.Get(),
-            1u,
-            &tailCoord,
-            &tailRegionSize,
-            residentTailHeap.Get(),
-            1u,
-            &rangeFlag,
-            &heapRangeStartOffset,
-            &rangeTileCount,
-            D3D12_TILE_MAPPING_FLAG_NONE);
-
-        // Read disk tail once if any resident mip resides in the container's tail region.
-        std::vector<uint8_t> tailBuffer;
-        const bool needDiskTail = (desc.FirstTailMip < desc.MipCount);
-        if (needDiskTail && !container.ReadTail(textureId, tailBuffer, outError))
-            return E_FAIL;
-
-        // Upload all resident mips [firstResidentMip .. MipCount - 1]:
-        // - If driver packed tail starts finer than disk tail (mip < desc.FirstTailMip),
-        //   read and upload the corresponding fine tiles via ReadTile.
-        // - Otherwise read from the decoded disk tail via ReadTail.
-        outTexture.m_pResource = std::move(reservedResource);
-        outTexture.m_UsageState = D3D12_RESOURCE_STATE_COPY_DEST;
-        outTexture.m_TransitioningState = static_cast<D3D12_RESOURCE_STATES>(-1);
-
-        CommandContext& ctx = CommandContext::Begin(L"Upload NyxVt Sparse Resident Tail");
-        std::vector<uint8_t> tileBuffer;
-        bool uploadOk = true;
-
-        for (uint32_t mip = firstResidentMip; mip < desc.MipCount && uploadOk; ++mip)
-        {
-            if (mip < desc.FirstTailMip)
-            {
-                Graphics::NyxVtMipDesc mipDesc;
-                if (!container.GetMipDesc(textureId, mip, mipDesc))
-                {
-                    SetError(outError, "Failed to query disk mip metadata for driver-packed fine mip");
-                    uploadOk = false;
-                    break;
-                }
-
-                for (uint32_t ty = 0u; ty < mipDesc.TilesY && uploadOk; ++ty)
-                {
-                    for (uint32_t tx = 0u; tx < mipDesc.TilesX && uploadOk; ++tx)
-                    {
-                        Graphics::NyxVtTileInfo tileInfo;
-                        if (!container.GetTileInfo(textureId, mip, tx, ty, tileInfo) ||
-                            !container.ReadTile(textureId, mip, tx, ty, tileBuffer, outError))
-                        {
-                            uploadOk = false;
-                            break;
-                        }
-
-                        uploadOk = UploadTilePayloadForMip(
-                            ctx,
-                            outTexture.GetResource(),
-                            sourceFormat,
-                            desc,
-                            mip,
-                            tileInfo.OriginX,
-                            tileInfo.OriginY,
-                            desc.TileWidthTexels,
-                            desc.TileHeightTexels,
-                            tileBuffer.data(),
-                            tileBuffer.size(),
-                            outError);
-                    }
-                }
-            }
-            else
-            {
-                uint64_t offsetInTail = 0;
-                uint32_t srcRowPitch = 0;
-                uint32_t rowCount = 0;
-                uint32_t mipBytes = 0;
-                if (!Graphics::ComputeNyxVtTailMipLayout(desc, mip, offsetInTail, srcRowPitch, rowCount, mipBytes) ||
-                    offsetInTail + mipBytes > tailBuffer.size())
-                {
-                    SetError(outError, "Disk tail mip layout out of range while uploading sparse resident tail");
-                    uploadOk = false;
-                    break;
-                }
-
-                const uint32_t mipW = Graphics::ComputeNyxVtMipExtent(desc.Width, mip);
-                const uint32_t mipH = Graphics::ComputeNyxVtMipExtent(desc.Height, mip);
-                const UINT boxW = Graphics::ComputeNyxVtBlockCount(mipW, desc.BlockWidthTexels) * desc.BlockWidthTexels;
-                const UINT boxH = Graphics::ComputeNyxVtBlockCount(mipH, desc.BlockHeightTexels) * desc.BlockHeightTexels;
-
-                StageAndCopyBcRegion(
-                    ctx,
-                    outTexture.GetResource(),
-                    static_cast<UINT>(mip),
-                    0u,
-                    0u,
-                    sourceFormat,
-                    boxW,
-                    boxH,
-                    tailBuffer.data() + offsetInTail,
-                    static_cast<UINT>(srcRowPitch),
-                    static_cast<UINT>(rowCount));
-            }
-        }
-
-        ctx.TransitionResource(outTexture, D3D12_RESOURCE_STATE_GENERIC_READ);
-        ctx.Finish(true);
-
-        if (!uploadOk)
-        {
-            outTexture.Destroy();
-            return E_FAIL;
-        }
-
-        // Create SRV covering the full mip chain (TIER_0_9 safe: MostDetailedMip == 0, ResourceMinLODClamp == 0).
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.Format = sourceFormat;
-        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Texture2D.MipLevels = desc.MipCount;
-        srvDesc.Texture2D.MostDetailedMip = 0;
-        srvDesc.Texture2D.PlaneSlice = 0;
-        srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
-        device->CreateShaderResourceView(outTexture.GetResource(), &srvDesc, srvHandle);
-
-        // Allocate non-shader-visible CPU UAV descriptor required by ClearUnorderedAccessViewUint.
-        const D3D12_CPU_DESCRIPTOR_HANDLE clearUavCpu =
-            Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        device8->CreateSamplerFeedbackUnorderedAccessView(
-            outTexture.GetResource(),
-            feedbackResource.Get(),
-            clearUavCpu);
-
-        const std::wstring debugName = container.GetFilePath() + L"#vt_sparse_tex" + std::to_wstring(textureId);
-        outTexture.GetResource()->SetName(debugName.c_str());
-        const std::wstring heapName = debugName + L"_ResidentTailHeap";
-        residentTailHeap->SetName(heapName.c_str());
-        const std::wstring fbName = debugName + L"_FeedbackMinMip";
-        feedbackResource->SetName(fbName.c_str());
-        for (uint32_t slot = 0u; slot < kFeedbackReadbackSlotCount; ++slot)
-        {
-            const std::wstring rbName = debugName + L"_FeedbackReadback_" + std::to_wstring(slot);
-            readbackBuffers[slot]->SetName(rbName.c_str());
-            outTexture.m_FeedbackReadbackBuffers[slot] = std::move(readbackBuffers[slot]);
-            outTexture.m_FeedbackReadbackStates[slot] = D3D12_RESOURCE_STATE_COMMON;
-        }
-
-        outTexture.m_ResidentTailHeap = std::move(residentTailHeap);
-        outTexture.m_FeedbackResource = std::move(feedbackResource);
-        outTexture.m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        outTexture.m_SrvHandle = srvHandle;
-        outTexture.m_FeedbackClearUavCpu = clearUavCpu;
-        outTexture.m_FeedbackMipRegion = feedbackRegion;
-        outTexture.m_FeedbackGrid = feedbackGrid;
-        outTexture.m_Tiling = std::move(tiling);
-        outTexture.m_SourceDesc = desc;
-        outTexture.m_GpuFormat = sourceFormat;
-        outTexture.m_GpuWidth = desc.Width;
-        outTexture.m_GpuHeight = desc.Height;
-        outTexture.m_GpuMipCount = desc.MipCount;
-        outTexture.m_StartMip = 0u;
-        outTexture.m_ResidentTailTileCount = residentTileCount;
-        outTexture.m_IsSparse = true;
-        return S_OK;
+        s_Streamer.BeginScene(s_NextSceneGeneration++, model.m_VtContainer, sparseTextures);
     }
 
-    bool MapStandardTile(
-        ID3D12CommandQueue* commandQueue,
-        const SparseTexture& texture,
-        uint32_t mip,
-        uint32_t tileX,
-        uint32_t tileY,
-        ID3D12Heap* physicalHeap,
-        uint32_t heapTileOffset,
-        std::string* outError)
+    void EndSceneStreaming()
     {
-        if (commandQueue == nullptr || physicalHeap == nullptr)
-        {
-            SetError(outError, "Invalid commandQueue or physicalHeap for MapStandardTile");
+        if (s_Streamer.Initialized)
+            s_Streamer.ResetScene(s_Streamer.SceneGeneration + 1u);
+    }
+
+    void Shutdown() { s_Streamer.Shutdown(); }
+
+    bool UpdateSceneStreaming(CommandContext& ctx)
+    {
+        if (!s_Streamer.Initialized)
             return false;
-        }
-        if (!ValidateStreamableTileCoord(texture, mip, tileX, tileY, outError))
-            return false;
-
-        D3D12_TILED_RESOURCE_COORDINATE coord = {};
-        coord.X = tileX;
-        coord.Y = tileY;
-        coord.Z = 0;
-        coord.Subresource = mip;
-
-        D3D12_TILE_REGION_SIZE regionSize = {};
-        regionSize.NumTiles = 1;
-        regionSize.UseBox = TRUE;
-        regionSize.Width = 1;
-        regionSize.Height = 1;
-        regionSize.Depth = 1;
-
-        const D3D12_TILE_RANGE_FLAGS rangeFlag = D3D12_TILE_RANGE_FLAG_NONE;
-        const UINT rangeTileCount = 1u;
-        commandQueue->UpdateTileMappings(
-            const_cast<ID3D12Resource*>(texture.GetResource()),
-            1u,
-            &coord,
-            &regionSize,
-            physicalHeap,
-            1u,
-            &rangeFlag,
-            &heapTileOffset,
-            &rangeTileCount,
-            D3D12_TILE_MAPPING_FLAG_NONE);
-        return true;
-    }
-
-    bool UnmapStandardTile(
-        ID3D12CommandQueue* commandQueue,
-        const SparseTexture& texture,
-        uint32_t mip,
-        uint32_t tileX,
-        uint32_t tileY,
-        std::string* outError)
-    {
-        if (commandQueue == nullptr)
-        {
-            SetError(outError, "Invalid commandQueue for UnmapStandardTile");
-            return false;
-        }
-        if (!ValidateStreamableTileCoord(texture, mip, tileX, tileY, outError))
-            return false;
-
-        D3D12_TILED_RESOURCE_COORDINATE coord = {};
-        coord.X = tileX;
-        coord.Y = tileY;
-        coord.Z = 0;
-        coord.Subresource = mip;
-
-        D3D12_TILE_REGION_SIZE regionSize = {};
-        regionSize.NumTiles = 1;
-        regionSize.UseBox = TRUE;
-        regionSize.Width = 1;
-        regionSize.Height = 1;
-        regionSize.Depth = 1;
-
-        const D3D12_TILE_RANGE_FLAGS rangeFlag = D3D12_TILE_RANGE_FLAG_NULL;
-        const UINT rangeTileCount = 1u;
-        commandQueue->UpdateTileMappings(
-            const_cast<ID3D12Resource*>(texture.GetResource()),
-            1u,
-            &coord,
-            &regionSize,
-            nullptr,
-            1u,
-            &rangeFlag,
-            nullptr,
-            &rangeTileCount,
-            D3D12_TILE_MAPPING_FLAG_NONE);
-        return true;
-    }
-
-    bool UploadStandardTile(
-        CommandContext& ctx,
-        const SparseTexture& texture,
-        uint32_t mip,
-        uint32_t tileX,
-        uint32_t tileY,
-        const uint8_t* tileData,
-        size_t tileDataSize,
-        std::string* outError)
-    {
-        if (!ValidateStreamableTileCoord(texture, mip, tileX, tileY, outError))
-            return false;
-
-        const TextureTilingLayout& tiling = texture.GetTilingLayout();
-        const uint32_t tileW = tiling.StandardTileShape.WidthInTexels;
-        const uint32_t tileH = tiling.StandardTileShape.HeightInTexels;
-        const uint32_t originX = tileX * tileW;
-        const uint32_t originY = tileY * tileH;
-
-        return UploadTilePayloadForMip(
-            ctx,
-            const_cast<ID3D12Resource*>(texture.GetResource()),
-            texture.GetGpuFormat(),
-            texture.GetSourceDesc(),
-            mip,
-            originX,
-            originY,
-            tileW,
-            tileH,
-            tileData,
-            tileDataSize,
-            outError);
-    }
-
-    void FeedbackCollector::Reset()
-    {
-        m_Entries.clear();
-        for (ReadbackSlot& slot : m_Slots)
-        {
-            slot.Pending = false;
-            slot.FenceValue = 0u;
-            slot.CapturedEntries.clear();
-        }
-        m_NextWriteSlot = 0u;
-        m_NextReadSlot = 0u;
-        m_ActiveSlot = UINT32_MAX;
-        m_HasActiveCapture = false;
-        m_ActiveResolved = false;
-    }
-
-    void FeedbackCollector::RegisterTexture(uint32_t textureId, SparseTexture* texture)
-    {
-        if (texture == nullptr || !texture->HasFeedback())
-            return;
-
-        for (const RegisteredEntry& existing : m_Entries)
-        {
-            if (existing.Texture == texture)
-                return;
-        }
-        m_Entries.push_back(RegisteredEntry{ textureId, texture });
-    }
-
-    bool FeedbackCollector::BeginCapture(CommandContext& ctx, ID3D12DescriptorHeap* shaderVisibleHeap)
-    {
-        if (m_HasActiveCapture || m_Entries.empty() || shaderVisibleHeap == nullptr)
-            return false;
-
-        ReadbackSlot& slot = m_Slots[m_NextWriteSlot];
-        if (slot.Pending)
-            return false; // All readback ring slots are still in flight on GPU.
-
-        slot.CapturedEntries.clear();
-        slot.CapturedEntries.reserve(m_Entries.size());
-        for (const RegisteredEntry& entry : m_Entries)
-        {
-            if (entry.Texture != nullptr &&
-                entry.Texture->HasFeedback() &&
-                entry.Texture->m_FeedbackUavShaderVisible.IsShaderVisible() &&
-                entry.Texture->m_FeedbackClearUavCpu.ptr != D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
-            {
-                slot.CapturedEntries.push_back(entry);
-            }
-        }
-
-        if (slot.CapturedEntries.empty())
-            return false;
-
-        ctx.FlushResourceBarriers();
-        ctx.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, shaderVisibleHeap);
-
-        ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
-
-        // Batch any transitions needed to ensure all feedback maps are in UNORDERED_ACCESS.
-        std::vector<D3D12_RESOURCE_BARRIER> barriers;
-        barriers.reserve(slot.CapturedEntries.size());
-        for (const RegisteredEntry& entry : slot.CapturedEntries)
-        {
-            SparseTexture* tex = entry.Texture;
-            if (tex->m_FeedbackState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-            {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
-                    tex->m_FeedbackResource.Get(),
-                    tex->m_FeedbackState,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                tex->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            }
-        }
-        if (!barriers.empty())
-            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-
-        // Clear every feedback map once before the first writing pass (0xFF = unaccessed).
-        const UINT clearValues[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
-        for (const RegisteredEntry& entry : slot.CapturedEntries)
-        {
-            SparseTexture* tex = entry.Texture;
-            cmdList->ClearUnorderedAccessViewUint(
-                tex->m_FeedbackUavShaderVisible,
-                tex->m_FeedbackClearUavCpu,
-                tex->m_FeedbackResource.Get(),
-                clearValues,
-                0u,
-                nullptr);
-        }
-
-        // Batch UAV barriers after clearing so subsequent passes observe the cleared state.
-        barriers.clear();
-        for (const RegisteredEntry& entry : slot.CapturedEntries)
-        {
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(entry.Texture->m_FeedbackResource.Get()));
-        }
-        cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-
-        m_ActiveSlot = m_NextWriteSlot;
-        m_HasActiveCapture = true;
-        m_ActiveResolved = false;
-        return true;
-    }
-
-    bool FeedbackCollector::ResolveCapture(CommandContext& ctx)
-    {
-        if (!m_HasActiveCapture || m_ActiveResolved || m_ActiveSlot >= kFeedbackReadbackSlotCount)
-            return false;
-
-        ReadbackSlot& slot = m_Slots[m_ActiveSlot];
-        if (slot.CapturedEntries.empty())
-            return false;
-
-        ctx.FlushResourceBarriers();
-        ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
-        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> cmdList1;
-        if (FAILED(cmdList->QueryInterface(MY_IID_PPV_ARGS(&cmdList1))))
-            return false;
-
-        // Batch all pre-resolve barriers: feedback UAV -> RESOLVE_SOURCE and destination buffers -> RESOLVE_DEST.
-        std::vector<D3D12_RESOURCE_BARRIER> barriers;
-        barriers.reserve(slot.CapturedEntries.size() * 2u);
-        for (const RegisteredEntry& entry : slot.CapturedEntries)
-        {
-            SparseTexture* tex = entry.Texture;
-            if (tex->m_FeedbackState != D3D12_RESOURCE_STATE_RESOLVE_SOURCE)
-            {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
-                    tex->m_FeedbackResource.Get(),
-                    tex->m_FeedbackState,
-                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE));
-                tex->m_FeedbackState = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-            }
-            if (tex->m_FeedbackReadbackStates[m_ActiveSlot] != D3D12_RESOURCE_STATE_RESOLVE_DEST)
-            {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
-                    tex->m_FeedbackReadbackBuffers[m_ActiveSlot].Get(),
-                    tex->m_FeedbackReadbackStates[m_ActiveSlot],
-                    D3D12_RESOURCE_STATE_RESOLVE_DEST));
-                tex->m_FeedbackReadbackStates[m_ActiveSlot] = D3D12_RESOURCE_STATE_RESOLVE_DEST;
-            }
-        }
-        if (!barriers.empty())
-            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-
-        // Decode each feedback map once into this slot's readback buffer.
-        for (const RegisteredEntry& entry : slot.CapturedEntries)
-        {
-            SparseTexture* tex = entry.Texture;
-            cmdList1->ResolveSubresourceRegion(
-                tex->m_FeedbackReadbackBuffers[m_ActiveSlot].Get(),
-                0u,
-                0u,
-                0u,
-                tex->m_FeedbackResource.Get(),
-                0u,
-                nullptr,
-                DXGI_FORMAT_R8_UINT,
-                D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK);
-        }
-
-        // Batch all post-resolve barriers: feedback RESOLVE_SOURCE -> UNORDERED_ACCESS.
-        barriers.clear();
-        for (const RegisteredEntry& entry : slot.CapturedEntries)
-        {
-            SparseTexture* tex = entry.Texture;
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
-                tex->m_FeedbackResource.Get(),
-                D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-            tex->m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        }
-        if (!barriers.empty())
-            cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-
-        m_ActiveResolved = true;
-        return true;
-    }
-
-    void FeedbackCollector::CommitCapture(uint64_t fenceValue)
-    {
-        if (!m_HasActiveCapture || m_ActiveSlot >= kFeedbackReadbackSlotCount)
-            return;
-
-        ReadbackSlot& slot = m_Slots[m_ActiveSlot];
-        if (m_ActiveResolved && fenceValue != 0u)
-        {
-            slot.Pending = true;
-            slot.FenceValue = fenceValue;
-            m_NextWriteSlot = (m_NextWriteSlot + 1u) % kFeedbackReadbackSlotCount;
-        }
-        else
-        {
-            slot.CapturedEntries.clear();
-        }
-
-        m_HasActiveCapture = false;
-        m_ActiveResolved = false;
-        m_ActiveSlot = UINT32_MAX;
-    }
-
-    bool FeedbackCollector::PollCompletedFeedback(std::vector<FeedbackReadbackResult>& outResults)
-    {
-        outResults.clear();
-
-        while (m_Slots[m_NextReadSlot].Pending)
-        {
-            ReadbackSlot& slot = m_Slots[m_NextReadSlot];
-            if (!Graphics::g_CommandManager.IsFenceComplete(slot.FenceValue))
-                break;
-
-            for (const RegisteredEntry& entry : slot.CapturedEntries)
-            {
-                SparseTexture* tex = entry.Texture;
-                if (tex == nullptr || !tex->HasFeedback())
-                    continue;
-
-                ID3D12Resource* readbackBuf = tex->m_FeedbackReadbackBuffers[m_NextReadSlot].Get();
-                if (readbackBuf == nullptr)
-                    continue;
-
-                const FeedbackGridDesc& grid = tex->GetFeedbackGrid();
-                const size_t byteCount = static_cast<size_t>(grid.GridWidth) * static_cast<size_t>(grid.GridHeight);
-                if (byteCount == 0u)
-                    continue;
-
-                const D3D12_RANGE readRange = { 0u, byteCount };
-                const D3D12_RANGE emptyWriteRange = { 0u, 0u };
-                void* mapped = nullptr;
-                if (SUCCEEDED(readbackBuf->Map(0u, &readRange, &mapped)) && mapped != nullptr)
-                {
-                    FeedbackReadbackResult result;
-                    result.TextureId = entry.TextureId;
-                    result.Texture = tex;
-                    result.Grid = grid;
-                    result.MinMipData.resize(byteCount);
-                    std::memcpy(result.MinMipData.data(), mapped, byteCount);
-                    readbackBuf->Unmap(0u, &emptyWriteRange);
-
-                    ResolveMinMipPageRequests(
-                        tex->GetTilingLayout(),
-                        grid.RegionWidthTexels,
-                        grid.RegionHeightTexels,
-                        result.MinMipData.data(),
-                        result.MinMipData.size(),
-                        result.RequestedTiles);
-                    outResults.push_back(std::move(result));
-                }
-            }
-
-            slot.Pending = false;
-            slot.FenceValue = 0u;
-            slot.CapturedEntries.clear();
-            m_NextReadSlot = (m_NextReadSlot + 1u) % kFeedbackReadbackSlotCount;
-        }
-
-        return !outResults.empty();
-    }
-
-    void InitializeSceneFeedback(const Model& model)
-    {
-        s_SceneFeedbackCollector.Reset();
-        for (size_t i = 0; i < model.m_SparseTextures.size(); ++i)
-        {
-            if (model.m_SparseTextures[i] != nullptr && model.m_SparseTextures[i]->HasFeedback())
-            {
-                s_SceneFeedbackCollector.RegisterTexture(
-                    static_cast<uint32_t>(i),
-                    model.m_SparseTextures[i].get());
-            }
-        }
-    }
-
-    void ShutdownSceneFeedback()
-    {
-        s_SceneFeedbackCollector.Reset();
-    }
-
-    bool PollSceneFeedback(std::vector<FeedbackReadbackResult>* outResults)
-    {
-        if (outResults != nullptr)
-            return s_SceneFeedbackCollector.PollCompletedFeedback(*outResults);
-
-        std::vector<FeedbackReadbackResult> discarded;
-        return s_SceneFeedbackCollector.PollCompletedFeedback(discarded);
+        s_Streamer.SetTuning(
+            static_cast<uint32_t>(std::max<int32_t>(0, s_VtMaxFeedbackTexturesPerFrame)),
+            static_cast<uint32_t>(std::max<int32_t>(1, s_VtMaxUploadsPerFrame)));
+        return s_Streamer.Update(ctx, Graphics::g_CommandManager.GetGraphicsQueue().GetCommandQueue());
     }
 
     bool BeginSceneFeedbackCapture(CommandContext& ctx)
     {
-        return s_SceneFeedbackCollector.BeginCapture(ctx, Renderer::s_TextureHeap.GetHeapPointer());
+        return s_Streamer.Initialized && s_Streamer.Collector.BeginCapture(ctx, Renderer::s_TextureHeap.GetHeapPointer());
     }
 
     bool ResolveSceneFeedbackCapture(CommandContext& ctx)
     {
-        return s_SceneFeedbackCollector.ResolveCapture(ctx);
+        return s_Streamer.Initialized && s_Streamer.Collector.ResolveCapture(ctx);
     }
 
-    void CommitSceneFeedbackCapture(uint64_t fenceValue)
-    {
-        s_SceneFeedbackCollector.CommitCapture(fenceValue);
-    }
+    void CommitSceneStreamingFrame(uint64_t fenceValue) { s_Streamer.CommitFrame(fenceValue); }
+    uint32_t GetUploadVersion() { return s_Streamer.UploadVersion.load(std::memory_order_relaxed); }
 }

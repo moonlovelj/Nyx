@@ -65,14 +65,8 @@ float4 SampleTextureWithDerivs(
                 binding.FeedbackDescriptorIndex);
         feedbackTex.WriteSamplerFeedbackGrad(texture, texSampler, uv, scaledDx, scaledDy);
 
-        uint status = 0u;
-        float4 sampled = texture.SampleGrad(texSampler, uv, scaledDx, scaledDy, int2(0, 0), 0.0f, status);
-        if (!CheckAccessFullyMapped(status))
-        {
-            sampled = texture.SampleGrad(
-                texSampler, uv, scaledDx, scaledDy, int2(0, 0), binding.UvOffsetAndReserved.z);
-        }
-        return sampled;
+        const float minLodClamp = LookupVirtualTextureMinMip(binding, texture, uv, scaledDx, scaledDy);
+        return texture.SampleGrad(texSampler, uv, scaledDx, scaledDy, int2(0, 0), minLodClamp);
     }
 
     return texture.SampleGrad(texSampler, uv, scaledDx, scaledDy);

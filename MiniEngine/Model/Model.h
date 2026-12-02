@@ -27,7 +27,7 @@
 #include <fstream>
 #include "ConstantBuffers.h"
 #include "MaterialBindingShared.h"
-#include "TextureStreaming.h"
+#include "SparseTexture.h"
 #include "InstanceResourceManager.h"
 #include <cstdint>
 #include <map>

@@ -28,6 +28,13 @@
 #define MATERIAL_BINDING_FLAG_HAS_UV_TRANSFORM     0x1u
 #define MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE      0x2u
 #define MATERIAL_BINDING_FLAG_DEFAULT_TEXTURE      0x4u
+#define MATERIAL_BINDING_FLAG_CLAMP_U              0x8u
+#define MATERIAL_BINDING_FLAG_CLAMP_V              0x10u
+
+// Packed log2(FeedbackMipRegion) stored in MaterialTextureBinding::Flags for VT MinMip lookup.
+#define MATERIAL_BINDING_REGION_W_LOG2_SHIFT       8u
+#define MATERIAL_BINDING_REGION_H_LOG2_SHIFT       13u
+#define MATERIAL_BINDING_REGION_LOG2_MASK          0x1Fu
 
 #ifdef __cplusplus
 namespace Renderer

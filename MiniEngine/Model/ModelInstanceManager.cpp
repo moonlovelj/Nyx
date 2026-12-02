@@ -182,7 +182,7 @@ namespace ModelInstanceManager
             Cleanup();
             return false;
         }
-        TextureStreaming::InitializeSceneFeedback(*sourceModel);
+        TextureStreaming::InitializeSceneStreaming(*sourceModel);
         return true;
 	}
 
@@ -268,7 +268,7 @@ namespace ModelInstanceManager
         s_SceneObjectUpdates.clear();
         s_HasPublishedMeshTransforms = false;
 		GeometryStreaming::Shutdown();
-        TextureStreaming::ShutdownSceneFeedback();
+        TextureStreaming::EndSceneStreaming();
 		s_ModelInstances.clear();
 		s_SourceModel.reset();
 		InstanceResourceManager::Cleanup();

@@ -30,6 +30,7 @@
 #include "CommandBucketer.h"
 #include "GeometryStreaming.h"
 #include "VirtualShadowMap.h"
+#include "TextureStreaming.h"
 #include "ModelInstanceManager.h"
 
 #include <filesystem>
@@ -612,6 +613,7 @@ void Renderer::SetIBLBias(float LODBias)
 void Renderer::Shutdown(void)
 {
     VirtualShadowMap::Shutdown();
+    TextureStreaming::Shutdown();
     s_RadianceCubeMap = nullptr;
     s_IrradianceCubeMap = nullptr;
     TextureManager::Shutdown();

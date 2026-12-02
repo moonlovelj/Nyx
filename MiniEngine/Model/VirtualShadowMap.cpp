@@ -3,6 +3,7 @@
 
 #include "CommandBucketer.h"
 #include "GeometryStreaming.h"
+#include "TextureStreaming.h"
 #include "Renderer.h"
 #include "TemporalEffects.h"
 #include "../Core/BufferManager.h"
@@ -1542,6 +1543,7 @@ namespace Renderer::VirtualShadowMap
         directionalRasterDepthDesc.AddRootBufferSRV("g_DirectionalVsmAddresses");
         directionalRasterDepthDesc.AddRootBufferSRV("g_VsmPageTable");
         directionalRasterDepthDesc.AddRootBufferSRV("g_VsmPhysicalPageViews");
+        directionalRasterDepthDesc.AddRootBufferUAV("g_VsmStreamingIncompletePagesUAV");
         s_DirectionalRasterDepthProgram =
             ProgramUtils::GetProgram(directionalRasterDepthDesc, "VSM: Directional Raster Depth");
         if (!s_DirectionalRasterDepthProgram)
@@ -1880,7 +1882,7 @@ namespace Renderer::VirtualShadowMap
         s_DirtyViewIds.clear();
         s_CurrentPageTableIndex ^= 1u;
         ++s_FrameNumber;
-        s_StreamingUploadVersion = GeometryStreaming::GetUploadVersion();
+        s_StreamingUploadVersion = GeometryStreaming::GetUploadVersion() + TextureStreaming::GetUploadVersion();
     }
 
     namespace
@@ -2613,6 +2615,7 @@ namespace Renderer::VirtualShadowMap
             gfxContext.TransitionResource(s_DirectionalAddressesGpu, kGraphicsShaderResourceState);
             gfxContext.TransitionResource(GetCurrentPageTable(), kGraphicsShaderResourceState);
             gfxContext.TransitionResource(s_PhysicalPageViewsGpu, kGraphicsShaderResourceState);
+            gfxContext.TransitionResource(s_StreamingIncompletePagesGpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             gfxContext.TransitionResource(s_PhysicalPagePool, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             gfxContext.FlushResourceBarriers();
 
@@ -2636,6 +2639,7 @@ namespace Renderer::VirtualShadowMap
             binder.SetRootBufferSRV("g_DirectionalVsmAddresses", s_DirectionalAddressesGpu);
             binder.SetRootBufferSRV("g_VsmPageTable", GetCurrentPageTable());
             binder.SetRootBufferSRV("g_VsmPhysicalPageViews", s_PhysicalPageViewsGpu);
+            binder.SetRootBufferUAV("g_VsmStreamingIncompletePagesUAV", s_StreamingIncompletePagesGpu);
             binder["g_VsmRaster"]["PassIndex"].Set(passIndex);
             binder.Apply();
 
@@ -2644,6 +2648,7 @@ namespace Renderer::VirtualShadowMap
                 s_CullResources.RasterDispatchArgsGpu,
                 0u,
                 1u);
+            gfxContext.InsertUAVBarrier(s_StreamingIncompletePagesGpu);
         }
     } // namespace
 

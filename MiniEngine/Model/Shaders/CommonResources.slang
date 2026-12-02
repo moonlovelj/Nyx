@@ -474,8 +474,69 @@ void ApplyMaterialUvTransformWithDerivs(
     }
 }
 
-float4 SampleMaterialBinding(MaterialTextureBinding binding, float2 uv, float4 fallbackValue)
+int2 ComputeMinMipCellCoord(float2 texelPos, float2 texSize, float2 regionSize, int2 gridSize, bool2 clampAxis)
 {
+    float2 clamped = clamp(texelPos, 0.0f, max(texSize - 1.0f, 0.0f));
+    float2 wrapped = texelPos - floor(texelPos / texSize) * texSize;
+    float2 t = float2(clampAxis.x ? clamped.x : wrapped.x, clampAxis.y ? clamped.y : wrapped.y);
+    return clamp(int2(floor(t / regionSize)), int2(0, 0), gridSize - 1);
+}
+
+float LookupVirtualTextureMinMip(
+    MaterialTextureBinding binding,
+    Texture2D<float4> tex,
+    float2 uv,
+    float2 uvDx,
+    float2 uvDy)
+{
+    if (binding.MinMipDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX)
+        return binding.UvOffsetAndReserved.z;
+
+    Texture2D<uint> minMipTex =
+        GetNonUniformResourceDescriptorHandle<Texture2D<uint>>(binding.MinMipDescriptorIndex);
+    uint texW = 0u, texH = 0u, gridW = 0u, gridH = 0u;
+    tex.GetDimensions(texW, texH);
+    minMipTex.GetDimensions(gridW, gridH);
+    if (texW == 0u || texH == 0u || gridW == 0u || gridH == 0u)
+        return binding.UvOffsetAndReserved.z;
+
+    const uint2 regLog2 = uint2(
+        (binding.Flags >> MATERIAL_BINDING_REGION_W_LOG2_SHIFT) & MATERIAL_BINDING_REGION_LOG2_MASK,
+        (binding.Flags >> MATERIAL_BINDING_REGION_H_LOG2_SHIFT) & MATERIAL_BINDING_REGION_LOG2_MASK);
+    const float2 regionSize = float2(1u << max(regLog2, uint2(2u, 2u)));
+    const bool2 clampAxis = bool2(
+        (binding.Flags & MATERIAL_BINDING_FLAG_CLAMP_U) != 0u,
+        (binding.Flags & MATERIAL_BINDING_FLAG_CLAMP_V) != 0u);
+    const float2 texSize = float2(float(texW), float(texH));
+    const int2 gridSize = int2(int(gridW), int(gridH));
+
+    // Conservative footprint half-extent in mip-0 texels so cross-region bilinear/aniso
+    // taps take the coarsest resident mip across touched regions without boundary flicker.
+    const float2 halfFootprint = 0.5f * (abs(uvDx) + abs(uvDy)) * texSize + 0.5f;
+    const float2 centerTexel = float2(
+        clampAxis.x ? saturate(uv.x) : frac(uv.x),
+        clampAxis.y ? saturate(uv.y) : frac(uv.y)) * texSize;
+
+    const int2 minCell = ComputeMinMipCellCoord(centerTexel - halfFootprint, texSize, regionSize, gridSize, clampAxis);
+    const int2 maxCell = ComputeMinMipCellCoord(centerTexel + halfFootprint, texSize, regionSize, gridSize, clampAxis);
+
+    uint minMip = minMipTex.Load(int3(minCell.x, minCell.y, 0));
+    if (any(minCell != maxCell))
+    {
+        minMip = max(minMip, minMipTex.Load(int3(maxCell.x, minCell.y, 0)));
+        minMip = max(minMip, minMipTex.Load(int3(minCell.x, maxCell.y, 0)));
+        minMip = max(minMip, minMipTex.Load(int3(maxCell.x, maxCell.y, 0)));
+    }
+    return min(float(minMip), binding.UvOffsetAndReserved.z);
+}
+
+float4 SampleMaterialBindingWithResidency(
+    MaterialTextureBinding binding,
+    float2 uv,
+    float4 fallbackValue,
+    out bool outClampedToCoarserMip)
+{
+    outClampedToCoarserMip = false;
     if (binding.TextureDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX ||
         binding.SamplerDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX)
     {
@@ -494,16 +555,21 @@ float4 SampleMaterialBinding(MaterialTextureBinding binding, float2 uv, float4 f
                 binding.FeedbackDescriptorIndex);
         feedbackTex.WriteSamplerFeedback(tex, samp, transformedUv);
 
-        uint status = 0u;
-        float4 sampled = tex.Sample(samp, transformedUv, int2(0, 0), 0.0f, status);
-        if (!CheckAccessFullyMapped(status))
-        {
-            sampled = tex.Sample(samp, transformedUv, int2(0, 0), binding.UvOffsetAndReserved.z);
-        }
-        return sampled;
+        const float2 uvDx = ddx(transformedUv);
+        const float2 uvDy = ddy(transformedUv);
+        const float minLodClamp = LookupVirtualTextureMinMip(binding, tex, transformedUv, uvDx, uvDy);
+        const float requestedLod = tex.CalculateLevelOfDetail(samp, transformedUv);
+        outClampedToCoarserMip = (minLodClamp > requestedLod);
+        return tex.Sample(samp, transformedUv, int2(0, 0), minLodClamp);
     }
 
     return tex.Sample(samp, transformedUv);
+}
+
+float4 SampleMaterialBinding(MaterialTextureBinding binding, float2 uv, float4 fallbackValue)
+{
+    bool unusedClamped = false;
+    return SampleMaterialBindingWithResidency(binding, uv, fallbackValue, unusedClamped);
 }
 
 Joint LoadJoint(ByteAddressBuffer jointBuffer, uint index)

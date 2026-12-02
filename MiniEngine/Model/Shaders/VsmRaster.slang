@@ -16,6 +16,7 @@ StructuredBuffer<VsmShadowView> g_VsmShadowViews;
 StructuredBuffer<DirectionalVsmAddressGpu> g_DirectionalVsmAddresses;
 StructuredBuffer<uint> g_VsmPageTable;
 StructuredBuffer<VsmPhysicalPageView> g_VsmPhysicalPageViews;
+RWByteAddressBuffer g_VsmStreamingIncompletePagesUAV;
 
 struct VsmRasterConstants
 {
@@ -39,6 +40,7 @@ struct VsmRasterVertex
     float PageClipDistance3 : SV_ClipDistance3;
     float2 BaseColorUv : TEXCOORD0;
     nointerpolation uint PackedMaterialInfo : TEXCOORD1;
+    nointerpolation uint PhysicalPageIndex : TEXCOORD2;
 };
 
 groupshared uint s_PageTableBase;
@@ -278,6 +280,7 @@ void meshMain(
             baseColorUvSet);
         output.PackedMaterialInfo = (meshletHeader.GetMaterialBufferIndex() & 0xffffu) |
             ((material.flags & 0xffu) << 16u);
+        output.PhysicalPageIndex = physicalPageIndex;
 
         vertices[vertexId] = output;
     }
@@ -301,9 +304,22 @@ void pixelMain(VsmRasterVertex input)
     MaterialConstant material = LoadMaterialConstant(materialIndex);
     MaterialTextureBinding baseColorBinding;
     float sampledAlpha = 1.0f;
+    bool sampledCoarserMip = false;
     if (TryFindMaterialTextureBinding(material, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
     {
-        sampledAlpha = SampleMaterialBinding(baseColorBinding, input.BaseColorUv, float4(1.0f, 1.0f, 1.0f, 1.0f)).a;
+        sampledAlpha = SampleMaterialBindingWithResidency(
+            baseColorBinding,
+            input.BaseColorUv,
+            float4(1.0f, 1.0f, 1.0f, 1.0f),
+            sampledCoarserMip).a;
+    }
+    if (sampledCoarserMip && input.PhysicalPageIndex < VSM_PHYSICAL_PAGE_CAPACITY)
+    {
+        uint unused;
+        g_VsmStreamingIncompletePagesUAV.InterlockedOr(
+            (input.PhysicalPageIndex >> 5u) * sizeof(uint),
+            1u << (input.PhysicalPageIndex & 31u),
+            unused);
     }
     float alpha = material.baseColorFactor.a * sampledAlpha;
     float alphaCutoff = f16tof32(material.flags >> MAT_FLAG_ALPHA_REF_SHIFT);
