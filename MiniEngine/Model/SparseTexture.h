@@ -65,7 +65,7 @@ namespace TextureStreaming
     };
 
     // Single virtual texture resource (sparse Reserved Resource with separate resident tail heap,
-    // MIN_MIP_OPAQUE sampler feedback map, R8_UINT MinMip residency map & readback ring buffers;
+    // MIN_MIP_OPAQUE sampler feedback map, R8_UNORM MinMip residency map & readback ring buffers;
     // or an ordinary resident Committed Resource on fallback).
     class SparseTexture : public GpuResource
     {
@@ -189,8 +189,7 @@ namespace TextureStreaming
     void PopulateMaterialBindingVirtualTexture(
         Renderer::MaterialTextureBinding& binding,
         const SparseTexture& texture,
-        D3D12_TEXTURE_ADDRESS_MODE addressU,
-        D3D12_TEXTURE_ADDRESS_MODE addressV);
+        uint32_t minMipSamplerDescriptorIndex);
 
     HRESULT CreateSparseTextureFromNyxVt(
         ID3D12Device* device,

@@ -474,60 +474,47 @@ void ApplyMaterialUvTransformWithDerivs(
     }
 }
 
-int2 ComputeMinMipCellCoord(float2 texelPos, float2 texSize, float2 regionSize, int2 gridSize, bool2 clampAxis)
-{
-    float2 clamped = clamp(texelPos, 0.0f, max(texSize - 1.0f, 0.0f));
-    float2 wrapped = texelPos - floor(texelPos / texSize) * texSize;
-    float2 t = float2(clampAxis.x ? clamped.x : wrapped.x, clampAxis.y ? clamped.y : wrapped.y);
-    return clamp(int2(floor(t / regionSize)), int2(0, 0), gridSize - 1);
-}
-
-float LookupVirtualTextureMinMip(
+// Optimistic VT sample: hit path skips MinMip entirely; miss path samples R8_UNORM MinMip
+// via D3D12_FILTER_MAXIMUM_ANISOTROPIC and falls back to the resident coarse tail if still unmapped.
+float4 SampleVirtualTextureGrad(
     MaterialTextureBinding binding,
     Texture2D<float4> tex,
+    SamplerState samp,
     float2 uv,
     float2 uvDx,
-    float2 uvDy)
+    float2 uvDy,
+    out float outUsedMinLodClamp,
+    out bool outMissedResidency)
 {
-    if (binding.MinMipDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX)
-        return binding.UvOffsetAndReserved.z;
+    outUsedMinLodClamp = 0.0f;
+    outMissedResidency = false;
 
-    Texture2D<uint> minMipTex =
-        GetNonUniformResourceDescriptorHandle<Texture2D<uint>>(binding.MinMipDescriptorIndex);
-    uint texW = 0u, texH = 0u, gridW = 0u, gridH = 0u;
-    tex.GetDimensions(texW, texH);
-    minMipTex.GetDimensions(gridW, gridH);
-    if (texW == 0u || texH == 0u || gridW == 0u || gridH == 0u)
-        return binding.UvOffsetAndReserved.z;
-
-    const uint2 regLog2 = uint2(
-        (binding.Flags >> MATERIAL_BINDING_REGION_W_LOG2_SHIFT) & MATERIAL_BINDING_REGION_LOG2_MASK,
-        (binding.Flags >> MATERIAL_BINDING_REGION_H_LOG2_SHIFT) & MATERIAL_BINDING_REGION_LOG2_MASK);
-    const float2 regionSize = float2(1u << max(regLog2, uint2(2u, 2u)));
-    const bool2 clampAxis = bool2(
-        (binding.Flags & MATERIAL_BINDING_FLAG_CLAMP_U) != 0u,
-        (binding.Flags & MATERIAL_BINDING_FLAG_CLAMP_V) != 0u);
-    const float2 texSize = float2(float(texW), float(texH));
-    const int2 gridSize = int2(int(gridW), int(gridH));
-
-    // Conservative footprint half-extent in mip-0 texels so cross-region bilinear/aniso
-    // taps take the coarsest resident mip across touched regions without boundary flicker.
-    const float2 halfFootprint = 0.5f * (abs(uvDx) + abs(uvDy)) * texSize + 0.5f;
-    const float2 centerTexel = float2(
-        clampAxis.x ? saturate(uv.x) : frac(uv.x),
-        clampAxis.y ? saturate(uv.y) : frac(uv.y)) * texSize;
-
-    const int2 minCell = ComputeMinMipCellCoord(centerTexel - halfFootprint, texSize, regionSize, gridSize, clampAxis);
-    const int2 maxCell = ComputeMinMipCellCoord(centerTexel + halfFootprint, texSize, regionSize, gridSize, clampAxis);
-
-    uint minMip = minMipTex.Load(int3(minCell.x, minCell.y, 0));
-    if (any(minCell != maxCell))
+    uint status = 0u;
+    float4 color = tex.SampleGrad(samp, uv, uvDx, uvDy, int2(0, 0), 0.0f, status);
+    if (!CheckAccessFullyMapped(status))
     {
-        minMip = max(minMip, minMipTex.Load(int3(maxCell.x, minCell.y, 0)));
-        minMip = max(minMip, minMipTex.Load(int3(minCell.x, maxCell.y, 0)));
-        minMip = max(minMip, minMipTex.Load(int3(maxCell.x, maxCell.y, 0)));
+        outMissedResidency = true;
+        float minLodClamp = binding.UvOffsetAndReserved.z;
+        if (binding.MinMipDescriptorIndex != MATERIAL_INVALID_DESCRIPTOR_INDEX &&
+            (binding.Flags & MATERIAL_BINDING_FLAG_HAS_MINMIP_SAMPLER) != 0u)
+        {
+            const uint minMipSamplerIdx =
+                (binding.Flags >> MATERIAL_BINDING_MINMIP_SAMPLER_SHIFT) & MATERIAL_BINDING_MINMIP_SAMPLER_MASK;
+            Texture2D<float> minMipTex =
+                GetNonUniformResourceDescriptorHandle<Texture2D<float>>(binding.MinMipDescriptorIndex);
+            SamplerState minMipSamp = GetNonUniformSamplerDescriptor(minMipSamplerIdx);
+            minLodClamp = min(round(minMipTex.SampleGrad(minMipSamp, uv, uvDx, uvDy) * 255.0f), minLodClamp);
+        }
+
+        color = tex.SampleGrad(samp, uv, uvDx, uvDy, int2(0, 0), minLodClamp, status);
+        if (!CheckAccessFullyMapped(status))
+        {
+            minLodClamp = binding.UvOffsetAndReserved.z;
+            color = tex.SampleGrad(samp, uv, uvDx, uvDy, int2(0, 0), minLodClamp);
+        }
+        outUsedMinLodClamp = minLodClamp;
     }
-    return min(float(minMip), binding.UvOffsetAndReserved.z);
+    return color;
 }
 
 float4 SampleMaterialBindingWithResidency(
@@ -557,10 +544,9 @@ float4 SampleMaterialBindingWithResidency(
 
         const float2 uvDx = ddx(transformedUv);
         const float2 uvDy = ddy(transformedUv);
-        const float minLodClamp = LookupVirtualTextureMinMip(binding, tex, transformedUv, uvDx, uvDy);
-        const float requestedLod = tex.CalculateLevelOfDetail(samp, transformedUv);
-        outClampedToCoarserMip = (minLodClamp > requestedLod);
-        return tex.Sample(samp, transformedUv, int2(0, 0), minLodClamp);
+        float unusedMinLodClamp = 0.0f;
+        return SampleVirtualTextureGrad(
+            binding, tex, samp, transformedUv, uvDx, uvDy, unusedMinLodClamp, outClampedToCoarserMip);
     }
 
     return tex.Sample(samp, transformedUv);

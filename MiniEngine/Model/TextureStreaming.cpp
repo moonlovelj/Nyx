@@ -941,7 +941,7 @@ namespace TextureStreaming
                     const FeedbackGridDesc& grid = m.Texture->GetFeedbackGrid();
                     ComputeMinMipResidencyMap(m.Texture->GetTilingLayout(), grid, m.TileResidentFlags.data(), m.TileResidentFlags.size(), m.MinMipCpuData);
                     Detail::StageAndCopyTextureRegion(
-                        ctx, m.Texture->GetMinMipTexture().GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UINT,
+                        ctx, m.Texture->GetMinMipTexture().GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
                         grid.GridWidth, grid.GridHeight, m.MinMipCpuData.data(), grid.GridWidth, grid.GridHeight);
                     m.MinMipDirty = false;
                     ctx.TransitionResource(m.Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_GENERIC_READ);

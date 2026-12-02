@@ -384,7 +384,7 @@ namespace TextureStreaming
             return false;
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.Format = DXGI_FORMAT_R8_UINT;
+        srvDesc.Format = DXGI_FORMAT_R8_UNORM;
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Texture2D.MipLevels = 1u;
@@ -396,25 +396,20 @@ namespace TextureStreaming
     void PopulateMaterialBindingVirtualTexture(
         Renderer::MaterialTextureBinding& binding,
         const SparseTexture& texture,
-        D3D12_TEXTURE_ADDRESS_MODE addressU,
-        D3D12_TEXTURE_ADDRESS_MODE addressV)
+        uint32_t minMipSamplerDescriptorIndex)
     {
         if (!texture.HasFeedback() || texture.GetFeedbackDescriptorIndex() == MATERIAL_INVALID_DESCRIPTOR_INDEX)
             return;
 
-        const D3D12_MIP_REGION& region = texture.GetFeedbackMipRegion();
-        const uint32_t regWLog2 = (region.Width > 0u) ? static_cast<uint32_t>(std::countr_zero(region.Width)) : 2u;
-        const uint32_t regHLog2 = (region.Height > 0u) ? static_cast<uint32_t>(std::countr_zero(region.Height)) : 2u;
-
         binding.Flags &= ~(
-            MATERIAL_BINDING_FLAG_CLAMP_U | MATERIAL_BINDING_FLAG_CLAMP_V |
-            (MATERIAL_BINDING_REGION_LOG2_MASK << MATERIAL_BINDING_REGION_W_LOG2_SHIFT) |
-            (MATERIAL_BINDING_REGION_LOG2_MASK << MATERIAL_BINDING_REGION_H_LOG2_SHIFT));
-        binding.Flags |= MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE |
-            ((addressU == D3D12_TEXTURE_ADDRESS_MODE_CLAMP) ? MATERIAL_BINDING_FLAG_CLAMP_U : 0u) |
-            ((addressV == D3D12_TEXTURE_ADDRESS_MODE_CLAMP) ? MATERIAL_BINDING_FLAG_CLAMP_V : 0u) |
-            ((regWLog2 & MATERIAL_BINDING_REGION_LOG2_MASK) << MATERIAL_BINDING_REGION_W_LOG2_SHIFT) |
-            ((regHLog2 & MATERIAL_BINDING_REGION_LOG2_MASK) << MATERIAL_BINDING_REGION_H_LOG2_SHIFT);
+            MATERIAL_BINDING_FLAG_HAS_MINMIP_SAMPLER |
+            (MATERIAL_BINDING_MINMIP_SAMPLER_MASK << MATERIAL_BINDING_MINMIP_SAMPLER_SHIFT));
+        binding.Flags |= MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE;
+        if (minMipSamplerDescriptorIndex <= MATERIAL_BINDING_MINMIP_SAMPLER_MASK)
+        {
+            binding.Flags |= MATERIAL_BINDING_FLAG_HAS_MINMIP_SAMPLER |
+                (minMipSamplerDescriptorIndex << MATERIAL_BINDING_MINMIP_SAMPLER_SHIFT);
+        }
 
         binding.FeedbackDescriptorIndex = texture.GetFeedbackDescriptorIndex();
         binding.MinMipDescriptorIndex = texture.GetMinMipDescriptorIndex();
@@ -535,7 +530,7 @@ namespace TextureStreaming
             return createResidentFallback();
 
         const D3D12_RESOURCE_DESC minMipDesc = CD3DX12_RESOURCE_DESC::Tex2D(
-            DXGI_FORMAT_R8_UINT, feedbackGrid.GridWidth, feedbackGrid.GridHeight, 1u, 1u);
+            DXGI_FORMAT_R8_UNORM, feedbackGrid.GridWidth, feedbackGrid.GridHeight, 1u, 1u);
         Microsoft::WRL::ComPtr<ID3D12Resource> minMipResource;
         if (FAILED(device->CreateCommittedResource(
             &defaultHeapProps, D3D12_HEAP_FLAG_NONE, &minMipDesc,
@@ -648,7 +643,7 @@ namespace TextureStreaming
             static_cast<size_t>(feedbackGrid.GridWidth) * feedbackGrid.GridHeight,
             static_cast<uint8_t>(std::min<uint32_t>(firstResidentMip, 255u)));
         Detail::StageAndCopyTextureRegion(
-            ctx, minMipResource.Get(), 0u, 0u, 0u, DXGI_FORMAT_R8_UINT,
+            ctx, minMipResource.Get(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
             feedbackGrid.GridWidth, feedbackGrid.GridHeight,
             initialMinMip.data(), feedbackGrid.GridWidth, feedbackGrid.GridHeight);
 

@@ -38,6 +38,7 @@ using namespace Graphics;
 namespace
 {
     std::unordered_map<uint32_t, uint32_t> s_SamplerDescriptorCache;
+    std::unordered_map<uint32_t, uint32_t> s_MinMipSamplerDescriptorCache;
     std::unordered_map<uint32_t, uint32_t> s_DefaultTextureDescriptorCache;
 
     bool IsValidTextureAddressMode(uint16_t addressMode)
@@ -46,9 +47,10 @@ namespace
             addressMode <= static_cast<uint16_t>(D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE GetSampler(uint16_t addressU, uint16_t addressV)
+    D3D12_CPU_DESCRIPTOR_HANDLE GetSampler(uint16_t addressU, uint16_t addressV, D3D12_FILTER filter = D3D12_FILTER_ANISOTROPIC)
     {
         SamplerDesc samplerDesc;
+        samplerDesc.Filter = filter;
         samplerDesc.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(addressU);
         samplerDesc.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(addressV);
         return samplerDesc.CreateDescriptor();
@@ -66,6 +68,21 @@ namespace
         const D3D12_CPU_DESCRIPTOR_HANDLE srcSampler = GetSampler(addressU, addressV);
         g_Device->CopyDescriptorsSimple(1, samplerHandle, srcSampler, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         s_SamplerDescriptorCache.emplace(key, descriptorIndex);
+        return descriptorIndex;
+    }
+
+    uint32_t GetOrAllocMinMipSamplerDescriptor(uint16_t addressU, uint16_t addressV)
+    {
+        const uint32_t key = static_cast<uint32_t>(addressU) | (static_cast<uint32_t>(addressV) << 16u);
+        auto it = s_MinMipSamplerDescriptorCache.find(key);
+        if (it != s_MinMipSamplerDescriptorCache.end())
+            return it->second;
+
+        DescriptorHandle samplerHandle = Renderer::s_SamplerHeap.Alloc(1);
+        const uint32_t descriptorIndex = Renderer::s_SamplerHeap.GetOffsetOfHandle(samplerHandle);
+        const D3D12_CPU_DESCRIPTOR_HANDLE srcSampler = GetSampler(addressU, addressV, D3D12_FILTER_MAXIMUM_ANISOTROPIC);
+        g_Device->CopyDescriptorsSimple(1, samplerHandle, srcSampler, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        s_MinMipSamplerDescriptorCache.emplace(key, descriptorIndex);
         return descriptorIndex;
     }
 
@@ -101,6 +118,7 @@ namespace
 void Renderer::ResetMaterialBindingDescriptorCaches()
 {
     s_SamplerDescriptorCache.clear();
+    s_MinMipSamplerDescriptorCache.clear();
     s_DefaultTextureDescriptorCache.clear();
 }
 
@@ -313,9 +331,9 @@ static bool LoadMaterialsInternal(Model& model,
                 sparseTex->HasFeedback() &&
                 sparseTex->GetFeedbackDescriptorIndex() != MATERIAL_INVALID_DESCRIPTOR_INDEX)
             {
-                const auto addrU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(materialBindings[i].AddressU);
-                const auto addrV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(materialBindings[i].AddressV);
-                TextureStreaming::PopulateMaterialBindingVirtualTexture(binding, *sparseTex, addrU, addrV);
+                const uint32_t minMipSamplerIdx = GetOrAllocMinMipSamplerDescriptor(
+                    materialBindings[i].AddressU, materialBindings[i].AddressV);
+                TextureStreaming::PopulateMaterialBindingVirtualTexture(binding, *sparseTex, minMipSamplerIdx);
             }
         }
     }

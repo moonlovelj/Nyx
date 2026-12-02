@@ -28,13 +28,11 @@
 #define MATERIAL_BINDING_FLAG_HAS_UV_TRANSFORM     0x1u
 #define MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE      0x2u
 #define MATERIAL_BINDING_FLAG_DEFAULT_TEXTURE      0x4u
-#define MATERIAL_BINDING_FLAG_CLAMP_U              0x8u
-#define MATERIAL_BINDING_FLAG_CLAMP_V              0x10u
+#define MATERIAL_BINDING_FLAG_HAS_MINMIP_SAMPLER   0x8u
 
-// Packed log2(FeedbackMipRegion) stored in MaterialTextureBinding::Flags for VT MinMip lookup.
-#define MATERIAL_BINDING_REGION_W_LOG2_SHIFT       8u
-#define MATERIAL_BINDING_REGION_H_LOG2_SHIFT       13u
-#define MATERIAL_BINDING_REGION_LOG2_MASK          0x1Fu
+// Packed shader-visible MAXIMUM sampler descriptor index in upper 16 bits of Flags (D3D12 max sampler heap size is 2048).
+#define MATERIAL_BINDING_MINMIP_SAMPLER_SHIFT      16u
+#define MATERIAL_BINDING_MINMIP_SAMPLER_MASK       0xFFFFu
 
 #ifdef __cplusplus
 namespace Renderer
