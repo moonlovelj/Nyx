@@ -327,15 +327,107 @@ namespace TextureStreaming
                 }
 
                 const Clock::time_point now = Clock::now();
-                const bool gpuBusy = (LastSubmittedFence != 0u) &&
-                    !Graphics::g_CommandManager.IsFenceComplete(LastSubmittedFence);
+                CommandQueue& gfxQueue = Graphics::g_CommandManager.GetGraphicsQueue();
+                const bool queueReady = gfxQueue.IsReady();
+
+                struct ResetTextureOps
+                {
+                    SparseTexture* Texture = nullptr;
+                    std::vector<D3D12_TILED_RESOURCE_COORDINATE> MappedCoords;
+                };
+                std::vector<ResetTextureOps> gpuResets;
+                std::vector<TileSlotRef> mappedSlots;
+
+                for (ManagedTexture& tex : Textures)
+                {
+                    std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords;
+                    for (ManagedTile& tile : tex.Tiles)
+                    {
+                        if (tile.State != TileState::Mapped || !tile.Slot.IsValid()) continue;
+                        mappedSlots.push_back(tile.Slot);
+                        coords.push_back({ tile.Coord.TileX, tile.Coord.TileY, 0u, tile.Coord.MipLevel });
+                    }
+                    if ((!coords.empty() || tex.MinMipDirty) &&
+                        tex.Texture != nullptr && tex.Texture->IsValid() && tex.Texture->IsSparse())
+                    {
+                        gpuResets.push_back({ tex.Texture, std::move(coords) });
+                    }
+                }
+
+                uint64_t resetFence = 0u;
+                if (queueReady && !gpuResets.empty())
+                {
+                    // Reset GPU MinMip maps back to resident tail before unmapping page tables.
+                    bool hasMinMip = false;
+                    for (const ResetTextureOps& op : gpuResets)
+                    {
+                        if (op.Texture->HasMinMip())
+                        {
+                            hasMinMip = true;
+                            break;
+                        }
+                    }
+                    if (hasMinMip)
+                    {
+                        CommandContext& ctx = CommandContext::Begin(L"Reset VT MinMip");
+                        for (const ResetTextureOps& op : gpuResets)
+                        {
+                            if (op.Texture->HasMinMip())
+                                ctx.TransitionResource(op.Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_COPY_DEST);
+                        }
+                        ctx.FlushResourceBarriers();
+                        for (const ResetTextureOps& op : gpuResets)
+                        {
+                            if (!op.Texture->HasMinMip()) continue;
+                            const FeedbackGridDesc& grid = op.Texture->GetFeedbackGrid();
+                            const uint8_t residentMip = static_cast<uint8_t>(
+                                std::min<uint32_t>(op.Texture->GetTilingLayout().GetFirstResidentMip(), 255u));
+                            const std::vector<uint8_t> initMinMip(
+                                static_cast<size_t>(grid.GridWidth) * grid.GridHeight, residentMip);
+                            Detail::StageAndCopyTextureRegion(
+                                ctx, op.Texture->GetMinMipTexture().GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
+                                grid.GridWidth, grid.GridHeight, initMinMip.data(), grid.GridWidth, grid.GridHeight);
+                            ctx.TransitionResource(op.Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_GENERIC_READ);
+                        }
+                        ctx.FlushResourceBarriers();
+                        ctx.Finish(false);
+                    }
+
+                    ID3D12CommandQueue* rawQueue = gfxQueue.GetCommandQueue();
+                    const D3D12_TILE_RANGE_FLAGS nullFlag = D3D12_TILE_RANGE_FLAG_NULL;
+                    for (const ResetTextureOps& op : gpuResets)
+                    {
+                        if (op.MappedCoords.empty()) continue;
+                        const UINT n = static_cast<UINT>(op.MappedCoords.size());
+                        std::vector<D3D12_TILE_REGION_SIZE> regions(n, { 1u, TRUE, 1u, 1u, 1u });
+                        rawQueue->UpdateTileMappings(
+                            op.Texture->GetResource(), n, op.MappedCoords.data(), regions.data(),
+                            nullptr, 1u, &nullFlag, nullptr, &n, D3D12_TILE_MAPPING_FLAG_NONE);
+                    }
+
+                    // Signal and wait so old SparseTexture resources are safe to destroy immediately after ResetScene.
+                    resetFence = gfxQueue.IncrementFence();
+                    if (resetFence > LastSubmittedFence)
+                        LastSubmittedFence = resetFence;
+                    gfxQueue.WaitForFence(resetFence);
+                }
+                else if (queueReady && (!PendingEvictedThisFrame.empty() || !mappedSlots.empty()))
+                {
+                    // Fence all in-flight GraphicsQueue ops (including uncommitted UpdateTileMappings / draws).
+                    resetFence = gfxQueue.IncrementFence();
+                    if (resetFence > LastSubmittedFence)
+                        LastSubmittedFence = resetFence;
+                }
+
+                const bool fencePending = (resetFence != 0u) &&
+                    !Graphics::g_CommandManager.IsFenceComplete(resetFence);
 
                 for (TileSlotRef ref : PendingEvictedThisFrame)
                 {
                     if (!ref.IsValid() || ref.HeapIdx >= Heaps.size()) continue;
-                    if (gpuBusy)
+                    if (fencePending)
                     {
-                        DeferredFreeSlots.emplace_back(ref, LastSubmittedFence);
+                        DeferredFreeSlots.emplace_back(ref, resetFence);
                     }
                     else
                     {
@@ -345,20 +437,17 @@ namespace TextureStreaming
                 }
                 PendingEvictedThisFrame.clear();
 
-                for (ManagedTexture& tex : Textures)
+                for (TileSlotRef slot : mappedSlots)
                 {
-                    for (ManagedTile& tile : tex.Tiles)
+                    if (!slot.IsValid() || slot.HeapIdx >= Heaps.size()) continue;
+                    if (fencePending)
                     {
-                        if (tile.State != TileState::Mapped || !tile.Slot.IsValid()) continue;
-                        if (gpuBusy)
-                        {
-                            ++Heaps[tile.Slot.HeapIdx].PendingDeferredCount;
-                            DeferredFreeSlots.emplace_back(tile.Slot, LastSubmittedFence);
-                        }
-                        else
-                        {
-                            ReturnSlotImmediate(tile.Slot, now);
-                        }
+                        ++Heaps[slot.HeapIdx].PendingDeferredCount;
+                        DeferredFreeSlots.emplace_back(slot, resetFence);
+                    }
+                    else
+                    {
+                        ReturnSlotImmediate(slot, now);
                     }
                 }
 
@@ -628,11 +717,8 @@ namespace TextureStreaming
                     ActiveWorkerReads = 0u;
                 }
 
-                if (LastSubmittedFence != 0u)
-                    Graphics::g_CommandManager.WaitForFence(LastSubmittedFence);
-                for (HeapChunk& h : Heaps)
-                    if (h.RetireFence != 0u)
-                        Graphics::g_CommandManager.WaitForFence(h.RetireFence);
+                if (Graphics::g_CommandManager.GetGraphicsQueue().IsReady())
+                    Graphics::g_CommandManager.GetGraphicsQueue().WaitForIdle();
 
                 DeferredFreeSlots.clear();
                 PendingEvictedThisFrame.clear();
