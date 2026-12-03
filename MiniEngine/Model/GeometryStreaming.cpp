@@ -142,6 +142,7 @@ namespace GeometryStreaming
     static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction);
 
 	std::vector<uint32_t> m_DirtyGroupIndices;
+	std::vector<std::vector<uint8_t>> m_RecycledPageBuffers;
 
 	static void UploadAddressRange(GraphicsContext& gfx, const DynAlloc& upload,
 		size_t firstGroup, size_t groupCount, size_t uploadOffset)
@@ -319,9 +320,11 @@ namespace GeometryStreaming
 
         bool Read(const IORequest& req, std::vector<uint8_t>& data)
         {
-            data.resize(Renderer::kPageSizeInBytes);
+            if (data.size() != Renderer::kPageSizeInBytes)
+                data.resize(Renderer::kPageSizeInBytes);
             const bool compressed = req.CompressionType == Renderer::kGeometryCompressionLZ4;
-            if (compressed) CompressedScratch.resize(req.CompressedSize);
+            if (compressed && CompressedScratch.size() < req.CompressedSize)
+                CompressedScratch.resize(req.CompressedSize);
             char* destination = compressed ? CompressedScratch.data() : reinterpret_cast<char*>(data.data());
             File.clear();
             File.seekg(static_cast<std::streamoff>(req.FileOffset));
@@ -377,6 +380,7 @@ namespace GeometryStreaming
                 if (worker.Thread.joinable()) worker.Thread.join();
             m_Workers.clear();
             m_Completed.clear(); // No producers remain; discard old-model results.
+            m_FreeBuffers.clear();
         }
 
         void Enqueue(IORequest request)
@@ -398,6 +402,18 @@ namespace GeometryStreaming
             return true;
         }
 
+        void RecycleBuffers(std::vector<std::vector<uint8_t>>& buffers)
+        {
+            if (buffers.empty()) return;
+            {
+                std::lock_guard<std::mutex> lock(m_CompletedMutex);
+                for (auto& buffer : buffers)
+                    if (buffer.size() == Renderer::kPageSizeInBytes && m_FreeBuffers.size() < kMaxPendingPages)
+                        m_FreeBuffers.push_back(std::move(buffer));
+            }
+            buffers.clear();
+        }
+
         // The same lock guards worker dequeue: returned requests have not started IO.
         std::deque<IORequest> TakeQueued()
         {
@@ -414,6 +430,20 @@ namespace GeometryStreaming
             std::thread Thread;
         };
 
+        std::vector<uint8_t> AcquireBuffer()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_CompletedMutex);
+                if (!m_FreeBuffers.empty())
+                {
+                    auto buffer = std::move(m_FreeBuffers.back());
+                    m_FreeBuffers.pop_back();
+                    return buffer;
+                }
+            }
+            return std::vector<uint8_t>(Renderer::kPageSizeInBytes);
+        }
+
         void WorkerLoop(Worker& worker)
         {
             for (;;)
@@ -426,18 +456,27 @@ namespace GeometryStreaming
                     request = m_Requests.front();
                     m_Requests.pop_front();
                 }
-                LoadedPage result{request.PageIdx, {}, false};
+                LoadedPage result{request.PageIdx, AcquireBuffer(), false};
                 result.Success = worker.Reader.Read(request, result.Data);
+                std::vector<uint8_t> discarded;
                 if (!result.Success)
+                {
                     Utility::Printf("GeometryStreaming: read/decode failed: page %u\n", request.PageIdx);
-                std::lock_guard<std::mutex> lock(m_CompletedMutex);
-                m_Completed.push_back(std::move(result));
+                    discarded = std::move(result.Data);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_CompletedMutex);
+                    if (discarded.size() == Renderer::kPageSizeInBytes && m_FreeBuffers.size() < kMaxPendingPages)
+                        m_FreeBuffers.push_back(std::move(discarded));
+                    m_Completed.push_back(std::move(result));
+                }
             }
         }
 
         std::vector<Worker> m_Workers;
         std::deque<IORequest> m_Requests;
         std::deque<LoadedPage> m_Completed;
+        std::vector<std::vector<uint8_t>> m_FreeBuffers;
         std::mutex m_RequestMutex, m_CompletedMutex;
         std::condition_variable m_WorkAvailable;
         bool m_Stopping = true;
@@ -604,6 +643,7 @@ bool GeometryStreaming::Initialize(const Model& model)
 	// previous model when switching to a model with the same or fewer groups.
 	m_GroupDataLocations.assign(groupCount, { INVALID_CHUNK_INDEX, 0 });
 	m_DirtyGroupIndices.clear();
+	m_RecycledPageBuffers.clear();
 	m_GroupDataLocationGPU.Create(L"Group Data Location GPU", groupCount, sizeof(Renderer::GroupDataLocation));
 	GraphicsContext& gfx = GraphicsContext::Begin(L"Initialize Geometry Addresses");
 	const auto upload = gfx.ReserveUploadMemory(m_GroupDataLocations.size() * sizeof(Renderer::GroupDataLocation));
@@ -689,6 +729,7 @@ void GeometryStreaming::Shutdown()
     m_PagePriorities.clear();
     std::fill_n(m_ReadbackHasMainCull, kNumReadbackBuffers, false);
 	m_DirtyGroupIndices.clear();
+	m_RecycledPageBuffers.clear();
 	m_GroupDataLocations.clear();
 	m_PageTableCPU.clear();
 	s_FreeSlotCount = 0;
@@ -813,12 +854,14 @@ void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex)
     // Slot reuse and address publication precede the next draw on the graphics queue.
     GraphicsContext& gfx = GraphicsContext::Begin(L"Streaming Residency Update");
     uint32_t uploadedPages = 0;
+    m_RecycledPageBuffers.clear();
     while (hasPage)
     {
         assert(m_PendingPageCount > 0 && m_PageTableCPU[page.PageIndex].IsLoading);
         if (page.Success)
         {
             InstallPage(gfx, *sourceModel, page.PageIndex, page.Data, frameIndex);
+            m_RecycledPageBuffers.push_back(std::move(page.Data));
             ++uploadedPages;
         }
         // Failed pages remain nonresident; fresh GPU feedback may request them again.
@@ -827,6 +870,7 @@ void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex)
         if (uploadedPages == kMaxUploadPagesPerFrame) break;
         hasPage = s_IO.TryPopCompleted(page);
     }
+    s_IO.RecycleBuffers(m_RecycledPageBuffers);
     assert(s_FreeSlotCount >= m_PendingPageCount);
 
 	UploadDirtyAddressTable(gfx);
