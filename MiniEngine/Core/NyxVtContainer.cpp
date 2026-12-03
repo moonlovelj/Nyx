@@ -499,7 +499,11 @@ namespace Graphics
         while (remaining > 0)
         {
             const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 1u << 28));
-            ResetEvent(eventHandle);
+            if (!ResetEvent(eventHandle))
+            {
+                SetError(outError, "ResetEvent failed (" + std::to_string(GetLastError()) + ")");
+                return false;
+            }
 
             OVERLAPPED ov = {};
             ov.Offset = static_cast<DWORD>(curOffset & 0xFFFFFFFFull);
@@ -523,15 +527,15 @@ namespace Graphics
                 }
             }
 
-            if (bytesRead != chunk)
+            if (bytesRead == 0 || bytesRead > chunk)
             {
                 SetError(outError, "Unexpected short read");
                 return false;
             }
 
-            cursor += chunk;
-            curOffset += chunk;
-            remaining -= chunk;
+            cursor += bytesRead;
+            curOffset += bytesRead;
+            remaining -= bytesRead;
         }
 
         return true;

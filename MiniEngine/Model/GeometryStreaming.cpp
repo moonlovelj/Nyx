@@ -17,7 +17,6 @@
 #include <intrin.h>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <thread>
 #include <mutex>
 #include <cassert>
@@ -316,33 +315,149 @@ namespace GeometryStreaming
         }
         return req;
     }
-    // Each reader owns its cursor and scratch; requests contain validated metadata.
+    struct EventHandle
+    {
+        HANDLE Handle = nullptr;
+
+        ~EventHandle()
+        {
+            if (Handle != nullptr)
+                CloseHandle(Handle);
+        }
+
+        EventHandle() = default;
+        EventHandle(const EventHandle&) = delete;
+        EventHandle& operator=(const EventHandle&) = delete;
+        EventHandle(EventHandle&& other) noexcept : Handle(other.Handle) { other.Handle = nullptr; }
+
+        bool EnsureCreated()
+        {
+            if (Handle == nullptr)
+                Handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            return Handle != nullptr;
+        }
+    };
+
+    struct OverlappedPageFile
+    {
+        HANDLE Handle = INVALID_HANDLE_VALUE;
+        uint64_t FileSize = 0;
+
+        ~OverlappedPageFile() { Close(); }
+
+        OverlappedPageFile() = default;
+        OverlappedPageFile(const OverlappedPageFile&) = delete;
+        OverlappedPageFile& operator=(const OverlappedPageFile&) = delete;
+
+        bool Open(const std::wstring& path)
+        {
+            Close();
+            HANDLE handle = CreateFileW(
+                path.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+                nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                return false;
+
+            LARGE_INTEGER sizeLi = {};
+            if (!GetFileSizeEx(handle, &sizeLi) || sizeLi.QuadPart < 0)
+            {
+                CloseHandle(handle);
+                return false;
+            }
+            Handle = handle;
+            FileSize = static_cast<uint64_t>(sizeLi.QuadPart);
+            return true;
+        }
+
+        void Close()
+        {
+            if (Handle != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(Handle);
+                Handle = INVALID_HANDLE_VALUE;
+            }
+            FileSize = 0;
+        }
+
+        bool ReadExact(uint64_t offset, void* destination, uint32_t byteCount, HANDLE ioEvent) const
+        {
+            if (Handle == INVALID_HANDLE_VALUE || ioEvent == nullptr)
+                return false;
+            if (offset > FileSize || byteCount > FileSize - offset)
+                return false;
+
+            uint8_t* cursor = static_cast<uint8_t*>(destination);
+            uint64_t currentOffset = offset;
+            uint32_t remaining = byteCount;
+            while (remaining > 0)
+            {
+                if (!ResetEvent(ioEvent))
+                    return false;
+
+                OVERLAPPED overlapped = {};
+                overlapped.Offset = static_cast<DWORD>(currentOffset & 0xFFFFFFFFull);
+                overlapped.OffsetHigh = static_cast<DWORD>(currentOffset >> 32u);
+                overlapped.hEvent = ioEvent;
+
+                DWORD bytesRead = 0;
+                if (!ReadFile(Handle, cursor, remaining, &bytesRead, &overlapped))
+                {
+                    if (GetLastError() != ERROR_IO_PENDING)
+                        return false;
+                    if (!GetOverlappedResult(Handle, &overlapped, &bytesRead, TRUE))
+                        return false;
+                }
+                if (bytesRead == 0)
+                    return false;
+
+                cursor += bytesRead;
+                currentOffset += bytesRead;
+                remaining -= bytesRead;
+            }
+            return true;
+        }
+    };
+
+    static bool ReadAndDecodePage(const OverlappedPageFile& file, HANDLE ioEvent,
+        std::vector<char>& compressedScratch, const IORequest& req, std::vector<uint8_t>& data)
+    {
+        if (req.CompressedSize == 0)
+            return false;
+        if (data.size() != Renderer::kPageSizeInBytes)
+            data.resize(Renderer::kPageSizeInBytes);
+        const bool compressed = req.CompressionType == Renderer::kGeometryCompressionLZ4;
+        if (!compressed && req.CompressedSize != data.size())
+            return false;
+        if (compressed && compressedScratch.size() < req.CompressedSize)
+            compressedScratch.resize(req.CompressedSize);
+        void* destination = compressed ? static_cast<void*>(compressedScratch.data()) : static_cast<void*>(data.data());
+        if (!file.ReadExact(req.FileOffset, destination, req.CompressedSize, ioEvent))
+            return false;
+        return !compressed || LZ4_decompress_safe(compressedScratch.data(),
+            reinterpret_cast<char*>(data.data()), static_cast<int>(req.CompressedSize),
+            static_cast<int>(data.size())) == static_cast<int>(data.size());
+    }
+
+    // Standalone reader used for synchronous root-page pinning.
     struct PageReader
     {
-        std::ifstream File;
+        OverlappedPageFile File;
+        EventHandle IoEvent;
         std::vector<char> CompressedScratch;
 
         bool Open(const std::wstring& path)
         {
-            File.open(path, std::ios::binary);
-            return File.is_open();
+            return IoEvent.EnsureCreated() && File.Open(path);
         }
 
         bool Read(const IORequest& req, std::vector<uint8_t>& data)
         {
-            if (data.size() != Renderer::kPageSizeInBytes)
-                data.resize(Renderer::kPageSizeInBytes);
-            const bool compressed = req.CompressionType == Renderer::kGeometryCompressionLZ4;
-            if (compressed && CompressedScratch.size() < req.CompressedSize)
-                CompressedScratch.resize(req.CompressedSize);
-            char* destination = compressed ? CompressedScratch.data() : reinterpret_cast<char*>(data.data());
-            File.clear();
-            File.seekg(static_cast<std::streamoff>(req.FileOffset));
-            File.read(destination, req.CompressedSize);
-            if (!File) return false;
-            return !compressed || LZ4_decompress_safe(CompressedScratch.data(),
-                reinterpret_cast<char*>(data.data()), static_cast<int>(req.CompressedSize),
-                static_cast<int>(data.size())) == static_cast<int>(data.size());
+            return ReadAndDecodePage(File, IoEvent.Handle, CompressedScratch, req, data);
         }
     };
 
@@ -355,11 +470,16 @@ namespace GeometryStreaming
         bool Start(const std::wstring& path, uint32_t count)
         {
             assert(m_Workers.empty());
+            if (!m_File.Open(path))
+            {
+                Utility::Printf(L"GeometryStreaming: cannot open %ls\n", path.c_str());
+                return false;
+            }
             m_Workers.resize(count); // Stable addresses before any thread starts.
             for (auto& worker : m_Workers)
-                if (!worker.Reader.Open(path))
+                if (!worker.IoEvent.EnsureCreated())
                 {
-                    Utility::Printf(L"GeometryStreaming: cannot open %ls\n", path.c_str());
+                    Utility::Printf("GeometryStreaming: cannot create IO event\n");
                     Stop();
                     return false;
                 }
@@ -389,6 +509,7 @@ namespace GeometryStreaming
             for (auto& worker : m_Workers)
                 if (worker.Thread.joinable()) worker.Thread.join();
             m_Workers.clear();
+            m_File.Close();
             m_Completed.clear(); // No producers remain; discard old-model results.
             m_FreeBuffers.clear();
         }
@@ -436,7 +557,8 @@ namespace GeometryStreaming
     private:
         struct Worker
         {
-            PageReader Reader;
+            EventHandle IoEvent;
+            std::vector<char> CompressedScratch;
             std::thread Thread;
         };
 
@@ -467,7 +589,7 @@ namespace GeometryStreaming
                     m_Requests.pop_front();
                 }
                 LoadedPage result{request.PageIdx, AcquireBuffer(), false};
-                result.Success = worker.Reader.Read(request, result.Data);
+                result.Success = ReadAndDecodePage(m_File, worker.IoEvent.Handle, worker.CompressedScratch, request, result.Data);
                 std::vector<uint8_t> discarded;
                 if (!result.Success)
                 {
@@ -483,6 +605,7 @@ namespace GeometryStreaming
             }
         }
 
+        OverlappedPageFile m_File;
         std::vector<Worker> m_Workers;
         std::deque<IORequest> m_Requests;
         std::deque<LoadedPage> m_Completed;
