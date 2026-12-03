@@ -84,10 +84,25 @@ namespace TextureStreaming
                 VirtualTileCoord Coord = {};
                 TileState State = TileState::Unmapped;
                 TileSlotRef Slot = {};
+                uint32_t ResidentIndex = UINT32_MAX;
                 uint32_t UnusedCollections = 0u;
                 uint64_t LastUsedFrame = 0u;
                 uint64_t LastTouchedTick = 0u;
                 uint64_t RetryNotBeforeFrame = 0u;
+            };
+
+            struct ResidentRef
+            {
+                uint32_t TexIdx = 0u;
+                uint32_t FlatIdx = 0u;
+            };
+
+            struct EvictionCandidate
+            {
+                using Key = std::tuple<bool, uint32_t, uint32_t, uint64_t>;
+                Key Priority = {};
+                uint32_t TexIdx = 0u;
+                uint32_t FlatIdx = 0u;
             };
 
             struct ManagedTexture
@@ -150,6 +165,7 @@ namespace TextureStreaming
 
             std::shared_ptr<const Graphics::NyxVtContainer> Container;
             std::vector<ManagedTexture> Textures;
+            std::vector<ResidentRef> ResidentTiles;
             FeedbackCollector Collector;
             std::vector<ReadyTile> ReadyQueue;
 
@@ -454,6 +470,7 @@ namespace TextureStreaming
                 for (ReadyTile& r : ReadyQueue) ReleaseStaging(std::move(r.StagingBuffer));
                 ReadyQueue.clear();
                 Textures.clear();
+                ResidentTiles.clear();
                 Container.reset();
                 AllocatedTiles = ResidentTailTiles = 0u;
                 Collector.Reset();
@@ -615,33 +632,41 @@ namespace TextureStreaming
             }
 
             // Priority: cold before active -> higher UnusedCollections -> finer mip -> older touch.
-            bool FindEvictionVictim(uint32_t incomingMip, uint32_t& outTexIdx, uint32_t& outFlatIdx) const
+            // Collects up to maxCount highest-priority resident tiles in descending order.
+            void CollectEvictionVictims(uint32_t maxCount, std::vector<EvictionCandidate>& out) const
             {
-                using Key = std::tuple<bool, uint32_t, uint32_t, uint64_t>;
-                bool found = false;
-                Key bestKey = {};
+                out.clear();
+                if (maxCount == 0u || ResidentTiles.empty())
+                    return;
 
-                for (uint32_t ti = 0u; ti < Textures.size(); ++ti)
+                // Min-heap by Priority so out.front() is the weakest kept candidate.
+                auto higherPriority = [](const EvictionCandidate& a, const EvictionCandidate& b)
                 {
-                    const auto& tiles = Textures[ti].Tiles;
-                    for (uint32_t fi = 0u; fi < tiles.size(); ++fi)
-                    {
-                        const ManagedTile& t = tiles[fi];
-                        if (t.State != TileState::Mapped || !t.Slot.IsValid()) continue;
-                        const bool isCold = (t.UnusedCollections > 0u);
-                        if (!isCold && incomingMip <= t.Coord.MipLevel) continue;
+                    return a.Priority > b.Priority;
+                };
 
-                        const Key k = { isCold, t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick };
-                        if (!found || k > bestKey)
-                        {
-                            found = true;
-                            bestKey = k;
-                            outTexIdx = ti;
-                            outFlatIdx = fi;
-                        }
+                out.reserve(maxCount);
+                for (const ResidentRef ref : ResidentTiles)
+                {
+                    const ManagedTile& t = Textures[ref.TexIdx].Tiles[ref.FlatIdx];
+                    const bool isCold = (t.UnusedCollections > 0u);
+                    const EvictionCandidate::Key key{ isCold, t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick };
+
+                    if (out.size() < maxCount)
+                    {
+                        out.push_back({ key, ref.TexIdx, ref.FlatIdx });
+                        if (out.size() == maxCount)
+                            std::make_heap(out.begin(), out.end(), higherPriority);
+                    }
+                    else if (key > out.front().Priority)
+                    {
+                        std::pop_heap(out.begin(), out.end(), higherPriority);
+                        out.back() = { key, ref.TexIdx, ref.FlatIdx };
+                        std::push_heap(out.begin(), out.end(), higherPriority);
                     }
                 }
-                return found;
+
+                std::sort(out.begin(), out.end(), higherPriority);
             }
 
             bool Initialize(
@@ -829,6 +854,16 @@ namespace TextureStreaming
                 {
                     auto& tex = Textures[ti];
                     auto& tile = tex.Tiles[fi];
+                    const uint32_t resIdx = tile.ResidentIndex;
+                    ASSERT(resIdx < ResidentTiles.size());
+                    if (resIdx + 1u < ResidentTiles.size())
+                    {
+                        const ResidentRef moved = ResidentTiles.back();
+                        ResidentTiles[resIdx] = moved;
+                        Textures[moved.TexIdx].Tiles[moved.FlatIdx].ResidentIndex = resIdx;
+                    }
+                    ResidentTiles.pop_back();
+                    tile.ResidentIndex = UINT32_MAX;
                     ++Heaps[tile.Slot.HeapIdx].PendingDeferredCount;
                     PendingEvictedThisFrame.push_back(tile.Slot);
                     tile.Slot = {};
@@ -847,22 +882,18 @@ namespace TextureStreaming
                     using ColdKey = std::tuple<uint32_t, uint32_t, uint64_t, uint32_t, uint32_t>;
                     std::vector<ColdKey> coldCandidates;
 
-                    for (uint32_t ti = 0u; ti < Textures.size(); ++ti)
+                    for (const ResidentRef ref : ResidentTiles)
                     {
-                        const auto& tiles = Textures[ti].Tiles;
-                        for (uint32_t fi = 0u; fi < tiles.size(); ++fi)
-                        {
-                            const ManagedTile& t = tiles[fi];
-                            if (t.State != TileState::Mapped || !t.Slot.IsValid() || t.UnusedCollections == 0u)
-                                continue;
-                            const uint64_t ageFrames = (FrameCounter > t.LastUsedFrame) ? (FrameCounter - t.LastUsedFrame) : 0u;
-                            const bool eligible =
-                                (pressure == MemoryPressure::OverBudget) ||
-                                (pressure == MemoryPressure::Tight && ageFrames > kTightEvictAgeFrames) ||
-                                (t.UnusedCollections >= 2u && ageFrames > kAmpleEvictAgeFrames);
-                            if (eligible)
-                                coldCandidates.emplace_back(t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick, ti, fi);
-                        }
+                        const ManagedTile& t = Textures[ref.TexIdx].Tiles[ref.FlatIdx];
+                        if (t.UnusedCollections == 0u)
+                            continue;
+                        const uint64_t ageFrames = (FrameCounter > t.LastUsedFrame) ? (FrameCounter - t.LastUsedFrame) : 0u;
+                        const bool eligible =
+                            (pressure == MemoryPressure::OverBudget) ||
+                            (pressure == MemoryPressure::Tight && ageFrames > kTightEvictAgeFrames) ||
+                            (t.UnusedCollections >= 2u && ageFrames > kAmpleEvictAgeFrames);
+                        if (eligible)
+                            coldCandidates.emplace_back(t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick, ref.TexIdx, ref.FlatIdx);
                     }
 
                     if (!coldCandidates.empty())
@@ -894,6 +925,9 @@ namespace TextureStreaming
 
                 bool grewHeapThisFrame = false;
                 uint32_t demandEvictions = 0u;
+                std::vector<EvictionCandidate> demandVictims;
+                size_t demandVictimCursor = 0u;
+                bool demandVictimsBuilt = false;
                 for (ReadyTile& r : ReadyQueue)
                 {
                     auto& tex = Textures[r.ManagedTexIdx];
@@ -913,6 +947,8 @@ namespace TextureStreaming
                         const TileSlotRef slot = PopFreeSlot(heapIdx);
                         tile.State = TileState::Mapped;
                         tile.Slot = slot;
+                        tile.ResidentIndex = static_cast<uint32_t>(ResidentTiles.size());
+                        ResidentTiles.push_back({ r.ManagedTexIdx, r.FlatTileIdx });
                         tex.TileResidentFlags[r.FlatTileIdx] = 1u;
                         markMinMipDirty(r.ManagedTexIdx);
                         if (tile.UnusedCollections == 0u && hotWaiting > 0u) --hotWaiting;
@@ -934,11 +970,33 @@ namespace TextureStreaming
                     }
 
                     const size_t inFlightReclaim = DeferredFreeSlots.size() + PendingEvictedThisFrame.size();
+                    const bool canEvictMore = (demandEvictions < MaxTileEvictionsPerFrame && inFlightReclaim < hotWaiting);
+                    if (!canEvictMore && inFlightReclaim > 0u)
+                    {
+                        remaining.push_back(std::move(r));
+                        continue;
+                    }
+
+                    if (!demandVictimsBuilt)
+                    {
+                        CollectEvictionVictims(MaxTileEvictionsPerFrame, demandVictims);
+                        demandVictimsBuilt = true;
+                    }
+
+                    bool hasVictim = false;
                     uint32_t vTex = 0u, vFlat = 0u;
-                    const bool hasVictim = FindEvictionVictim(tile.Coord.MipLevel, vTex, vFlat);
-                    if (hasVictim && demandEvictions < MaxTileEvictionsPerFrame && inFlightReclaim < hotWaiting)
+                    if (demandVictimCursor < demandVictims.size())
+                    {
+                        vTex = demandVictims[demandVictimCursor].TexIdx;
+                        vFlat = demandVictims[demandVictimCursor].FlatIdx;
+                        const ManagedTile& vt = Textures[vTex].Tiles[vFlat];
+                        hasVictim = (vt.UnusedCollections > 0u) || (tile.Coord.MipLevel > vt.Coord.MipLevel);
+                    }
+
+                    if (hasVictim && canEvictMore)
                     {
                         evictTile(vTex, vFlat);
+                        ++demandVictimCursor;
                         ++demandEvictions;
                         remaining.push_back(std::move(r));
                     }

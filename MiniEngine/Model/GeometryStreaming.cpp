@@ -54,11 +54,13 @@ namespace GeometryStreaming
 	struct PageResidency {
 		uint32_t ChunkIndex = INVALID_CHUNK_INDEX;
 		uint32_t SlotIndex = 0; // Slot index within the chunk
+		uint32_t ResidentIndex = UINT32_MAX;
 		uint64_t LastUsedFrame = 0;
 		bool IsPinned = false;
 		bool IsLoading = false;
 	};
 	std::vector<PageResidency> m_PageTableCPU;
+	std::vector<uint32_t> m_ResidentPages;
 
     static BoolVar s_AdaptiveLod("Renderer/Geometry Streaming/Adaptive LOD", true);
     static float s_SmoothedVramLoad = 0.0f;
@@ -111,9 +113,17 @@ namespace GeometryStreaming
     });
 
     std::deque<uint32_t> m_PagesToLoad;
+    std::vector<uint32_t> m_PendingSortScratch;
     // Main bits describe the latest main cull; shadow bits persist until installation.
     std::vector<uint8_t> m_GroupRequests;
     std::vector<uint8_t> m_PagePriorities;
+    struct ActiveGroupRequest {
+        uint32_t Group;
+        uint32_t Page;
+    };
+    std::vector<ActiveGroupRequest> m_ActiveRequestGroups;
+    std::vector<uint32_t> m_ActivePriorityPages;
+    bool m_ActiveGroupsDirty = false;
 
     static uint32_t RequestWordCount(uint32_t groupCount)
     {
@@ -487,10 +497,22 @@ namespace GeometryStreaming
     static void ApplyRequestFeedback(const Model& model, const uint32_t* words,
         bool hasMainCull, uint32_t frameIndex)
     {
-        if (hasMainCull)
-            for (auto& mask : m_GroupRequests) mask &= GEOMETRY_REQUEST_SHADOW;
+        if (hasMainCull || m_ActiveGroupsDirty)
+        {
+            size_t write = 0;
+            for (const ActiveGroupRequest entry : m_ActiveRequestGroups)
+            {
+                if (hasMainCull)
+                    m_GroupRequests[entry.Group] &= GEOMETRY_REQUEST_SHADOW;
+                if (m_GroupRequests[entry.Group] != 0)
+                    m_ActiveRequestGroups[write++] = entry;
+            }
+            m_ActiveRequestGroups.resize(write);
+            m_ActiveGroupsDirty = false;
+        }
 
-        for (uint32_t wordIndex = 0; wordIndex < RequestWordCount(m_GroupCount); ++wordIndex)
+        const uint32_t wordCount = RequestWordCount(m_GroupCount);
+        for (uint32_t wordIndex = 0; wordIndex < wordCount; ++wordIndex)
         {
             uint32_t word = words[wordIndex];
             unsigned long bit;
@@ -503,35 +525,55 @@ namespace GeometryStreaming
                 if (group >= m_GroupCount) continue; // Padding in the last word.
                 const uint32_t page = model.m_GroupMetadatas[group].PageIndex;
                 m_PageTableCPU[page].LastUsedFrame = frameIndex;
-                m_GroupRequests[group] |= mask;
+                const uint8_t prev = m_GroupRequests[group];
+                uint8_t next = uint8_t(prev | mask);
                 if (m_PageTableCPU[page].ChunkIndex != INVALID_CHUNK_INDEX)
-                    m_GroupRequests[group] &= GEOMETRY_REQUEST_MAIN;
+                    next &= GEOMETRY_REQUEST_MAIN;
+                m_GroupRequests[group] = next;
+                if (prev == 0 && next != 0)
+                    m_ActiveRequestGroups.push_back({group, page});
+                else if (prev != 0 && next == 0)
+                    m_ActiveGroupsDirty = true;
             }
         }
     }
 
-    static void RebuildPendingPages(const Model& model)
+    static void RebuildPendingPages()
     {
         for (const auto& request : s_IO.TakeQueued())
         {
             m_PageTableCPU[request.PageIdx].IsLoading = false;
             --m_PendingPageCount;
         }
-        std::fill(m_PagePriorities.begin(), m_PagePriorities.end(), uint8_t(0));
-        for (uint32_t group = 0; group < m_GroupCount; ++group)
+        for (uint32_t page : m_ActivePriorityPages)
+            m_PagePriorities[page] = 0;
+        m_ActivePriorityPages.clear();
+
+        size_t write = 0;
+        for (const ActiveGroupRequest entry : m_ActiveRequestGroups)
         {
-            const uint32_t page = model.m_GroupMetadatas[group].PageIndex;
-            m_PagePriorities[page] = std::max(m_PagePriorities[page], m_GroupRequests[group]);
+            const uint8_t req = m_GroupRequests[entry.Group];
+            if (req == 0) continue;
+            m_ActiveRequestGroups[write++] = entry;
+            const uint8_t prevPriority = m_PagePriorities[entry.Page];
+            if (prevPriority == 0)
+                m_ActivePriorityPages.push_back(entry.Page);
+            if (req > prevPriority)
+                m_PagePriorities[entry.Page] = req;
         }
-        m_PagesToLoad.clear();
-        for (uint32_t page = 0; page < m_PageTableCPU.size(); ++page)
-            if (m_PagePriorities[page] && !m_PageTableCPU[page].IsLoading &&
+        m_ActiveRequestGroups.resize(write);
+        m_ActiveGroupsDirty = false;
+
+        m_PendingSortScratch.clear();
+        for (uint32_t page : m_ActivePriorityPages)
+            if (!m_PageTableCPU[page].IsLoading &&
                 m_PageTableCPU[page].ChunkIndex == INVALID_CHUNK_INDEX)
-                m_PagesToLoad.push_back(page);
-        std::sort(m_PagesToLoad.begin(), m_PagesToLoad.end(), [](uint32_t a, uint32_t b) {
+                m_PendingSortScratch.push_back(page);
+        std::sort(m_PendingSortScratch.begin(), m_PendingSortScratch.end(), [](uint32_t a, uint32_t b) {
             return m_PagePriorities[a] != m_PagePriorities[b]
                 ? m_PagePriorities[a] > m_PagePriorities[b] : a < b;
         });
+        m_PagesToLoad.assign(m_PendingSortScratch.begin(), m_PendingSortScratch.end());
     }
 
     static bool TrySchedulePage(const Model& model, uint32_t pageIndex)
@@ -558,7 +600,10 @@ namespace GeometryStreaming
         gfx.WriteBuffer(m_GeometryChunksGPU[chunkIndex], offset, data.data(), data.size());
         for (uint32_t id : model.GetPageGroups(pageIndex))
         {
+            const uint8_t prev = m_GroupRequests[id];
             m_GroupRequests[id] &= GEOMETRY_REQUEST_MAIN;
+            if (prev != 0 && m_GroupRequests[id] == 0)
+                m_ActiveGroupsDirty = true;
             m_GroupDataLocations[id] = {s_ChunkLifetimes[chunkIndex].Descriptor, offset + model.m_GroupMetadatas[id].OffsetInPage};
             m_DirtyGroupIndices.push_back(id);
         }
@@ -568,6 +613,8 @@ namespace GeometryStreaming
         residency.LastUsedFrame = frameIndex;
         residency.ChunkIndex = chunkIndex;
         residency.SlotIndex = slotIndex;
+        residency.ResidentIndex = static_cast<uint32_t>(m_ResidentPages.size());
+        m_ResidentPages.push_back(pageIndex);
     }
 
 }
@@ -593,7 +640,12 @@ bool GeometryStreaming::Initialize(const Model& model)
 	std::fill_n(m_ReadbackAllowsEviction, kNumReadbackBuffers, false);
 
 	m_PageTableCPU.assign(numPages, PageResidency{});
+	m_ResidentPages.clear();
     m_GroupRequests.assign(m_GroupCount, 0);
+    m_ActiveRequestGroups.clear();
+    m_ActivePriorityPages.clear();
+    m_PendingSortScratch.clear();
+    m_ActiveGroupsDirty = false;
     m_RequestMaskHasMainCull = false;
     m_PagePriorities.assign(numPages, 0);
     m_PagesToLoad.clear();
@@ -724,7 +776,11 @@ void GeometryStreaming::Shutdown()
     s_IO.Stop();
     m_PendingPageCount = 0;
 	m_PagesToLoad.clear();
+	m_PendingSortScratch.clear();
     m_GroupRequests.clear();
+    m_ActiveRequestGroups.clear();
+    m_ActivePriorityPages.clear();
+    m_ActiveGroupsDirty = false;
     m_RequestMaskHasMainCull = false;
     m_PagePriorities.clear();
     std::fill_n(m_ReadbackHasMainCull, kNumReadbackBuffers, false);
@@ -732,6 +788,7 @@ void GeometryStreaming::Shutdown()
 	m_RecycledPageBuffers.clear();
 	m_GroupDataLocations.clear();
 	m_PageTableCPU.clear();
+	m_ResidentPages.clear();
 	s_FreeSlotCount = 0;
 	std::fill_n(m_FenceValues, kNumReadbackBuffers, 0ull);
 	m_HadFreshCull = false;
@@ -812,7 +869,7 @@ void GeometryStreaming::Update(uint32_t frameIndex)
     if (!readySlots.empty())
     {
         UpdatePageResidency(frameIndex, canEvict && hasEvictionFeedback);
-        RebuildPendingPages(*sourceModel);
+        RebuildPendingPages();
     }
 
     SyncMemoryAndAddressTable(frameIndex);
@@ -906,6 +963,16 @@ namespace GeometryStreaming
         chunk.FreeSlots.push_back(page.SlotIndex);
         ++s_FreeSlotCount;
         if (chunk.FreeSlots.size() == m_SlotsPerChunk) chunk.EmptySince = Clock::now();
+        const uint32_t resIdx = page.ResidentIndex;
+        assert(resIdx < m_ResidentPages.size());
+        if (resIdx + 1 < m_ResidentPages.size())
+        {
+            const uint32_t movedPage = m_ResidentPages.back();
+            m_ResidentPages[resIdx] = movedPage;
+            m_PageTableCPU[movedPage].ResidentIndex = resIdx;
+        }
+        m_ResidentPages.pop_back();
+        page.ResidentIndex = UINT32_MAX;
         page.ChunkIndex = INVALID_CHUNK_INDEX;
         page.SlotIndex = 0;
     }
@@ -914,16 +981,17 @@ namespace GeometryStreaming
     {
         // Recompute after eviction so removed pages cannot keep a chunk artificially hot.
         for (auto& chunk : s_ChunkLifetimes) chunk.LastUsedFrame = 0;
-        for (uint32_t pageIndex = 0; pageIndex < m_PageTableCPU.size(); ++pageIndex)
+        for (size_t i = 0; i < m_ResidentPages.size(); )
         {
+            const uint32_t pageIndex = m_ResidentPages[i];
             const auto& page = m_PageTableCPU[pageIndex];
-            if (page.ChunkIndex == INVALID_CHUNK_INDEX) continue;
             if (allowEviction && CanEvict(page, currentFrame))
                 EvictPage(pageIndex, m_GroupDataLocations.data());
             else
             {
                 auto& chunk = s_ChunkLifetimes[page.ChunkIndex];
                 chunk.LastUsedFrame = std::max(chunk.LastUsedFrame, page.LastUsedFrame);
+                ++i;
             }
         }
     }
