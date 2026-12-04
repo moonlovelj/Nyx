@@ -22,8 +22,8 @@
 #include "BufferManager.h"
 #include "MotionBlur.h"
 #include "DepthOfField.h"
-#include "FXAA.h"
 #include "Math/Random.h"
+#include <algorithm>
 #include <cmath>
 
 #include "CompiledShaders/ToneMapCS.h"
@@ -32,10 +32,6 @@
 #include "CompiledShaders/ToneMapHDR2CS.h"
 #include "CompiledShaders/ApplyBloomCS.h"
 #include "CompiledShaders/ApplyBloom2CS.h"
-#include "CompiledShaders/DebugLuminanceHdrCS.h"
-#include "CompiledShaders/DebugLuminanceHdr2CS.h"
-#include "CompiledShaders/DebugLuminanceLdrCS.h"
-#include "CompiledShaders/DebugLuminanceLdr2CS.h"
 #include "CompiledShaders/GenerateHistogramCS.h"
 #include "CompiledShaders/DebugDrawHistogramCS.h"
 #include "CompiledShaders/AdaptExposureCS.h"
@@ -58,11 +54,6 @@ namespace SSAO
     extern BoolVar DebugDraw;
 }
 
-namespace FXAA
-{
-    extern BoolVar DebugDraw;
-}
-
 namespace DepthOfField
 {
     extern BoolVar Enable;
@@ -73,18 +64,35 @@ namespace Graphics
 {
     extern NumVar g_HDRPaperWhite;
     extern NumVar g_MaxDisplayLuminance;
+    extern EnumVar HDRDebugMode;
 }
 
 namespace PostEffects
 {
     const float kInitialMinLog = -12.0f;
     const float kInitialMaxLog = 14.0f;
+    constexpr float kGT7ReferenceLuminance = 100.0f;
+    constexpr float kGT7SdrPaperWhite = 250.0f;
+    constexpr uint32_t kToneMapperPBRNeutral = 0u;
+    constexpr uint32_t kToneMapperGT7 = 1u;
 
-    BoolVar EnableHDR("Graphics/HDR/Enable", true);
+    const char* ToneMapperLabels[] = { "PBR Neutral", "GT7" };
+    const char* GT7UcsLabels[] = { "ICtCp", "Jzazbz" };
+
+    EnumVar ToneMapper("Graphics/HDR/Tone Mapper", kToneMapperGT7, 2, ToneMapperLabels);
+    EnumVar GT7UcsSpace("Graphics/HDR/GT7/UCS Space", 0, 2, GT7UcsLabels);
+    NumVar GT7BlendRatio("Graphics/HDR/GT7/Blend Ratio", 0.60f, 0.0f, 1.0f, 0.05f);
+    NumVar GT7FadeStart("Graphics/HDR/GT7/Fade Start", 0.98f, 0.5f, 1.5f, 0.02f);
+    NumVar GT7FadeEnd("Graphics/HDR/GT7/Fade End", 1.16f, 0.6f, 2.0f, 0.02f);
+    BoolVar GT7EnableSdrGamutMap("Graphics/HDR/GT7/SDR Gamut Mapping", true);
+    NumVar GT7CurveAlpha("Graphics/HDR/GT7/Curve Alpha", 0.25f, 0.05f, 0.95f, 0.01f);
+    NumVar GT7CurveMidPoint("Graphics/HDR/GT7/Curve MidPoint", 0.538f, 0.1f, 1.0f, 0.01f);
+    NumVar GT7CurveLinearSection("Graphics/HDR/GT7/Curve Linear Section", 0.444f, 0.1f, 0.95f, 0.01f);
+    NumVar GT7CurveToeStrength("Graphics/HDR/GT7/Curve Toe Strength", 1.280f, 1.0f, 2.5f, 0.02f);
     BoolVar EnableAdaptation("Graphics/HDR/Adaptive Exposure", true);
     ExpVar MinExposure("Graphics/HDR/Min Exposure", 1.0f / 64.0f, -8.0f, 0.0f, 0.25f);
     ExpVar MaxExposure("Graphics/HDR/Max Exposure", 64.0f, 0.0f, 8.0f, 0.25f);
-    // Display-linear gray after PBR Neutral tone mapping.
+    // Display-linear gray after tone mapping.
     NumVar TargetLuminance("Graphics/HDR/Key", 0.18f, 0.01f, 0.99f, 0.01f);
     NumVar AdaptationRate("Graphics/HDR/Adaptation Rate", 0.05f, 0.01f, 1.0f, 0.01f);
     ExpVar Exposure("Graphics/HDR/Exposure", 1.0f, -8.0f, 8.0f, 0.25f);
@@ -101,8 +109,6 @@ namespace PostEffects
     ComputePSO ToneMapCS(L"Post Effects: Tone Map  CS");
     ComputePSO ToneMapHDRCS(L"Post Effects: Tone Map HDR CS");
     ComputePSO ApplyBloomCS(L"Post Effects: Apply Bloom CS");
-    ComputePSO DebugLuminanceHdrCS(L"Post Effects: Debug Luminance HDR CS");
-    ComputePSO DebugLuminanceLdrCS(L"Post Effects: Debug Luminance LDR CS");
     ComputePSO GenerateHistogramCS(L"Post Effects: Generate Histogram CS");
     ComputePSO DrawHistogramCS(L"Post Effects: Draw Histogram CS");
     ComputePSO AdaptExposureCS(L"Post Effects: Adapt Exposure CS");
@@ -120,17 +126,152 @@ namespace PostEffects
     ColorBuffer s_ExposureTexture;
     ComputePSO s_PrepareExposureCS(L"Post Effects: Prepare Exposure");
     uint64_t s_ExposureFrame = UINT64_MAX;
+    bool s_FrameColorIsRec2020 = false;
+
+    __declspec(align(16)) struct ToneMapConstants
+    {
+        uint32_t ToneMapperMode;
+        uint32_t GT7UcsMode;
+        uint32_t GT7EnableSdrGamutMap;
+        uint32_t HdrDebugMode;
+
+        float GT7InputScale;
+        float GT7OutputScale;
+        float GT7PeakIntensity;
+        float GT7TargetUcsLuma;
+
+        float GT7MidPoint;
+        float GT7LinearSection;
+        float GT7ToeStrength;
+        float GT7BlendRatio;
+
+        float GT7CurveKA;
+        float GT7CurveKB;
+        float GT7CurveKC;
+        float GT7FadeStart;
+
+        float GT7FadeEnd;
+        float SplitScreenX;
+        float GT7SdrPeakIntensity;
+        float GT7SdrTargetUcsLuma;
+
+        float GT7SdrMidPoint;
+        float GT7SdrCurveKA;
+        float GT7SdrCurveKB;
+        float GT7SdrCurveKC;
+    };
+    static_assert(sizeof(ToneMapConstants) == 96, "ToneMapConstants must match ToneMapCS cbuffer layout.");
+
+    float ComputeGT7InverseEotfSt2084(float v, float exponentScaleFactor = 1.0f)
+    {
+        constexpr float m1 = 0.1593017578125f;
+        const float m2 = 78.84375f * exponentScaleFactor;
+        constexpr float c1 = 0.8359375f;
+        constexpr float c2 = 18.8515625f;
+        constexpr float c3 = 18.6875f;
+        constexpr float pqC = 10000.0f;
+
+        const float physical = std::max(v, 0.0f) * kGT7ReferenceLuminance;
+        const float y = physical / pqC;
+        const float ym = (y > 0.0f) ? std::pow(y, m1) : 0.0f;
+        return std::exp2(m2 * (std::log2(c1 + c2 * ym) - std::log2(1.0f + c3 * ym)));
+    }
+
+    float ComputeGT7TargetUcsLuma(float peakIntensity, uint32_t ucsMode)
+    {
+        if (ucsMode == 1u)
+        {
+            const float l = peakIntensity * (0.530004f + 0.355704f + 0.086090f);
+            const float m = peakIntensity * (0.289388f + 0.525395f + 0.157481f);
+            const float lPQ = ComputeGT7InverseEotfSt2084(l, 1.7f);
+            const float mPQ = ComputeGT7InverseEotfSt2084(m, 1.7f);
+            const float iz = 0.5f * lPQ + 0.5f * mPQ;
+            return (0.44f * iz) / (1.0f - 0.56f * iz) - 1.6295499532821566e-11f;
+        }
+
+        const float l = peakIntensity * (1688.0f + 2146.0f + 262.0f) / 4096.0f;
+        const float m = peakIntensity * (683.0f + 2951.0f + 462.0f) / 4096.0f;
+        const float lPQ = ComputeGT7InverseEotfSt2084(l, 1.0f);
+        const float mPQ = ComputeGT7InverseEotfSt2084(m, 1.0f);
+        return (2048.0f * lPQ + 2048.0f * mPQ) / 4096.0f;
+    }
+
+    ToneMapConstants BuildToneMapConstants(bool isHdrOutput)
+    {
+        const float paperWhite = isHdrOutput
+            ? std::max(static_cast<float>(g_HDRPaperWhite), 100.0f)
+            : kGT7SdrPaperWhite;
+        const float peakNits = isHdrOutput
+            ? std::max(static_cast<float>(g_MaxDisplayLuminance), paperWhite)
+            : kGT7SdrPaperWhite;
+
+        const float peakIntensity = peakNits / kGT7ReferenceLuminance;
+        const float alpha = std::clamp(static_cast<float>(GT7CurveAlpha), 0.01f, 0.99f);
+        const float linearSection = std::clamp(static_cast<float>(GT7CurveLinearSection), 0.05f, 0.99f);
+        const float scaledMidPoint = static_cast<float>(GT7CurveMidPoint) * (paperWhite / kGT7SdrPaperWhite);
+        const float midPoint = std::clamp(scaledMidPoint, 0.01f, std::max(0.01f, linearSection * peakIntensity * 0.99f));
+        const float toeStrength = std::max(static_cast<float>(GT7CurveToeStrength), 1.0f);
+
+        const float k = (linearSection - 1.0f) / (alpha - 1.0f);
+        const float kA = peakIntensity * linearSection + peakIntensity * k;
+        const float kB = -peakIntensity * k * std::exp(linearSection / k);
+        const float kC = -1.0f / (k * peakIntensity);
+
+        // Precompute true 250-nit SDR curve parameters for HDRDebugMode SDR / Side-by-Side comparison.
+        const float sdrPeakIntensity = kGT7SdrPaperWhite / kGT7ReferenceLuminance;
+        const float sdrMidPoint = std::clamp(
+            static_cast<float>(GT7CurveMidPoint), 0.01f, std::max(0.01f, linearSection * sdrPeakIntensity * 0.99f));
+        const float sdrKA = sdrPeakIntensity * linearSection + sdrPeakIntensity * k;
+        const float sdrKB = -sdrPeakIntensity * k * std::exp(linearSection / k);
+        const float sdrKC = -1.0f / (k * sdrPeakIntensity);
+
+        const uint32_t ucsMode = static_cast<uint32_t>(static_cast<int>(GT7UcsSpace));
+        const float fadeStart = static_cast<float>(GT7FadeStart);
+        const float fadeEnd = std::max(static_cast<float>(GT7FadeEnd), fadeStart + 1e-4f);
+
+        ToneMapConstants constants = {};
+        constants.ToneMapperMode = static_cast<uint32_t>(static_cast<int>(ToneMapper));
+        constants.GT7UcsMode = ucsMode;
+        constants.GT7EnableSdrGamutMap = GT7EnableSdrGamutMap ? 1u : 0u;
+        constants.HdrDebugMode = isHdrOutput ? static_cast<uint32_t>(static_cast<int>(HDRDebugMode)) : 0u;
+
+        constants.GT7InputScale = paperWhite / kGT7ReferenceLuminance;
+        constants.GT7OutputScale = kGT7ReferenceLuminance / paperWhite;
+        constants.GT7PeakIntensity = peakIntensity;
+        constants.GT7TargetUcsLuma = ComputeGT7TargetUcsLuma(peakIntensity, ucsMode);
+
+        constants.GT7MidPoint = midPoint;
+        constants.GT7LinearSection = linearSection;
+        constants.GT7ToeStrength = toeStrength;
+        constants.GT7BlendRatio = std::clamp(static_cast<float>(GT7BlendRatio), 0.0f, 1.0f);
+
+        constants.GT7CurveKA = kA;
+        constants.GT7CurveKB = kB;
+        constants.GT7CurveKC = kC;
+        constants.GT7FadeStart = fadeStart;
+
+        constants.GT7FadeEnd = fadeEnd;
+        constants.SplitScreenX = 0.5f;
+        constants.GT7SdrPeakIntensity = sdrPeakIntensity;
+        constants.GT7SdrTargetUcsLuma = ComputeGT7TargetUcsLuma(sdrPeakIntensity, ucsMode);
+
+        constants.GT7SdrMidPoint = sdrMidPoint;
+        constants.GT7SdrCurveKA = sdrKA;
+        constants.GT7SdrCurveKB = sdrKB;
+        constants.GT7SdrCurveKC = sdrKC;
+        return constants;
+    }
 
     float GetToneMapPeakBrightnessRatio()
     {
         return g_bEnableHDROutput
-            ? static_cast<float>(g_MaxDisplayLuminance) / static_cast<float>(g_HDRPaperWhite)
+            ? std::max(1.0f, static_cast<float>(g_MaxDisplayLuminance) / std::max(static_cast<float>(g_HDRPaperWhite), 1.0f))
             : 1.0f;
     }
 
-    void UpdateExposure(ComputeContext&);
+    void UpdateExposure(ComputeContext&, const ToneMapConstants& toneMapConstants);
     void BlurBuffer(ComputeContext&, ColorBuffer buffer[2], const ColorBuffer& lowerResBuf, float upsampleBlendFactor );
-    void GenerateBloom(ComputeContext&, ColorBuffer& frameColor);
+    void GenerateBloom(ComputeContext&, ColorBuffer& frameColor, bool useHdrBloom);
     void ExtractLuma(ComputeContext&, ColorBuffer& frameColor);
     void ProcessHDR(ComputeContext&, ColorBuffer& frameColor);
     void ProcessLDR(CommandContext&, ColorBuffer& frameColor);
@@ -152,21 +293,17 @@ void PostEffects::Initialize( void )
     ObjName.SetComputeShader(ShaderByteCode, sizeof(ShaderByteCode) ); \
     ObjName.Finalize();
 
-    if (g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+    if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
     {
         CreatePSO(ToneMapCS, g_pToneMap2CS);
         CreatePSO(ToneMapHDRCS, g_pToneMapHDR2CS);
         CreatePSO(ApplyBloomCS, g_pApplyBloom2CS);
-        CreatePSO(DebugLuminanceHdrCS, g_pDebugLuminanceHdr2CS);
-        CreatePSO(DebugLuminanceLdrCS, g_pDebugLuminanceLdr2CS);
     }
     else
     {
         CreatePSO(ToneMapCS, g_pToneMapCS);
         CreatePSO(ToneMapHDRCS, g_pToneMapHDRCS);
         CreatePSO(ApplyBloomCS, g_pApplyBloomCS);
-        CreatePSO(DebugLuminanceHdrCS, g_pDebugLuminanceHdrCS);
-        CreatePSO(DebugLuminanceLdrCS, g_pDebugLuminanceLdrCS);
     }
     CreatePSO( GenerateHistogramCS, g_pGenerateHistogramCS );
     CreatePSO( DrawHistogramCS, g_pDebugDrawHistogramCS );
@@ -194,8 +331,8 @@ void PostEffects::Initialize( void )
     g_Exposure.Create(L"Exposure", 8, 4, initExposure);
     s_ExposureTexture.Create(L"Frame Exposure", 1, 1, 1, DXGI_FORMAT_R32_FLOAT);
     s_ExposureFrame = UINT64_MAX;
+    s_FrameColorIsRec2020 = false;
 
-    FXAA::Initialize();
     MotionBlur::Initialize();
     DepthOfField::Initialize();
 }
@@ -205,10 +342,15 @@ void PostEffects::Shutdown( void )
     g_Exposure.Destroy();
     s_ExposureTexture.Destroy();
     s_ExposureFrame = UINT64_MAX;
+    s_FrameColorIsRec2020 = false;
 
-    FXAA::Shutdown();
     MotionBlur::Shutdown();
     DepthOfField::Shutdown();
+}
+
+bool PostEffects::IsFrameColorRec2020()
+{
+    return s_FrameColorIsRec2020;
 }
 
 ColorBuffer& PostEffects::GetExposureTexture()
@@ -260,7 +402,7 @@ void PostEffects::BlurBuffer( ComputeContext& Context, ColorBuffer buffer[2], co
 //--------------------------------------------------------------------------------------
 // Bloom effect in CS path
 //--------------------------------------------------------------------------------------
-void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColor )
+void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColor, bool useHdrBloom )
 {
     ScopedTimer _prof(L"Generate Bloom", Context);
 
@@ -290,7 +432,7 @@ void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColo
         Context.SetDynamicDescriptor(2, 0, frameColor.GetSRV());
         Context.SetDynamicDescriptor(2, 1, g_Exposure.GetSRV());
 
-        Context.SetPipelineState(EnableHDR ? BloomExtractAndDownsampleHdrCS : BloomExtractAndDownsampleLdrCS);
+        Context.SetPipelineState(useHdrBloom ? BloomExtractAndDownsampleHdrCS : BloomExtractAndDownsampleLdrCS);
         Context.Dispatch2D(kBloomWidth, kBloomHeight);
     }
 
@@ -368,7 +510,7 @@ void PostEffects::ExtractLuma( ComputeContext& Context, ColorBuffer& frameColor 
     Context.Dispatch2D(g_LumaLR.GetWidth(), g_LumaLR.GetHeight());
 }
 
-void PostEffects::UpdateExposure( ComputeContext& Context )
+void PostEffects::UpdateExposure( ComputeContext& Context, const ToneMapConstants& toneMapConstants )
 {
     ScopedTimer _prof(L"Update Exposure", Context);
 
@@ -396,24 +538,61 @@ void PostEffects::UpdateExposure( ComputeContext& Context )
     Context.SetConstants(0, g_LumaLR.GetHeight());
     Context.Dispatch2D(g_LumaLR.GetWidth(), g_LumaLR.GetHeight(), 16, g_LumaLR.GetHeight());
 
+    const float rate = static_cast<float>(AdaptationRate);
+    const float frameAdaptedRate = (rate >= 1.0f)
+        ? 1.0f
+        : (1.0f - std::pow(1.0f - rate, 60.0f * Graphics::GetFrameTime()));
+
     __declspec(align(16)) struct
     {
         float TargetLuminance;
         float AdaptationRate;
         float MinExposure;
         float MaxExposure;
+
         float ExposureCompensationEV;
-        uint32_t PixelCount; 
+        uint32_t PixelCount;
         float ToneMapPeakBrightnessRatio;
+        uint32_t ToneMapperMode;
+
+        float GT7InputScale;
+        float GT7OutputScale;
+        float GT7PeakIntensity;
+        float GT7MidPoint;
+
+        float GT7LinearSection;
+        float GT7ToeStrength;
+        float GT7CurveKA;
+        float GT7CurveKB;
+
+        float GT7CurveKC;
+        float Pad[3];
     } constants =
     {
         TargetLuminance,
         // Preserve the tuning value's 60 Hz response at any render frame rate.
-        1.0f - std::pow(1.0f - static_cast<float>(AdaptationRate), 60.0f * Graphics::GetFrameTime()),
-        MinExposure, MaxExposure, ExposureCompensationEV,
-        g_LumaLR.GetWidth() * g_LumaLR.GetHeight(), GetToneMapPeakBrightnessRatio()
+        frameAdaptedRate,
+        MinExposure, MaxExposure,
+
+        ExposureCompensationEV,
+        g_LumaLR.GetWidth() * g_LumaLR.GetHeight(),
+        GetToneMapPeakBrightnessRatio(),
+        toneMapConstants.ToneMapperMode,
+
+        toneMapConstants.GT7InputScale,
+        toneMapConstants.GT7OutputScale,
+        toneMapConstants.GT7PeakIntensity,
+        toneMapConstants.GT7MidPoint,
+
+        toneMapConstants.GT7LinearSection,
+        toneMapConstants.GT7ToeStrength,
+        toneMapConstants.GT7CurveKA,
+        toneMapConstants.GT7CurveKB,
+
+        toneMapConstants.GT7CurveKC,
+        { 0.0f, 0.0f, 0.0f }
     };
-    static_assert(sizeof(constants) == 32, "Exposure constants must match the shader cbuffer layout.");
+    static_assert(sizeof(constants) == 80, "Exposure constants must match the shader cbuffer layout.");
     Context.TransitionResource(g_Histogram, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_Exposure, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Context.SetDynamicDescriptor(1, 0, g_Exposure.GetUAV());
@@ -430,13 +609,13 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
 
     if (BloomEnable)
     {
-        GenerateBloom(Context, frameColor);
+        GenerateBloom(Context, frameColor, true);
         Context.TransitionResource(g_aBloomUAV1[1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     else if (EnableAdaptation)
         ExtractLuma(Context, frameColor);
 
-    if (g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+    if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
         Context.TransitionResource(frameColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     else
         Context.TransitionResource(g_PostEffectsBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -444,16 +623,19 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
     Context.TransitionResource(g_LumaBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Context.TransitionResource(s_ExposureTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    Context.SetPipelineState(FXAA::DebugDraw ? DebugLuminanceHdrCS : (g_bEnableHDROutput ? ToneMapHDRCS : ToneMapCS));
+    const ToneMapConstants toneMapConstants = BuildToneMapConstants(g_bEnableHDROutput);
+
+    Context.SetPipelineState(g_bEnableHDROutput ? ToneMapHDRCS : ToneMapCS);
 
     // Set constants
     Context.SetConstants(0, 1.0f / frameColor.GetWidth(), 1.0f / frameColor.GetHeight(),
         (float)BloomStrength);
     Context.SetConstant(0, 3, GetToneMapPeakBrightnessRatio());
     Context.SetConstant(0, 4, (float)g_MaxDisplayLuminance);
+    Context.SetDynamicConstantBufferView(3, sizeof(toneMapConstants), &toneMapConstants);
 
     // Separate out SDR result from its perceived luminance
-    if (g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+    if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
         Context.SetDynamicDescriptor(1, 0, frameColor.GetUAV());
     else
     {
@@ -468,8 +650,10 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
     
     Context.Dispatch2D(frameColor.GetWidth(), frameColor.GetHeight());
 
+    s_FrameColorIsRec2020 = g_bEnableHDROutput && (toneMapConstants.ToneMapperMode == kToneMapperGT7);
+
     // Do this last so that the bright pass uses the same exposure as tone mapping
-    UpdateExposure(Context);
+    UpdateExposure(Context, toneMapConstants);
 }
 
 void PostEffects::ProcessLDR(CommandContext& BaseContext, ColorBuffer& frameColor)
@@ -480,11 +664,11 @@ void PostEffects::ProcessLDR(CommandContext& BaseContext, ColorBuffer& frameColo
 
     bool bGenerateBloom = BloomEnable;
     if (bGenerateBloom)
-        GenerateBloom(Context, frameColor);
+        GenerateBloom(Context, frameColor, false);
 
-    if (bGenerateBloom || FXAA::DebugDraw || !g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+    if (bGenerateBloom || !g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
     {
-        if (g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+        if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
             Context.TransitionResource(frameColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         else
             Context.TransitionResource(g_PostEffectsBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -497,7 +681,7 @@ void PostEffects::ProcessLDR(CommandContext& BaseContext, ColorBuffer& frameColo
             (float)BloomStrength);
 
         // Separate out SDR result from its perceived luminance
-        if (g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+        if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
             Context.SetDynamicDescriptor(1, 0, frameColor.GetUAV());
         else
         {
@@ -509,11 +693,13 @@ void PostEffects::ProcessLDR(CommandContext& BaseContext, ColorBuffer& frameColo
         // Read in original SDR value and blurred bloom buffer
         Context.SetDynamicDescriptor(2, 0, bGenerateBloom ? g_aBloomUAV1[1].GetSRV() : GetDefaultTexture(kBlackOpaque2D));
 
-        Context.SetPipelineState(FXAA::DebugDraw ? DebugLuminanceLdrCS : ApplyBloomCS);
+        Context.SetPipelineState(ApplyBloomCS);
         Context.Dispatch2D(frameColor.GetWidth(), frameColor.GetHeight());
 
         Context.TransitionResource(g_LumaBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
+
+    s_FrameColorIsRec2020 = false;
 }
 
 void PostEffects::CopyBackPostBuffer( ComputeContext& Context, ColorBuffer& frameColor )
@@ -538,14 +724,11 @@ void PostEffects::Render(ColorBuffer& frameColor)
 
     Context.TransitionResource(frameColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-    if (EnableHDR && !(DepthOfField::Enable && DepthOfField::DebugMode >= 3))
+    s_FrameColorIsRec2020 = false;
+    if (!(DepthOfField::Enable && DepthOfField::DebugMode >= 3))
         ProcessHDR(Context, frameColor);
     else
         ProcessLDR(Context, frameColor);
-
-    bool bGeneratedLumaBuffer = EnableHDR || FXAA::DebugDraw || BloomEnable;
-    if (TemporalEffects::GetFrameState().mode == TemporalEffects::Mode::FXAA)
-        FXAA::Render(Context, frameColor, bGeneratedLumaBuffer);
 
     // In the case where we've been doing post processing in a separate buffer, we need to copy it
     // back to the original buffer.  It is possible to skip this step if the next shader knows to
@@ -553,7 +736,7 @@ void PostEffects::Render(ColorBuffer& frameColor)
     // changed, and some of them rely on texture filtering, which won't work with UINT.  Since this
     // is only to support legacy hardware and a single buffer copy isn't that big of a deal, this
     // is the most economical solution.
-    if (!g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+    if (!g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
         CopyBackPostBuffer(Context, frameColor);
 
     if (DrawHistogram)

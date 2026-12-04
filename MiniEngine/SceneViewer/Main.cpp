@@ -11,7 +11,6 @@
 #include "PostEffects.h"
 #include "SSAO.h"
 #include "XeGTAO.h"
-#include "FXAA.h"
 #include "SystemTime.h"
 #include "TextRenderer.h"
 #include "ParticleEffectManager.h"
@@ -406,8 +405,6 @@ void SceneViewer::Startup( void )
 
     MotionBlur::Enable = false;
     TemporalEffects::EnableTAA = true;
-	FXAA::Enable = false;
-    PostEffects::EnableHDR = true;
     XeGTAO::Enable = true;
     PostEffects::BloomEnable = true;
     PostEffects::EnableAdaptation = true;

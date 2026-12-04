@@ -21,6 +21,8 @@ cbuffer CB0 : register(b0)
 {
     float PaperWhiteRatio; // PaperWhite / 10000.0
     float MaxBrightness;
+    float2 UVOffset;
+    uint InputIsRec2020;
 }
 
 [RootSignature(Present_RootSig)]
@@ -28,7 +30,7 @@ float3 main( float4 position : SV_Position, float2 uv : TexCoord0 ) : SV_Target0
 {
     int2 ST = (int2)position.xy;
 
-    float3 MainColor = MapSceneToHDR10(MainBuffer[ST], PaperWhiteRatio, MaxBrightness);
+    float3 MainColor = MapSceneToHDR10(MainBuffer[ST], PaperWhiteRatio, MaxBrightness, InputIsRec2020);
 
     float4 OverlayColor = OverlayBuffer[ST];
 

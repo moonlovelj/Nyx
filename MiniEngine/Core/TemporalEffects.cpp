@@ -31,7 +31,7 @@ using namespace TemporalEffects;
 
 namespace TemporalEffects
 {
-    BoolVar EnableTAA("Graphics/AA/TAA/Enable", false);
+    BoolVar EnableTAA("Graphics/AA/TAA/Enable", true);
     NumVar Sharpness("Graphics/AA/TAA/Sharpness", 0.2f, 0.0f, 1.0f, 0.05f);
     ExpVar TemporalSpeedLimit("Graphics/AA/TAA/Speed Limit", 64.0f, 1.0f, 1024.0f, 1.0f);
     BoolVar TriggerReset("Graphics/AA/TAA/Reset", true);

@@ -241,12 +241,6 @@ void Graphics::CreatePostEffectsBuffers(uint32_t bufferWidth, uint32_t bufferHei
     g_aBloomUAV4[1].Create( L"Bloom Buffer 4b", kBloomWidth/8,  kBloomHeight/8,  1, DefaultHdrColorFormat );
     g_aBloomUAV5[0].Create( L"Bloom Buffer 5a", kBloomWidth/16, kBloomHeight/16, 1, DefaultHdrColorFormat );
     g_aBloomUAV5[1].Create( L"Bloom Buffer 5b", kBloomWidth/16, kBloomHeight/16, 1, DefaultHdrColorFormat );
-
-    // FXAA dispatches whole 8x8 groups in each quadrant and pads its two queues.
-    const uint32_t kFXAAWorkSize = Math::AlignUp((bufferWidth + 1) / 2, 8) *
-        Math::AlignUp((bufferHeight + 1) / 2, 8) + 128;
-    g_FXAAWorkQueue.Create( L"FXAA Work Queue", kFXAAWorkSize, sizeof(uint32_t) );
-    g_FXAAColorQueue.Create( L"FXAA Color Queue", kFXAAWorkSize, sizeof(uint32_t) );
 }
 
 void Graphics::DestroyRenderingBuffers()

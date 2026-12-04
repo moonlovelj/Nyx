@@ -33,5 +33,6 @@ namespace Reconstruction
     // Capture before post effects, then display after post effects without changing temporal inputs.
     void CaptureDiagnostics(float nearClip, float farClip);
     void PresentDiagnostics(CommandContext& context, ColorBuffer& frameColor);
+    bool IsDiagnosticsPresentedThisFrame();
     void DrawSettings();
 }

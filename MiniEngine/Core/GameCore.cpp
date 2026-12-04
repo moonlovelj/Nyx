@@ -19,7 +19,6 @@
 #include "BufferManager.h"
 #include "CommandContext.h"
 #include "PostEffects.h"
-#include "FXAA.h"
 #include "Display.h"
 #include "ImGuiManager.h"
 #include "Util/CommandLineArg.h"
@@ -119,9 +118,7 @@ namespace GameCore
 
     TemporalEffects::Mode IGameApp::GetTemporalMode() const
     {
-        if (TemporalEffects::EnableTAA)
-            return TemporalEffects::Mode::TAA;
-        return FXAA::Enable ? TemporalEffects::Mode::FXAA : TemporalEffects::Mode::Off;
+        return TemporalEffects::EnableTAA ? TemporalEffects::Mode::TAA : TemporalEffects::Mode::Off;
     }
 
     bool IGameApp::IsDone( void )

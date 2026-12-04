@@ -20,7 +20,10 @@
 #include "CommandContext.h"
 #include "RootSignature.h"
 #include "ImageScaling.h"
+#include "PostEffects.h"
+#include "Reconstruction.h"
 #include "TemporalEffects.h"
+#include <algorithm>
 
 #pragma comment(lib, "dxgi.lib") 
 
@@ -105,8 +108,8 @@ namespace Graphics
 #endif
 
     bool g_bEnableHDROutput = false;
-    NumVar g_HDRPaperWhite("Graphics/Display/Paper White (nits)", 200.0f, 100.0f, 500.0f, 50.0f);
-    NumVar g_MaxDisplayLuminance("Graphics/Display/Peak Brightness (nits)", 1000.0f, 500.0f, 10000.0f, 100.0f);
+    NumVar g_HDRPaperWhite("Graphics/Display/Paper White (nits)", 250.0f, 100.0f, 500.0f, 50.0f);
+    NumVar g_MaxDisplayLuminance("Graphics/Display/Peak Brightness (nits)", 1000.0f, 250.0f, 10000.0f, 50.0f);
     const char* HDRModeLabels[] = { "HDR", "SDR", "Side-by-Side" };
     EnumVar HDRDebugMode("Graphics/Display/HDR Debug Mode", 0, 3, HDRModeLabels);
 
@@ -363,6 +366,10 @@ void Display::Initialize(void)
             SUCCEEDED(swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
         {
             g_bEnableHDROutput = true;
+            if (outputDesc.MaxLuminance >= 250.0f)
+            {
+                g_MaxDisplayLuminance = std::clamp(outputDesc.MaxLuminance, 250.0f, 10000.0f);
+            }
         }
     }
 #endif // End CONDITIONALLY_ENABLE_HDR_OUTPUT
@@ -466,8 +473,27 @@ void Graphics::PreparePresentHDR(ColorBuffer& frameColor)
         Context.SetDynamicDescriptor(0, 1, GetDefaultTexture(kBlackTransparent2D));
         Context.SetPipelineState(NeedsScaling ? ScaleAndCompositeHDRPS : PresentHDRPS);
     }
-    Context.SetConstants(1, (float)g_HDRPaperWhite / 10000.0f, (float)g_MaxDisplayLuminance,
-        0.7071f / frameColor.GetWidth(), 0.7071f / frameColor.GetHeight());
+    const float paperWhiteNits = std::max(static_cast<float>(g_HDRPaperWhite), 100.0f);
+    const float maxBrightnessNits = std::max(static_cast<float>(g_MaxDisplayLuminance), paperWhiteNits);
+    const uint32_t inputIsRec2020 =
+        (PostEffects::IsFrameColorRec2020() && !Reconstruction::IsDiagnosticsPresentedThisFrame()) ? 1u : 0u;
+    const struct
+    {
+        float PaperWhiteRatio;
+        float MaxBrightness;
+        float UVOffsetX;
+        float UVOffsetY;
+        uint32_t InputIsRec2020;
+    } presentConstants =
+    {
+        paperWhiteNits / 10000.0f,
+        maxBrightnessNits,
+        0.7071f / frameColor.GetWidth(),
+        0.7071f / frameColor.GetHeight(),
+        inputIsRec2020
+    };
+    static_assert(sizeof(presentConstants) == 20, "Present HDR constants must fit 6 32-bit root constants.");
+    Context.SetConstantArray(1, 5, &presentConstants);
     Context.TransitionResource(Dest, D3D12_RESOURCE_STATE_RENDER_TARGET);
     Context.SetRenderTarget(Dest.GetRTV());
     Context.SetViewportAndScissor(0, 0, g_DisplayWidth, g_DisplayHeight);

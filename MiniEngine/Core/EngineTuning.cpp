@@ -14,7 +14,6 @@
 
 #include "pch.h"
 #include "Reconstruction.h"
-#include "FXAA.h"
 #include "TextRenderer.h"
 #include "GameInput.h"
 #include "EngineProfiling.h"
@@ -159,8 +158,7 @@ namespace
     void DrawVarImGui( const std::string& name, EngineVar& var )
     {
         // SceneViewer selects one AA mode; keep legacy toggles for other sample apps.
-        if (Reconstruction::IsInitialized() &&
-            (&var == &TemporalEffects::EnableTAA || &var == &FXAA::Enable))
+        if (Reconstruction::IsInitialized() && &var == &TemporalEffects::EnableTAA)
             return;
         if (auto* readOnlyVar = dynamic_cast<ReadOnlyVar*>(&var))
         {

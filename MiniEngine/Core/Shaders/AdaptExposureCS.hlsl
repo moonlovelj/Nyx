@@ -18,6 +18,7 @@
 #include "PostEffectsRS.hlsli"
 #include "ShaderUtility.hlsli"
 #include "PBRNeutralToneMapping.hlsli"
+#include "GT7ToneMapping.hlsli"
 
 ByteAddressBuffer Histogram : register(t0);
 RWStructuredBuffer<float> Exposure : register(u0);
@@ -28,9 +29,24 @@ cbuffer cb0 : register(b1)
     float AdaptationRate;
     float MinExposure;
     float MaxExposure;
+
     float ExposureCompensationEV;
-    uint PixelCount; 
+    uint PixelCount;
     float ToneMapPeakBrightnessRatio;
+    uint ToneMapperMode;
+
+    float GT7InputScale;
+    float GT7OutputScale;
+    float GT7PeakIntensity;
+    float GT7MidPoint;
+
+    float GT7LinearSection;
+    float GT7ToeStrength;
+    float GT7CurveKA;
+    float GT7CurveKB;
+
+    float GT7CurveKC;
+    float3 Pad;
 }
 
 groupshared float gs_Accum[256];
@@ -66,7 +82,19 @@ void main( uint GI : SV_GroupIndex )
 
 
     // Key specifies the gray after tone mapping, not the exposed HDR input.
-    float targetGray = InversePBRNeutralGray(TargetLuminance, ToneMapPeakBrightnessRatio);
+    float targetGray = (ToneMapperMode == 1)
+        ? InverseGT7Gray(
+            TargetLuminance,
+            GT7InputScale,
+            GT7OutputScale,
+            GT7PeakIntensity,
+            GT7MidPoint,
+            GT7LinearSection,
+            GT7ToeStrength,
+            GT7CurveKA,
+            GT7CurveKB,
+            GT7CurveKC)
+        : InversePBRNeutralGray(TargetLuminance, ToneMapPeakBrightnessRatio);
     float targetExposure = targetGray * exp2(ExposureCompensationEV) / max(logAvgLuminance, 1e-6);
 
     float exposure = Exposure[0];

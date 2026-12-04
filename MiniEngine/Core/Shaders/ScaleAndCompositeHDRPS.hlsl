@@ -24,6 +24,7 @@ cbuffer Constants : register(b0)
     float PaperWhiteRatio; // PaperWhite / 10000.0
     float MaxBrightness;
     float2 UVOffset;
+    uint InputIsRec2020;
 }
 
 float3 SampleColor(float2 uv)
@@ -44,7 +45,7 @@ float3 ScaleBuffer(float2 uv)
 [RootSignature(Present_RootSig)]
 float3 main( float4 position : SV_Position, float2 uv : TexCoord0 ) : SV_Target0
 {
-    float3 MainColor = MapSceneToHDR10(ScaleBuffer(uv), PaperWhiteRatio, MaxBrightness);
+    float3 MainColor = MapSceneToHDR10(ScaleBuffer(uv), PaperWhiteRatio, MaxBrightness, InputIsRec2020);
 
     float4 OverlayColor = OverlayBuffer[(int2)position.xy];
     OverlayColor.rgb = RemoveSRGBCurve(OverlayColor.rgb);

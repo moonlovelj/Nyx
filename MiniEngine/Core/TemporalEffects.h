@@ -22,7 +22,7 @@ namespace TemporalEffects
 {
     enum class Mode
     {
-        Off, FXAA, TAA, DLAA, DLSSQuality, DLSSBalanced, DLSSPerformance, DLSSUltraPerformance
+        Off, TAA, DLAA, DLSSQuality, DLSSBalanced, DLSSPerformance, DLSSUltraPerformance
     };
 
     enum class ResetReason : uint32_t

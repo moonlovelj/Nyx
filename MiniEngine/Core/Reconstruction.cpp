@@ -4,7 +4,6 @@
 #include "BufferManager.h"
 #include "CommandContext.h"
 #include "PostEffects.h"
-#include "FXAA.h"
 #include "imgui.h"
 #include "CompiledShaders/ReconstructionFallbackCS.h"
 #include "CompiledShaders/ReconstructionDiagnosticsCS.h"
@@ -21,7 +20,7 @@ namespace Reconstruction
         ReconstructionSettings s_Settings;
         Status s_Status;
         PixelSize s_Output = {}, s_Render = {};
-        std::array<PixelSize, 8> s_SupportedSizes = {};
+        std::array<PixelSize, 7> s_SupportedSizes = {};
         bool s_Dirty = true;
         bool s_Failed = false;
         RootSignature s_FallbackRoot;
@@ -30,13 +29,14 @@ namespace Reconstruction
         ComputePSO s_DiagnosticsPSO(L"Reconstruction: Diagnostics");
         ColorBuffer s_DiagnosticsBuffer;
         uint64_t s_DiagnosticsFrame = UINT64_MAX;
+        uint64_t s_DiagnosticsPresentedFrame = UINT64_MAX;
         enum DiagnosticView { DiagnosticOff, Depth, Motion, Exposure, InputColor, OutputColor };
         int s_DiagnosticView = DiagnosticOff;
         float s_MotionRange = 32.0f;
         float s_DepthRange = 100.0f;
         const char* const DiagnosticNames[] = {"Off", "Depth (linear)", "Motion vectors (RG16F)",
             "Exposure (EV)", "Color before reconstruction", "Color after reconstruction"};
-        const char* const ModeNames[] = {"Off", "FXAA", "TAA", "DLAA", "DLSS Quality",
+        const char* const ModeNames[] = {"Off", "TAA", "DLAA", "DLSS Quality",
             "DLSS Balanced", "DLSS Performance", "DLSS Ultra Performance"};
 
         void SpatialFallback()
@@ -82,6 +82,7 @@ namespace Reconstruction
         s_DiagnosticsPSO.Finalize();
         s_DiagnosticView = DiagnosticOff;
         s_DiagnosticsFrame = UINT64_MAX;
+        s_DiagnosticsPresentedFrame = UINT64_MAX;
     }
 
     void Shutdown()
@@ -91,6 +92,7 @@ namespace Reconstruction
         s_Backend.reset();
         s_DiagnosticsBuffer.Destroy();
         s_DiagnosticsFrame = UINT64_MAX;
+        s_DiagnosticsPresentedFrame = UINT64_MAX;
     }
 
     void SetSettings(const ReconstructionSettings& settings)
@@ -155,7 +157,6 @@ namespace Reconstruction
             s_Backend->ReleaseFeature();
         // Keep legacy controls/consumers consistent with this frame's mutually exclusive mode.
         TemporalEffects::EnableTAA = s_Status.actualMode == Mode::TAA;
-        FXAA::Enable = s_Status.actualMode == Mode::FXAA;
         return s_Status.actualMode >= Mode::DLAA ? s_Render : PixelSize{};
     }
 
@@ -241,7 +242,15 @@ namespace Reconstruction
     void PresentDiagnostics(CommandContext& context, ColorBuffer& frameColor)
     {
         if (s_DiagnosticsFrame == GetFrameCount())
+        {
             context.CopyBuffer(frameColor, s_DiagnosticsBuffer);
+            s_DiagnosticsPresentedFrame = GetFrameCount();
+        }
+    }
+
+    bool IsDiagnosticsPresentedThisFrame()
+    {
+        return s_Backend != nullptr && s_DiagnosticsPresentedFrame == GetFrameCount();
     }
 
     void DrawSettings()
