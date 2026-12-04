@@ -15,6 +15,11 @@ struct SkyboxVSConstants
     float3x3 ViewInverse;
 };
 
+struct SkyboxPSConstants
+{
+    float IBLIntensity;
+};
+
 struct SkyboxVertexOutput
 {
     float4 Position : SV_Position;
@@ -22,6 +27,7 @@ struct SkyboxVertexOutput
 };
 
 ConstantBuffer<SkyboxVSConstants> g_SkyboxVS;
+ConstantBuffer<SkyboxPSConstants> g_SkyboxPS;
 SamplerState g_SkyboxSampler;
 
 [shader("vertex")]
@@ -50,6 +56,6 @@ float4 pixelMain(SkyboxVertexOutput input) : SV_Target0
         texture.SampleLevel(
             g_SkyboxSampler,
             input.ViewDirection,
-            0.0),
+            0.0) * g_SkyboxPS.IBLIntensity,
         1.0);
 }

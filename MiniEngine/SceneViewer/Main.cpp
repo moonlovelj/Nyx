@@ -49,6 +49,49 @@ namespace
 {
     constexpr uint32_t kSunStableShadowMapId = 1u;
     constexpr float kSunVsmFirstLevelExtent = 5.12f;
+
+    // Planckian locus (Kang et al. 2002) -> CIE XYZ -> Linear Rec.709, luminance-normalized.
+    Vector3 ColorTemperatureToLinearRec709(float temperatureK)
+    {
+        const double T = std::clamp(static_cast<double>(temperatureK), 1667.0, 25000.0);
+        const double invT = 1.0 / T;
+        const double invT2 = invT * invT;
+        const double invT3 = invT2 * invT;
+
+        double x = 0.0;
+        if (T <= 4000.0)
+            x = -0.2661239e9 * invT3 - 0.2343589e6 * invT2 + 0.8776956e3 * invT + 0.179910;
+        else
+            x = -3.0258469e9 * invT3 + 2.1070379e6 * invT2 + 0.2226347e3 * invT + 0.240390;
+
+        const double x2 = x * x;
+        const double x3 = x2 * x;
+        double y = 0.0;
+        if (T <= 2222.0)
+            y = -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683;
+        else if (T <= 4000.0)
+            y = -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867;
+        else
+            y = 3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483;
+
+        const double X = x / y;
+        const double Y = 1.0;
+        const double Z = (1.0 - x - y) / y;
+
+        float r = std::max(0.0f, static_cast<float>( 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z));
+        float g = std::max(0.0f, static_cast<float>(-0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z));
+        float b = std::max(0.0f, static_cast<float>( 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z));
+
+        const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        if (luma > 1e-6f)
+        {
+            const float invLuma = 1.0f / luma;
+            r *= invLuma;
+            g *= invLuma;
+            b *= invLuma;
+        }
+        return Vector3(r, g, b);
+    }
 }
 
 class SceneViewer : public GameCore::IGameApp
@@ -103,6 +146,7 @@ int wmain(int /*argc*/, wchar_t** /*argv*/)
 }
 
 ExpVar g_SunLightIntensity("Viewer/Lighting/Sun Light Intensity", 12.0f, -5.0f, 20.0f, 0.1f); // unit: lx
+NumVar g_SunColorTemperatureK("Viewer/Lighting/Sun Color Temperature (K)", 5600.0f, 2000.0f, 12000.0f, 100.0f);
 NumVar g_SunOrientation("Viewer/Lighting/Sun Orientation", -0.5f, -100.0f, 100.0f, 0.1f );
 NumVar g_SunInclination("Viewer/Lighting/Sun Inclination", 0.75f, 0.0f, 1.0f, 0.01f);
 NumVar g_SunAngularDiameter("Viewer/Lighting/Sun Angular Diameter", 0.5357f, 0.0f, 5.0f, 0.01f);
@@ -343,6 +387,7 @@ void SceneViewer::ReloadModel(const std::wstring& filePath, bool useOrbit, uint3
         ModelInstanceManager::Cleanup();
 
     m_HasPreviousFrame = false;
+    PostEffects::ResetExposureAdaptation();
     TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::SceneReloaded);
     auto model = Renderer::LoadModel(filePath, g_ForceRebuild);
     if (model == nullptr)
@@ -666,7 +711,7 @@ void SceneViewer::RenderScene( void )
             g_InvalidateSunVsmCache = false;
         }
         frameConstants.SunDirection = SunDirection;
-        frameConstants.SunIntensity = Vector3(Scalar(g_SunLightIntensity));
+        frameConstants.SunIntensity = ColorTemperatureToLinearRec709(g_SunColorTemperatureK) * Scalar(g_SunLightIntensity);
         frameConstants.InvTileDim = Vector4(
             1.0f / Lighting::LightGridDim,
             1.0f / Lighting::LightGridDim,

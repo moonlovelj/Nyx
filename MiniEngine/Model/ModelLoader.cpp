@@ -91,7 +91,7 @@ namespace
         switch (usage)
         {
         case MATERIAL_TEXTURE_USAGE_EMISSIVE:
-            return kBlackTransparent2D;
+            return kWhiteOpaque2D;
         case MATERIAL_TEXTURE_USAGE_NORMAL:
             return kDefaultNormalMap;
         default:

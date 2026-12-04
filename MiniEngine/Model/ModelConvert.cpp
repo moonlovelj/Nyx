@@ -583,7 +583,11 @@ void BuildMaterials(ModelData& model, const glTF::GltfAsset& asset)
 		const cgltf_material& srcMat = data->materials[i];
 		MaterialConstants& matConst = model.m_MaterialConstants[i];
 		matConst = MakeDefaultGltfMaterialConstants();
-		memcpy(matConst.emissiveFactor, srcMat.emissive_factor, sizeof(matConst.emissiveFactor));
+		const float emissiveStrength = srcMat.has_emissive_strength
+			? std::max(srcMat.emissive_strength.emissive_strength, 0.0f)
+			: 1.0f;
+		for (int c = 0; c < 3; ++c)
+			matConst.emissiveFactor[c] = std::max(srcMat.emissive_factor[c], 0.0f) * emissiveStrength;
 		matConst.normalTextureScale = srcMat.normal_texture.texture ? srcMat.normal_texture.scale : 1.0f;
 
 		// PBR parameter mapping

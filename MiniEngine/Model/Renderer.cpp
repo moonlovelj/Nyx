@@ -653,6 +653,7 @@ void Renderer::DrawSkybox( GraphicsContext& gfxContext,
 
     binder["g_SkyboxVS"]["ProjInverse"].Set(projInverse);
     binder["g_SkyboxVS"]["ViewInverse"].Set(viewInverse);
+    binder["g_SkyboxPS"]["IBLIntensity"].Set(static_cast<float>(Lighting::IBLIntensity));
     SetCommonResources(binder, frame);
     binder.Apply();
 

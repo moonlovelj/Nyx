@@ -163,7 +163,7 @@ MaterialProperties GetMaterialProperties(VSOutput vsOutput, MeshletHeader meshle
     MatProps.Occlusion = SampleTextureWithDerivs(
         vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_OCCLUSION, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).r;
     MatProps.Emissive = emissiveFactor * SampleTextureWithDerivs(
-        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_EMISSIVE, psoFlags, float4(0.0f, 0.0f, 0.0f, 0.0f)).rgb;
+        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_EMISSIVE, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).rgb;
     MatProps.Normal = ComputeNormal(vsOutput, materialConstant, psoFlags, isFrontFacing);
     return MatProps;
 }

@@ -32,20 +32,21 @@ void main( uint3 DTid : SV_DispatchThreadID )
 {
     // We need the scale factor and the size of one pixel so that our four samples are right in the middle
     // of the quadrant they are covering.
-    float2 uv = DTid.xy * g_inverseOutputSize;
+    float2 uv = (DTid.xy + 0.5) * g_inverseOutputSize;
     float2 offset = g_inverseOutputSize * 0.25f;
 
-    // Use 4 bilinear samples to guarantee we don't undersample when downsizing by more than 2x
-    float3 color1 = SourceTex.SampleLevel( BiLinearClamp, uv + float2(-offset.x, -offset.y), 0 );
-    float3 color2 = SourceTex.SampleLevel( BiLinearClamp, uv + float2( offset.x, -offset.y), 0 );
-    float3 color3 = SourceTex.SampleLevel( BiLinearClamp, uv + float2(-offset.x,  offset.y), 0 );
-    float3 color4 = SourceTex.SampleLevel( BiLinearClamp, uv + float2( offset.x,  offset.y), 0 );
+    // Use 4 bilinear samples to guarantee we don't undersample when downsizing by more than 2x.
+    // Clamp negative ringing from TAA/DLSS sharpening so log2 never produces NaN.
+    float3 color1 = max(SourceTex.SampleLevel( BiLinearClamp, uv + float2(-offset.x, -offset.y), 0 ), 0.0);
+    float3 color2 = max(SourceTex.SampleLevel( BiLinearClamp, uv + float2( offset.x, -offset.y), 0 ), 0.0);
+    float3 color3 = max(SourceTex.SampleLevel( BiLinearClamp, uv + float2(-offset.x,  offset.y), 0 ), 0.0);
+    float3 color4 = max(SourceTex.SampleLevel( BiLinearClamp, uv + float2( offset.x,  offset.y), 0 ), 0.0);
 
     // Compute average luminance
     float luma = RGBToLuminance(color1 + color2 + color3 + color4) * 0.25;
 
-    // Prevent log(0) and put only pure black pixels in Histogram[0]
-    if (luma == 0.0)
+    // Prevent log(0) / NaN and put pure black or non-positive pixels in Histogram[0]
+    if (luma <= 0.0)
     {
         LumaResult[DTid.xy] = 0;
     }

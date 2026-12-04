@@ -94,16 +94,25 @@ namespace PostEffects
     ExpVar MaxExposure("Graphics/HDR/Max Exposure", 64.0f, 0.0f, 8.0f, 0.25f);
     // Display-linear gray after tone mapping.
     NumVar TargetLuminance("Graphics/HDR/Key", 0.18f, 0.01f, 0.99f, 0.01f);
-    NumVar AdaptationRate("Graphics/HDR/Adaptation Rate", 0.05f, 0.01f, 1.0f, 0.01f);
+    NumVar AdaptationSpeedUp("Graphics/HDR/Adaptation Speed Up", 3.0f, 0.1f, 20.0f, 0.1f);
+    NumVar AdaptationSpeedDown("Graphics/HDR/Adaptation Speed Down", 1.0f, 0.1f, 20.0f, 0.1f);
+    NumVar HistogramLowPercent("Graphics/HDR/Histogram Low Percent", 0.05f, 0.0f, 0.90f, 0.01f);
+    NumVar HistogramHighPercent("Graphics/HDR/Histogram High Percent", 0.95f, 0.10f, 1.0f, 0.01f);
+    BoolVar EnableDualAdaptation("Graphics/HDR/Dual Adaptation", true);
+    NumVar LongTermAdaptationSpeed("Graphics/HDR/Long-Term Speed", 0.02f, 0.005f, 2.0f, 0.005f);
+    NumVar DualAdaptationDarkWindowEV("Graphics/HDR/Dual Adapt Dark Window (EV)", 2.5f, 0.5f, 8.0f, 0.25f);
+    NumVar DualAdaptationLightWindowEV("Graphics/HDR/Dual Adapt Light Window (EV)", 2.5f, 0.5f, 8.0f, 0.25f);
     ExpVar Exposure("Graphics/HDR/Exposure", 1.0f, -8.0f, 8.0f, 0.25f);
     NumVar ExposureCompensationEV("Graphics/HDR/Exposure Compensation (EV)", 0.0f, -8.0f, 8.0f, 0.25f);
     BoolVar DrawHistogram("Graphics/HDR/Draw Histogram", false);
 
     BoolVar BloomEnable("Graphics/Bloom/Enable", true);
-    NumVar BloomThreshold("Graphics/Bloom/Threshold", 4.0f, 0.0f, 8.0f, 0.1f);		// The threshold luminance above which a pixel will start to bloom
-    NumVar BloomStrength("Graphics/Bloom/Strength", 0.1f, 0.0f, 2.0f, 0.05f);		// A modulator controlling how much bloom is added back into the image
-    NumVar BloomUpsampleFactor("Graphics/Bloom/Scatter", 0.65f, 0.0f, 1.0f, 0.05f);	// Controls the "focus" of the blur.  High values spread out more causing a haze.
-    BoolVar HighQualityBloom("Graphics/Bloom/High Quality", true);					// High quality blurs 5 octaves of bloom; low quality only blurs 3.
+    NumVar BloomThreshold("Graphics/Bloom/Threshold", 1.1f, 0.0f, 8.0f, 0.05f);         // Exposed threshold aligned near GT7 shoulder
+    NumVar BloomSoftKnee("Graphics/Bloom/Soft Knee", 0.5f, 0.0f, 1.0f, 0.05f);          // Quadratic soft-knee transition width
+    NumVar BloomStrength("Graphics/Bloom/Strength", 0.06f, 0.0f, 2.0f, 0.01f);          // Modulator controlling bloom energy added back
+    NumVar BloomUpsampleFactor("Graphics/Bloom/Scatter", 0.65f, 0.0f, 1.0f, 0.05f);     // Controls the "focus" of the blur. High values spread out more.
+    NumVar BloomHdrAttenuation("Graphics/Bloom/HDR Peak Attenuation", 0.5f, 0.0f, 1.0f, 0.05f); // Tightens glare on high-peak HDR displays
+    BoolVar HighQualityBloom("Graphics/Bloom/High Quality", true);                      // High quality blurs 5 octaves of bloom; low quality only blurs 3.
 
     RootSignature PostEffectsRS;
     ComputePSO ToneMapCS(L"Post Effects: Tone Map  CS");
@@ -127,6 +136,7 @@ namespace PostEffects
     ComputePSO s_PrepareExposureCS(L"Post Effects: Prepare Exposure");
     uint64_t s_ExposureFrame = UINT64_MAX;
     bool s_FrameColorIsRec2020 = false;
+    bool s_ResetExposureAdaptation = false;
 
     __declspec(align(16)) struct ToneMapConstants
     {
@@ -269,6 +279,28 @@ namespace PostEffects
             : 1.0f;
     }
 
+    struct EffectiveBloomParams
+    {
+        float Strength;
+        float Scatter;
+    };
+
+    EffectiveBloomParams ComputeEffectiveBloomParams(bool useHdrBloom)
+    {
+        float strength = static_cast<float>(BloomStrength);
+        float scatter = static_cast<float>(BloomUpsampleFactor);
+        if (useHdrBloom && g_bEnableHDROutput && static_cast<int>(HDRDebugMode) != 1)
+        {
+            const float peakRatio = GetToneMapPeakBrightnessRatio();
+            const float hdrHeadroomStops = std::log2(std::max(peakRatio, 1.0f));
+            const float headroomT = std::clamp(hdrHeadroomStops / 4.0f, 0.0f, 1.0f);
+            const float attenuation = std::clamp(static_cast<float>(BloomHdrAttenuation), 0.0f, 1.0f);
+            strength *= (1.0f - 0.55f * attenuation * headroomT);
+            scatter *= (1.0f - 0.40f * attenuation * headroomT);
+        }
+        return { strength, scatter };
+    }
+
     void UpdateExposure(ComputeContext&, const ToneMapConstants& toneMapConstants);
     void BlurBuffer(ComputeContext&, ColorBuffer buffer[2], const ColorBuffer& lowerResBuf, float upsampleBlendFactor );
     void GenerateBloom(ComputeContext&, ColorBuffer& frameColor, bool useHdrBloom);
@@ -322,16 +354,19 @@ void PostEffects::Initialize( void )
 
 #undef CreatePSO
 
-    const float initialExposure = Exposure * std::exp2(static_cast<float>(ExposureCompensationEV));
-    __declspec(align(16)) float initExposure[] =
+    const float initialExposure = std::max(Exposure * std::exp2(static_cast<float>(ExposureCompensationEV)), 1e-6f);
+    const float initialLogExposure = std::log2(initialExposure);
+    __declspec(align(16)) float initExposure[12] =
     {
         initialExposure, 1.0f / initialExposure, initialExposure, 0.0f,
-        kInitialMinLog, kInitialMaxLog, kInitialMaxLog - kInitialMinLog, 1.0f / (kInitialMaxLog - kInitialMinLog)
+        kInitialMinLog, kInitialMaxLog, kInitialMaxLog - kInitialMinLog, 1.0f / (kInitialMaxLog - kInitialMinLog),
+        initialLogExposure, 0.0f, 0.0f, 0.0f
     };
-    g_Exposure.Create(L"Exposure", 8, 4, initExposure);
+    g_Exposure.Create(L"Exposure", 12, 4, initExposure);
     s_ExposureTexture.Create(L"Frame Exposure", 1, 1, 1, DXGI_FORMAT_R32_FLOAT);
     s_ExposureFrame = UINT64_MAX;
     s_FrameColorIsRec2020 = false;
+    s_ResetExposureAdaptation = false;
 
     MotionBlur::Initialize();
     DepthOfField::Initialize();
@@ -343,6 +378,7 @@ void PostEffects::Shutdown( void )
     s_ExposureTexture.Destroy();
     s_ExposureFrame = UINT64_MAX;
     s_FrameColorIsRec2020 = false;
+    s_ResetExposureAdaptation = false;
 
     MotionBlur::Shutdown();
     DepthOfField::Shutdown();
@@ -351,6 +387,11 @@ void PostEffects::Shutdown( void )
 bool PostEffects::IsFrameColorRec2020()
 {
     return s_FrameColorIsRec2020;
+}
+
+void PostEffects::ResetExposureAdaptation()
+{
+    s_ResetExposureAdaptation = true;
 }
 
 ColorBuffer& PostEffects::GetExposureTexture()
@@ -419,11 +460,16 @@ void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColo
     ASSERT(kBloomWidth % 16 == 0 && kBloomHeight % 16 == 0, "Bloom buffer dimensions must be multiples of 16");
 
 
-    Context.SetConstants(0, 1.0f / kBloomWidth, 1.0f / kBloomHeight, (float)BloomThreshold );
+    const EffectiveBloomParams bloomParams = ComputeEffectiveBloomParams(useHdrBloom);
+
+    Context.SetConstants(0, 1.0f / kBloomWidth, 1.0f / kBloomHeight,
+        static_cast<float>(BloomThreshold), static_cast<float>(BloomSoftKnee));
     Context.TransitionResource(g_aBloomUAV1[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Context.TransitionResource(g_LumaLR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Context.TransitionResource(frameColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_Exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (useHdrBloom)
+        Context.TransitionResource(s_ExposureTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     {
 
@@ -431,6 +477,8 @@ void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColo
         Context.SetDynamicDescriptor(1, 1, g_LumaLR.GetUAV());
         Context.SetDynamicDescriptor(2, 0, frameColor.GetSRV());
         Context.SetDynamicDescriptor(2, 1, g_Exposure.GetSRV());
+        if (useHdrBloom)
+            Context.SetDynamicDescriptor(2, 2, s_ExposureTexture.GetSRV());
 
         Context.SetPipelineState(useHdrBloom ? BloomExtractAndDownsampleHdrCS : BloomExtractAndDownsampleLdrCS);
         Context.Dispatch2D(kBloomWidth, kBloomHeight);
@@ -462,7 +510,7 @@ void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColo
         Context.TransitionResource(g_aBloomUAV4[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Context.TransitionResource(g_aBloomUAV5[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-        float upsampleBlendFactor = BloomUpsampleFactor;
+        float upsampleBlendFactor = bloomParams.Scatter;
 
         // Blur then upsample and blur four times
         BlurBuffer( Context, g_aBloomUAV5, g_aBloomUAV5[0], 1.0f );
@@ -487,7 +535,7 @@ void PostEffects::GenerateBloom( ComputeContext& Context, ColorBuffer& frameColo
         Context.TransitionResource(g_aBloomUAV3[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Context.TransitionResource(g_aBloomUAV5[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-        float upsampleBlendFactor = BloomUpsampleFactor * 2.0f / 3.0f;
+        float upsampleBlendFactor = bloomParams.Scatter * 2.0f / 3.0f;
 
         // Blur then upsample and blur two times
         BlurBuffer( Context, g_aBloomUAV5, g_aBloomUAV5[0], 1.0f );
@@ -516,16 +564,26 @@ void PostEffects::UpdateExposure( ComputeContext& Context, const ToneMapConstant
 
     if (!EnableAdaptation)
     {
-        const float manualExposure = Exposure * std::exp2(static_cast<float>(ExposureCompensationEV));
-        __declspec(align(16)) float initExposure[] =
+        const float manualExposure = std::max(Exposure * std::exp2(static_cast<float>(ExposureCompensationEV)), 1e-6f);
+        const float manualLogExposure = std::log2(manualExposure);
+        __declspec(align(16)) float initExposure[12] =
         {
             manualExposure, 1.0f / manualExposure, manualExposure, 0.0f,
-            kInitialMinLog, kInitialMaxLog, kInitialMaxLog - kInitialMinLog, 1.0f / (kInitialMaxLog - kInitialMinLog)
+            kInitialMinLog, kInitialMaxLog, kInitialMaxLog - kInitialMinLog, 1.0f / (kInitialMaxLog - kInitialMinLog),
+            manualLogExposure, 1.0f, 0.0f, 0.0f
         };
         Context.WriteBuffer(g_Exposure, 0, initExposure, sizeof(initExposure));
         Context.TransitionResource(g_Exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        s_ResetExposureAdaptation = false;
 
         return;
+    }
+
+    if (s_ResetExposureAdaptation)
+    {
+        __declspec(align(16)) float resetState[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        Context.WriteBuffer(g_Exposure, 8 * sizeof(float), resetState, sizeof(resetState));
+        s_ResetExposureAdaptation = false;
     }
     
     // Generate an HDR histogram
@@ -538,61 +596,90 @@ void PostEffects::UpdateExposure( ComputeContext& Context, const ToneMapConstant
     Context.SetConstants(0, g_LumaLR.GetHeight());
     Context.Dispatch2D(g_LumaLR.GetWidth(), g_LumaLR.GetHeight(), 16, g_LumaLR.GetHeight());
 
-    const float rate = static_cast<float>(AdaptationRate);
-    const float frameAdaptedRate = (rate >= 1.0f)
+    const float deltaTime = std::clamp(Graphics::GetFrameTime(), 0.0f, 1.0f);
+    const float speedUp = std::max(static_cast<float>(AdaptationSpeedUp), 0.0f);
+    const float speedDown = std::max(static_cast<float>(AdaptationSpeedDown), 0.0f);
+    const float longTermSpeed = std::max(static_cast<float>(LongTermAdaptationSpeed), 0.0f);
+    const float adaptAlphaUp = 1.0f - std::exp(-deltaTime * speedUp);
+    const float adaptAlphaDown = 1.0f - std::exp(-deltaTime * speedDown);
+    const float longTermAlpha = 1.0f - std::exp(-deltaTime * longTermSpeed);
+    const float histogramRecenterAlpha = 1.0f - std::exp(-deltaTime * 0.25f);
+    const float lowPercent = std::clamp(static_cast<float>(HistogramLowPercent), 0.0f, 0.98f);
+    const float highPercent = std::clamp(static_cast<float>(HistogramHighPercent), lowPercent + 0.01f, 1.0f);
+
+    // Match ToneMapCS when HDRDebugMode == 1 (full-screen SDR preview on an HDR display).
+    const bool useSdrExposureCurve = !g_bEnableHDROutput || (static_cast<int>(HDRDebugMode) == 1);
+    const ToneMapConstants exposureToneMapConstants = useSdrExposureCurve
+        ? BuildToneMapConstants(false)
+        : toneMapConstants;
+    const float exposurePeakBrightnessRatio = useSdrExposureCurve
         ? 1.0f
-        : (1.0f - std::pow(1.0f - rate, 60.0f * Graphics::GetFrameTime()));
+        : GetToneMapPeakBrightnessRatio();
 
     __declspec(align(16)) struct
     {
         float TargetLuminance;
-        float AdaptationRate;
+        float AdaptAlphaUp;
+        float AdaptAlphaDown;
         float MinExposure;
+
         float MaxExposure;
-
         float ExposureCompensationEV;
-        uint32_t PixelCount;
+        float HistogramRecenterAlpha;
         float ToneMapPeakBrightnessRatio;
-        uint32_t ToneMapperMode;
 
+        uint32_t ToneMapperMode;
+        float HistogramLowPercent;
+        float HistogramHighPercent;
+        uint32_t EnableDualAdaptation;
+
+        float LongTermAlpha;
+        float DualAdaptDarkWindowEV;
+        float DualAdaptLightWindowEV;
         float GT7InputScale;
+
         float GT7OutputScale;
         float GT7PeakIntensity;
         float GT7MidPoint;
-
         float GT7LinearSection;
+
         float GT7ToeStrength;
         float GT7CurveKA;
         float GT7CurveKB;
-
         float GT7CurveKC;
-        float Pad[3];
     } constants =
     {
         TargetLuminance,
-        // Preserve the tuning value's 60 Hz response at any render frame rate.
-        frameAdaptedRate,
-        MinExposure, MaxExposure,
+        adaptAlphaUp,
+        adaptAlphaDown,
+        MinExposure,
 
+        MaxExposure,
         ExposureCompensationEV,
-        g_LumaLR.GetWidth() * g_LumaLR.GetHeight(),
-        GetToneMapPeakBrightnessRatio(),
-        toneMapConstants.ToneMapperMode,
+        histogramRecenterAlpha,
+        exposurePeakBrightnessRatio,
 
-        toneMapConstants.GT7InputScale,
-        toneMapConstants.GT7OutputScale,
-        toneMapConstants.GT7PeakIntensity,
-        toneMapConstants.GT7MidPoint,
+        exposureToneMapConstants.ToneMapperMode,
+        lowPercent,
+        highPercent,
+        EnableDualAdaptation ? 1u : 0u,
 
-        toneMapConstants.GT7LinearSection,
-        toneMapConstants.GT7ToeStrength,
-        toneMapConstants.GT7CurveKA,
-        toneMapConstants.GT7CurveKB,
+        longTermAlpha,
+        std::max(static_cast<float>(DualAdaptationDarkWindowEV), 0.0f),
+        std::max(static_cast<float>(DualAdaptationLightWindowEV), 0.0f),
+        exposureToneMapConstants.GT7InputScale,
 
-        toneMapConstants.GT7CurveKC,
-        { 0.0f, 0.0f, 0.0f }
+        exposureToneMapConstants.GT7OutputScale,
+        exposureToneMapConstants.GT7PeakIntensity,
+        exposureToneMapConstants.GT7MidPoint,
+        exposureToneMapConstants.GT7LinearSection,
+
+        exposureToneMapConstants.GT7ToeStrength,
+        exposureToneMapConstants.GT7CurveKA,
+        exposureToneMapConstants.GT7CurveKB,
+        exposureToneMapConstants.GT7CurveKC
     };
-    static_assert(sizeof(constants) == 80, "Exposure constants must match the shader cbuffer layout.");
+    static_assert(sizeof(constants) == 96, "Exposure constants must match the shader cbuffer layout.");
     Context.TransitionResource(g_Histogram, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_Exposure, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Context.SetDynamicDescriptor(1, 0, g_Exposure.GetUAV());
@@ -624,12 +711,13 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
     Context.TransitionResource(s_ExposureTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     const ToneMapConstants toneMapConstants = BuildToneMapConstants(g_bEnableHDROutput);
+    const EffectiveBloomParams bloomParams = ComputeEffectiveBloomParams(true);
 
     Context.SetPipelineState(g_bEnableHDROutput ? ToneMapHDRCS : ToneMapCS);
 
     // Set constants
     Context.SetConstants(0, 1.0f / frameColor.GetWidth(), 1.0f / frameColor.GetHeight(),
-        (float)BloomStrength);
+        bloomParams.Strength);
     Context.SetConstant(0, 3, GetToneMapPeakBrightnessRatio());
     Context.SetConstant(0, 4, (float)g_MaxDisplayLuminance);
     Context.SetDynamicConstantBufferView(3, sizeof(toneMapConstants), &toneMapConstants);

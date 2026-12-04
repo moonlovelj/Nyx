@@ -212,13 +212,15 @@ void computeMain(
                 float3 baseColor = gBufferB[DTid].xyz;
                 float3 metallicRoughnessOcclusion = gBufferC[DTid].xyz;
                 float ssao = GetSSAOSRV()[DTid];
+                float bakedAO = saturate(metallicRoughnessOcclusion.z);
+                float indirectAO = min(ssao, bakedAO);
 
                 SurfaceProperties Surface;
                 Surface.N = normal;
                 Surface.V = normalize(ViewerPos - posW);
                 Surface.NdotV = saturate(dot(Surface.N, Surface.V));
-                Surface.c_diff = baseColor.rgb * (1 - metallicRoughnessOcclusion.x) * metallicRoughnessOcclusion.z;
-                Surface.c_spec = lerp(kDielectricSpecular, baseColor.rgb, metallicRoughnessOcclusion.x) * metallicRoughnessOcclusion.z;
+                Surface.c_diff = baseColor.rgb * (1 - metallicRoughnessOcclusion.x);
+                Surface.c_spec = lerp(kDielectricSpecular, baseColor.rgb, metallicRoughnessOcclusion.x);
                 const float roughness = clamp(metallicRoughnessOcclusion.y, 0.04f, 1.0f);
                 Surface.roughness = roughness;
                 Surface.alpha = roughness * roughness;
@@ -242,9 +244,9 @@ void computeMain(
 
                 ShadeLights(colorAccum.rgb, Surface, DTid, posW);
 
-                // Add IBL and modulate by runtime SSAO.
-                colorAccum.rgb += EvaluateIBLDiffuse(Surface) * ssao * g_DeferredLighting.IBLIntensity;
-                colorAccum.rgb += EvaluateIBLSpecular(Surface) * ssao * g_DeferredLighting.IBLIntensity;
+                // Apply baked AO and runtime SSAO strictly to indirect IBL lighting.
+                colorAccum.rgb += EvaluateIBLDiffuse(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
+                colorAccum.rgb += EvaluateIBLSpecular(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
 
                 sceneColor[DTid] = colorAccum;
             }

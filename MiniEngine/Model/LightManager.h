@@ -22,6 +22,7 @@ class ColorBuffer;
 class ShadowBuffer;
 class GraphicsContext;
 class IntVar;
+class NumVar;
 class ModelInstance;
 namespace Math
 {
@@ -38,6 +39,7 @@ namespace Renderer
 namespace Lighting
 {
     extern IntVar LightGridDim;
+    extern NumVar IBLIntensity;
 
     enum { MaxLights = 128 };
 

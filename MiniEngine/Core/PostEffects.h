@@ -33,20 +33,31 @@ namespace PostEffects
     extern NumVar ExposureCompensationEV; // Exposure offset in stops for auto and manual modes
     extern BoolVar EnableAdaptation;	// Automatically adjust brightness based on perceived luminance
 
-    // Adapation parameters
+    // Adaptation parameters
     extern ExpVar MinExposure;
     extern ExpVar MaxExposure;
-    extern NumVar TargetLuminance;    // Target display-linear gray after tone mapping
-    extern NumVar AdaptationRate;
+    extern NumVar TargetLuminance;            // Target display-linear gray after tone mapping
+    extern NumVar AdaptationSpeedUp;          // Bright adaptation speed (1/s) in EV space
+    extern NumVar AdaptationSpeedDown;        // Dark adaptation speed (1/s) in EV space
+    extern NumVar HistogramLowPercent;        // Lower percentile trimmed from histogram [0, 1]
+    extern NumVar HistogramHighPercent;       // Upper percentile trimmed from histogram [0, 1]
+    extern BoolVar EnableDualAdaptation;      // GT7 dual-stage short/long-term eye adaptation
+    extern NumVar LongTermAdaptationSpeed;    // Long-term adaptation speed (1/s)
+    extern NumVar DualAdaptationDarkWindowEV; // Max +EV boost above long-term in dark scenes
+    extern NumVar DualAdaptationLightWindowEV;// Max -EV drop below long-term in bright scenes
 
     // Bloom parameters
     extern BoolVar BloomEnable;
     extern NumVar BloomThreshold;
+    extern NumVar BloomSoftKnee;
     extern NumVar BloomStrength;
+    extern NumVar BloomUpsampleFactor;
+    extern NumVar BloomHdrAttenuation;
 
     void Initialize( void );
     void Shutdown( void );
     void Render(ColorBuffer& frameColor);
+    void ResetExposureAdaptation();
     bool IsFrameColorRec2020();
 
     // Snapshot Exposure[0] before reconstruction. Tone mapping reads this same texture.
