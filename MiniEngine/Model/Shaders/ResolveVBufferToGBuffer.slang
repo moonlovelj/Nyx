@@ -102,35 +102,44 @@ float3 ComputeNormal(
 {
     float normalTextureScale = materialConstant.normalTextureScale;
 
-    float3 normal = normalize(vsOutput.normal);
-    if (!isFrontFacing && ((psoFlags & PSO_TWO_SIDED) != 0))
+    float normalLenSq = dot(vsOutput.normal, vsOutput.normal);
+    float3 N = (normalLenSq > 1e-12f) ? (vsOutput.normal * rsqrt(normalLenSq)) : float3(0.0f, 1.0f, 0.0f);
+    bool flipBackface = !isFrontFacing && ((psoFlags & PSO_TWO_SIDED) != 0u);
+
+    if ((psoFlags & PSO_HAS_TANGENT) == 0u)
     {
-        normal = -normal;
+        return flipBackface ? -N : N;
     }
 
-    if ((psoFlags & PSO_HAS_TANGENT) == 0)
+    // Construct an orthonormal tangent frame using the unflipped normal,
+    // and guard against degenerate / collinear tangents to prevent NaNs.
+    float3 T = vsOutput.tangent.xyz - N * dot(N, vsOutput.tangent.xyz);
+    float tangentLenSq = dot(T, T);
+    if (tangentLenSq <= 1e-10f)
     {
-        return normal;
+        return flipBackface ? -N : N;
     }
-
-    // Construct tangent frame
-    float3 tangent = normalize(vsOutput.tangent.xyz);
-    float3 bitangent = normalize(cross(normal, tangent)) * vsOutput.tangent.w;
-    float3x3 tangentFrame = float3x3(tangent, bitangent, normal);
+    T *= rsqrt(tangentLenSq);
+    float3 B = cross(N, T) * vsOutput.tangent.w;
 
     // Read normal map and convert to SNORM (TODO:  convert all normal maps to R8G8B8A8_SNORM?)
-    normal = SampleTextureWithDerivs(
+    float3 tsNormal = SampleTextureWithDerivs(
         vsOutput,
         materialConstant,
         MATERIAL_TEXTURE_USAGE_NORMAL,
         psoFlags,
-        float4(0.5f, 0.5f, 1.0f, 1.0f)).rgb * 2.0 - 1.0;
+        float4(0.5f, 0.5f, 1.0f, 1.0f)).rgb * 2.0f - 1.0f;
 
-    // glTF spec says to normalize N before and after scaling, but that's excessive
-    normal = normalize(normal * float3(normalTextureScale, normalTextureScale, 1));
+    tsNormal *= float3(normalTextureScale, normalTextureScale, 1.0f);
+    float tsNormalLenSq = dot(tsNormal, tsNormal);
+    if (tsNormalLenSq <= 1e-12f)
+    {
+        return flipBackface ? -N : N;
+    }
+    tsNormal *= rsqrt(tsNormalLenSq);
 
-    // Multiply by transpose (reverse order)
-    return mul(normal, tangentFrame);
+    float3 worldNormal = normalize(tsNormal.x * T + tsNormal.y * B + tsNormal.z * N);
+    return flipBackface ? -worldNormal : worldNormal;
 }
 
 struct MaterialProperties
@@ -417,8 +426,13 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
             };
             Derivs derivs1 = InterpolateWithDerivs(uvs1, barycentris);
 
+            float3x3 worldRotationScale = (float3x3) meshInstance.WorldMatrix;
+            float detWorld = determinant(worldRotationScale);
+            bool isWorldFlipped = detWorld < 0.0f;
+            float tangentHandedness = (tangent.w < 0.0f ? -1.0f : 1.0f) * (isWorldFlipped ? -1.0f : 1.0f);
+
             vsOutput.normal = mul(WorldIT, normal).xyz;
-            vsOutput.tangent = float4(mul(WorldIT, tangent.xyz).xyz, tangent.w);
+            vsOutput.tangent = float4(mul(worldRotationScale, tangent.xyz), tangentHandedness);
             vsOutput.uv0 = derivs0.uv;
             vsOutput.uv0_dx = derivs0.uv_dx;
             vsOutput.uv0_dy = derivs0.uv_dy;
@@ -426,9 +440,6 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
             vsOutput.uv1_dx = derivs1.uv_dx;
             vsOutput.uv1_dy = derivs1.uv_dy;
 
-            float3x3 worldRotationScale = (float3x3) meshInstance.WorldMatrix;
-            float detWorld = determinant(worldRotationScale);
-            bool isWorldFlipped = detWorld < 0.0;
             bool logicalFrontFacing = IsFrontFacing(clipPos[0], clipPos[1], clipPos[2]) ^ isWorldFlipped;
             MaterialProperties MatProps = GetMaterialProperties(vsOutput, meshletHeader, logicalFrontFacing);
             if (isWorldFlipped)
