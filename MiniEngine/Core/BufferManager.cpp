@@ -132,7 +132,7 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
         if (g_IBLDiffuseLDMap.GetResource() == nullptr)
             g_IBLDiffuseLDMap.CreateCube( L"IBLDiffuseLDMap", IBL::g_IBLDiffuseLDMapSize, IBL::g_IBLDiffuseLDMapSize, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
         if (g_IBLSpecularLDMap.GetResource() == nullptr)
-            g_IBLSpecularLDMap.CreateCube(L"IBLSpecularLDMap", IBL::g_IBLSpecularLDMapSize, IBL::g_IBLSpecularLDMapSize, 0, DXGI_FORMAT_R16G16B16A16_FLOAT, esram);
+            g_IBLSpecularLDMap.CreateCube(L"IBLSpecularLDMap", IBL::g_IBLSpecularLDMapSize, IBL::g_IBLSpecularLDMapSize, IBL::g_IBLSpecularLDMapMipCount, DXGI_FORMAT_R16G16B16A16_FLOAT, esram);
         if (g_IBLLut.GetResource() == nullptr)
             g_IBLLut.Create(L"IBL Lut", IBL::g_IBLLutSize, IBL::g_IBLLutSize, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
         g_ReconstructionVelocity.Create(L"Reconstruction Velocity", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16_FLOAT);

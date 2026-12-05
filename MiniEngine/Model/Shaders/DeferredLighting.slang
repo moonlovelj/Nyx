@@ -226,21 +226,24 @@ void computeMain(
                 Surface.alpha = roughness * roughness;
                 Surface.alphaSqr = Surface.alpha * Surface.alpha;
 
-                float sunShadow = 1.0f;
-                if (g_DeferredLighting.EnableSunVsmSampling != 0u &&
-                    g_DeferredLighting.VsmClipmapId != VSM_INVALID_VIEW_ID)
+                if (any(SunIntensity > 0.0f))
                 {
-                    sunShadow = SampleDirectionalVsmShadow(
-                        posW,
-                        geometricNormal,
-                        ViewerPos,
-                        DTid,
-                        g_DeferredLighting.VsmClipmapId,
-                        screenRayTraceContext);
-                }
+                    float sunShadow = 1.0f;
+                    if (g_DeferredLighting.EnableSunVsmSampling != 0u &&
+                        g_DeferredLighting.VsmClipmapId != VSM_INVALID_VIEW_ID)
+                    {
+                        sunShadow = SampleDirectionalVsmShadow(
+                            posW,
+                            geometricNormal,
+                            ViewerPos,
+                            DTid,
+                            g_DeferredLighting.VsmClipmapId,
+                            screenRayTraceContext);
+                    }
 
-                // TODO: specular aliasing, especially when roughness is near 0
-                colorAccum.rgb += ShadeDirectionalLight(Surface, SunDirection, sunShadow * SunIntensity);
+                    // TODO: specular aliasing, especially when roughness is near 0
+                    colorAccum.rgb += ShadeDirectionalLight(Surface, SunDirection, sunShadow * SunIntensity);
+                }
 
                 ShadeLights(colorAccum.rgb, Surface, DTid, posW);
 

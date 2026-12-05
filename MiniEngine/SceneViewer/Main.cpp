@@ -145,6 +145,7 @@ int wmain(int /*argc*/, wchar_t** /*argv*/)
     return GameCore::RunApplication(SceneViewer(), L"SceneViewer", GetModuleHandle(nullptr), SW_SHOWDEFAULT);
 }
 
+BoolVar g_EnableSunLight("Viewer/Lighting/Enable Sun Light", true);
 ExpVar g_SunLightIntensity("Viewer/Lighting/Sun Light Intensity", 12.0f, -5.0f, 20.0f, 0.1f); // unit: lx
 NumVar g_SunColorTemperatureK("Viewer/Lighting/Sun Color Temperature (K)", 5600.0f, 2000.0f, 12000.0f, 100.0f);
 NumVar g_SunOrientation("Viewer/Lighting/Sun Orientation", -0.5f, -100.0f, 100.0f, 0.1f );
@@ -672,8 +673,9 @@ void SceneViewer::RenderScene( void )
         uint32_t tileCountX = Math::DivideByMultiple(g_SceneColorBuffer.GetWidth(), Lighting::LightGridDim);
         uint32_t tileCountY = Math::DivideByMultiple(g_SceneColorBuffer.GetHeight(), Lighting::LightGridDim);
 
+        const bool enableSunLight = g_EnableSunLight;
         Renderer::FrameConstants frameConstants;
-        frameConstants.EnableSunVsmSampling = g_EnableSunVsmSampling ? 1u : 0u;
+        frameConstants.EnableSunVsmSampling = (enableSunLight && g_EnableSunVsmSampling) ? 1u : 0u;
         TextureStreaming::UpdateSceneStreaming(gfxContext);
         Renderer::VirtualShadowMap::BeginFrame();
 
@@ -711,7 +713,9 @@ void SceneViewer::RenderScene( void )
             g_InvalidateSunVsmCache = false;
         }
         frameConstants.SunDirection = SunDirection;
-        frameConstants.SunIntensity = ColorTemperatureToLinearRec709(g_SunColorTemperatureK) * Scalar(g_SunLightIntensity);
+        frameConstants.SunIntensity = enableSunLight
+            ? ColorTemperatureToLinearRec709(g_SunColorTemperatureK) * Scalar(g_SunLightIntensity)
+            : Vector3(kZero);
         frameConstants.InvTileDim = Vector4(
             1.0f / Lighting::LightGridDim,
             1.0f / Lighting::LightGridDim,
@@ -727,7 +731,7 @@ void SceneViewer::RenderScene( void )
         frameConstants.FirstLightIndex[3] = 0;
         frameConstants.FrameIndexMod2 = TemporalEffects::GetFrameIndexMod2();
         frameConstants.IBLLutTextureSize = IBL::g_IBLLutSize;
-        frameConstants.IBLSpecularLDMapMipCount = Math::Log2(IBL::g_IBLSpecularLDMapSize) + 1;
+        frameConstants.IBLSpecularLDMapMipCount = IBL::g_IBLSpecularLDMapMipCount;
         frameConstants.BindlessResourcesBaseIndex = Renderer::GetBindlessResourcesBaseOffset();
 
         // Begin rendering depth

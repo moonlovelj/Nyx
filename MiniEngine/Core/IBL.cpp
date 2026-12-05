@@ -11,6 +11,10 @@ namespace IBL
     const uint32_t g_IBLCubeMapSize = 1024;
     const uint32_t g_IBLDiffuseLDMapSize = 128;
     const uint32_t g_IBLSpecularLDMapSize = 512;
+    // Stop specular prefilter mip chain at 8x8 (512 -> 256 -> 128 -> 64 -> 32 -> 16 -> 8)
+    // to avoid severe cubemap corner distortion on 4x4/2x2/1x1 faces.
+    const uint32_t g_IBLSpecularLDMapMinFaceSize = 8;
+    const uint32_t g_IBLSpecularLDMapMipCount = Math::Log2(g_IBLSpecularLDMapSize) - Math::Log2(g_IBLSpecularLDMapMinFaceSize) + 1;
     const uint32_t g_IBLLutSize = 1024;
 
     ComputePSO m_IBLGenerateCubeMapPSO(L"IBL Generate Cube Map CS");
@@ -130,15 +134,11 @@ void IBL::Precompute(GraphicsContext& gfxContext)
 
         Context.TransitionResource(Graphics::g_IBLSpecularLDMap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        const uint32_t SpecularLDMapMipLevel = Math::Log2(g_IBLSpecularLDMapSize) + 1;
-        uint32_t BaseDivisor = 1;
-        for (uint32_t i = 0; i < SpecularLDMapMipLevel; ++i)
+        const uint32_t SpecularLDMapMipCount = g_IBLSpecularLDMapMipCount;
+        for (uint32_t i = 0; i < SpecularLDMapMipCount; ++i)
         {
-            uint32_t SpecularLDMapMipSize = g_IBLSpecularLDMapSize / BaseDivisor;
-            float Roughness = (float)i / (SpecularLDMapMipLevel - 1);
-            Roughness *= Roughness;
-            //Context.SetConstants(0, HDRITextureSize, HDRIMipCount, SpecularLDMapMipSize, Roughness);
-            Context.SetConstants(0, HDRITextureSize, HDRIMipCount, SpecularLDMapMipLevel, i);
+            const uint32_t SpecularLDMapMipSize = g_IBLSpecularLDMapSize >> i;
+            Context.SetConstants(0, HDRITextureSize, HDRIMipCount, SpecularLDMapMipCount, i);
             Context.SetDynamicDescriptor(1, 0, Graphics::g_IBLCubeMap.GetSRV());
             Context.SetDynamicDescriptor(2, 0, Graphics::g_IBLSpecularLDMap.GetUAV(i));
 
@@ -146,8 +146,6 @@ void IBL::Precompute(GraphicsContext& gfxContext)
             uint32_t groupCountY = Math::DivideByMultiple(SpecularLDMapMipSize, 8);
 
             Context.Dispatch(groupCountX, groupCountY, 6);
-
-            BaseDivisor *= 2;
         }
     }
 

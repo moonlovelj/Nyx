@@ -60,15 +60,19 @@ float3 GetOffSpecularPeakReflectionDir(float3 Normal, float3 ReflectionVector, f
 
 float ComputeIBLMipFromRoughness(float Roughness, float CubemapMaxMip)
 {
-    // Heuristic that maps roughness to mip level
-    float LevelFrom1x1 = 1.0f - 1.2f * log2(max(Roughness, 0.001));
-    return CubemapMaxMip - 1 - LevelFrom1x1;
+    // Resolution-independent quadratic mapping across [0, CubemapMaxMip]:
+    // Mip(0) = 0 (mirror copy), Mip(1) = CubemapMaxMip (coarsest valid mip, e.g. 8x8),
+    // giving fine granularity for glossy surfaces while keeping high resolution and
+    // smooth transitions across medium/high roughness [0.3..1.0].
+    float r = saturate(Roughness);
+    return CubemapMaxMip * r * (1.5f - 0.5f * r);
 }
 
 float ComputeIBLRoughnessFromMip(float Mip, float CubemapMaxMip)
 {
-    float LevelFrom1x1 = CubemapMaxMip - 1 - Mip;
-    return exp2((1.0f - LevelFrom1x1) / 1.2f);
+    // Exact analytical inverse of ComputeIBLMipFromRoughness.
+    float t = saturate(Mip / max(CubemapMaxMip, 1.0f));
+    return 1.5f - sqrt(max(2.25f - 2.0f * t, 0.0f));
 }
 
 #endif

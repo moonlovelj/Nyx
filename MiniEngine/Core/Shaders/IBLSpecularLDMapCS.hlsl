@@ -96,7 +96,11 @@ void main(
     uint GI : SV_GroupIndex)
 {
     uint2 Pixel = Gid.xy * uint2(8, 8) + GTid;
-    uint SpecularLDMapSize = 1u << (SpecularLDNumMips - SpecularLDMipLevel - 1u);
+    uint mipWidth = 0;
+    uint mipHeight = 0;
+    uint mipElements = 0;
+    IBLSpecularLDMap.GetDimensions(mipWidth, mipHeight, mipElements);
+    uint SpecularLDMapSize = mipWidth;
     if (Pixel.x < SpecularLDMapSize && Pixel.y < SpecularLDMapSize)
     {
         float3 N = ConvertCubePixelToDir(Pixel.x, Pixel.y, Gid.z, SpecularLDMapSize);
