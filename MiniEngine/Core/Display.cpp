@@ -306,7 +306,7 @@ void Display::ApplyFrameResolution(PixelSize outputSize, PixelSize reconstructio
         g_ReconstructionOutput.Destroy();
 
     const PixelSize postSize = reconstruct ? outputSize : renderSize;
-    if (!g_LumaBuffer.GetResource() || postSize != PixelSize{g_LumaBuffer.GetWidth(), g_LumaBuffer.GetHeight()})
+    if (!g_PostEffectsBuffer.GetResource() || postSize != PixelSize{g_PostEffectsBuffer.GetWidth(), g_PostEffectsBuffer.GetHeight()})
         CreatePostEffectsBuffers(postSize.width, postSize.height);
 
     if (!g_HorizontalBuffer.GetResource() || g_HorizontalBuffer.GetWidth() != outputSize.width ||

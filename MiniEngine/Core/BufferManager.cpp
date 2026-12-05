@@ -222,7 +222,6 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 void Graphics::CreatePostEffectsBuffers(uint32_t bufferWidth, uint32_t bufferHeight)
 {
     g_PostEffectsBuffer.Create( L"Post Effects Buffer", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_UINT );
-    g_LumaBuffer.Create( L"Luminance", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8_UNORM );
     g_Histogram.Create( L"Histogram", 256, 4 );
 
     // Divisible by 128 so that after dividing by 16, we still have multiples of 8x8 tiles.  The bloom

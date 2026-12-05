@@ -26,7 +26,6 @@ RWTexture2D<float3> ColorRW : register( u0 );
 RWTexture2D<uint> DstColor : register( u0 );
 Texture2D<float3> SrcColor : register( t2 );
 #endif
-RWTexture2D<float> OutLuma : register( u1 );
 SamplerState LinearSampler : register( s0 );
 
 cbuffer CB0 : register(b0)
@@ -88,7 +87,6 @@ void main( uint3 DTid : SV_DispatchThreadID )
     hdrColor *= Exposure[uint2(0, 0)];
 
     float3 mappedColor;
-    float outLuma;
 
 #if ENABLE_HDR_DISPLAY_MAPPING
     bool useSdrCurve = (g_HdrDebugMode == 1) || (g_HdrDebugMode == 2 && TexCoord.x >= g_SplitScreenX);
@@ -171,21 +169,17 @@ void main( uint3 DTid : SV_DispatchThreadID )
             ? GT7GamutMapRec2020ToRec709(mapped2020)
             : saturate(REC2020toREC709(mapped2020));
 #endif
-        outLuma = ucsLumaNorm;
     }
     else
     {
         if (useSdrCurve)
         {
             mappedColor = PBRNeutralToneMapping(hdrColor);
-            outLuma = RGBToLogLuminance(mappedColor);
         }
         else
         {
             // Preserve highlight headroom above paper white. Display encoding happens at present.
             mappedColor = PBRNeutralToneMapping(hdrColor, ToneMapPeakBrightnessRatio);
-            // The luminance buffer is UNORM; normalize HDR highlights to avoid clipping it.
-            outLuma = RGBToLogLuminance(mappedColor / ToneMapPeakBrightnessRatio);
         }
     }
 
@@ -194,5 +188,4 @@ void main( uint3 DTid : SV_DispatchThreadID )
 #else
     DstColor[DTid.xy] = Pack_R11G11B10_FLOAT(mappedColor);
 #endif
-    OutLuma[DTid.xy] = outLuma;
 }

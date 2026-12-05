@@ -707,7 +707,6 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
     else
         Context.TransitionResource(g_PostEffectsBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    Context.TransitionResource(g_LumaBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Context.TransitionResource(s_ExposureTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     const ToneMapConstants toneMapConstants = BuildToneMapConstants(g_bEnableHDROutput);
@@ -722,7 +721,6 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
     Context.SetConstant(0, 4, (float)g_MaxDisplayLuminance);
     Context.SetDynamicConstantBufferView(3, sizeof(toneMapConstants), &toneMapConstants);
 
-    // Separate out SDR result from its perceived luminance
     if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
         Context.SetDynamicDescriptor(1, 0, frameColor.GetUAV());
     else
@@ -730,7 +728,6 @@ void PostEffects::ProcessHDR( ComputeContext& Context, ColorBuffer& frameColor )
         Context.SetDynamicDescriptor(1, 0, g_PostEffectsBuffer.GetUAV());
         Context.SetDynamicDescriptor(2, 2, frameColor.GetSRV());
     }
-    Context.SetDynamicDescriptor(1, 1, g_LumaBuffer.GetUAV());
 
     // Read in original HDR value and blurred bloom buffer
     Context.SetDynamicDescriptor(2, 0, s_ExposureTexture.GetSRV());
@@ -762,13 +759,11 @@ void PostEffects::ProcessLDR(CommandContext& BaseContext, ColorBuffer& frameColo
             Context.TransitionResource(g_PostEffectsBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         Context.TransitionResource(g_aBloomUAV1[1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Context.TransitionResource(g_LumaBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         // Set constants
         Context.SetConstants(0, 1.0f / frameColor.GetWidth(), 1.0f / frameColor.GetHeight(),
             (float)BloomStrength);
 
-        // Separate out SDR result from its perceived luminance
         if (g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT)
             Context.SetDynamicDescriptor(1, 0, frameColor.GetUAV());
         else
@@ -776,15 +771,12 @@ void PostEffects::ProcessLDR(CommandContext& BaseContext, ColorBuffer& frameColo
             Context.SetDynamicDescriptor(1, 0, g_PostEffectsBuffer.GetUAV());
             Context.SetDynamicDescriptor(2, 2, frameColor.GetSRV());
         }
-        Context.SetDynamicDescriptor(1, 1, g_LumaBuffer.GetUAV());
 
         // Read in original SDR value and blurred bloom buffer
         Context.SetDynamicDescriptor(2, 0, bGenerateBloom ? g_aBloomUAV1[1].GetSRV() : GetDefaultTexture(kBlackOpaque2D));
 
         Context.SetPipelineState(ApplyBloomCS);
         Context.Dispatch2D(frameColor.GetWidth(), frameColor.GetHeight());
-
-        Context.TransitionResource(g_LumaBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
     s_FrameColorIsRec2020 = false;
@@ -804,7 +796,7 @@ void PostEffects::CopyBackPostBuffer( ComputeContext& Context, ColorBuffer& fram
 
 void PostEffects::Render(ColorBuffer& frameColor)
 {
-    ASSERT(frameColor.GetWidth() == g_LumaBuffer.GetWidth() && frameColor.GetHeight() == g_LumaBuffer.GetHeight());
+    ASSERT(frameColor.GetWidth() == g_PostEffectsBuffer.GetWidth() && frameColor.GetHeight() == g_PostEffectsBuffer.GetHeight());
     ComputeContext& Context = ComputeContext::Begin(L"Post Effects");
     PrepareExposure(Context);
 
