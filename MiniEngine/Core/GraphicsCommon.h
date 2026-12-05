@@ -89,6 +89,7 @@ namespace Graphics
     extern ComputePSO g_GenerateMipsGammaPSO[4];
 	extern ComputePSO g_GenerateMipsArrayLinearPSO[4];
 	extern ComputePSO g_GenerateMipsArrayGammaPSO[4];
+    extern ComputePSO g_GenerateMipsCubeLinearPSO;
 	extern ComputePSO g_GenerateHZBPSO;
     extern ComputePSO g_BufferClearPSO;
 

@@ -36,11 +36,11 @@ float Specular_D_GGX(float AlphaSqr, float NdotH)
 
 float G_SmithGGXCorrelated(float AlphaSqr, float NdotV, float NdotL)
 {
-    float NdotL2 = NdotL * NdotL;
-    float NdotV2 = NdotV * NdotV;
-    float Lambda_L = (-1 + sqrt(AlphaSqr * (1 - NdotL2) / NdotL2 + 1)) * 0.5f;
-    float Lambda_V = (-1 + sqrt(AlphaSqr * (1 - NdotV2) / NdotV2 + 1)) * 0.5f;
-    return  1.0 / (1.0 + Lambda_V + Lambda_L);
+    // Algebraically simplified from 1 / (1 + Lambda_V + Lambda_L) to eliminate
+    // 1 / NdotL^2 and 1 / NdotV^2 divisions (no Inf/NaN at grazing angles or Roughness=0).
+    float GGXV = NdotL * sqrt(NdotV * NdotV * (1.0f - AlphaSqr) + AlphaSqr);
+    float GGXL = NdotV * sqrt(NdotL * NdotL * (1.0f - AlphaSqr) + AlphaSqr);
+    return (2.0f * NdotV * NdotL) / max(FLT_MIN, GGXV + GGXL);
 }
 
 float V_SmithGGXCorrelated(float AlphaSqr, float NdotV, float NdotL)

@@ -43,13 +43,17 @@ float3 ConvertCubePixelToDir(uint X, uint Y, uint Face, uint TextureSize)
     return Dir;
 }
 
-float ComputeMipLevel(float SampleCount, float PDF, float TextureSize)
+float ComputeMipLevel(float SampleCount, float PDF, float TextureSize, float3 Dir)
 {
-    //float omegaS = 1.0 / (SampleCount * PDF);
-    //float omegaP = 4.0 * PI / (6.0 * TextureSize * TextureSize);
-    //float mipLevel = 0.5 * log2(omegaS / omegaP);
-    float mipLevel = 0.5 * log2((6.0 * TextureSize * TextureSize) / (SampleCount * PDF * 4.0 * PI));
-    return mipLevel;
+    // Exact differential solid angle of a cubemap texel in direction Dir:
+    //   dOmega = (du * dv) / (1 + u^2 + v^2)^(3/2) = (4 / N^2) * max(|Lx|, |Ly|, |Lz|)^3
+    // Replaces the uniform-average approximation 4*PI / (6*N^2) which over-blurs face
+    // centers (~+0.47 mip) and under-filters cube corners (~-0.72 mip).
+    float3 absDir = abs(normalize(Dir));
+    float maxAxis = max(absDir.x, max(absDir.y, absDir.z));
+    float omegaP = (4.0f * maxAxis * maxAxis * maxAxis) / (TextureSize * TextureSize);
+    float denom = max(SampleCount * PDF * omegaP, FLT_MIN);
+    return 0.5f * log2(1.0f / denom);
 }
 
 float3 GetOffSpecularPeakReflectionDir(float3 Normal, float3 ReflectionVector, float Roughness)

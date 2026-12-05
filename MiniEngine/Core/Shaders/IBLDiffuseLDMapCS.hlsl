@@ -35,7 +35,7 @@ float4 IntegrateDiffuseCube(float3 N)
         ImportanceSampleCosDir(eta, N, L, NdotL, pdf);
         if (NdotL > 0)
         {
-            float mipLevel = clamp(ComputeMipLevel(kSampleCount, pdf, HDRITextureSize) + 2, 0, HDRIMipCount - 1);            
+            float mipLevel = clamp(ComputeMipLevel(kSampleCount, pdf, HDRITextureSize, L) + 1.0f, 0, HDRIMipCount - 1);            
 	        accBrdf += IBLHDRITexture.SampleLevel(cubeMapSampler, L, mipLevel).rgb;
         }
             

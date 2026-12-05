@@ -429,6 +429,39 @@ void CommandContext::TransitionResource(GpuResource& Resource, D3D12_RESOURCE_ST
         FlushResourceBarriers();
 }
 
+void CommandContext::TransitionSubresource(GpuResource& Resource, uint32_t Subresource,
+    D3D12_RESOURCE_STATES OldState, D3D12_RESOURCE_STATES NewState, bool FlushImmediate)
+{
+    if (m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    {
+        ASSERT((OldState & VALID_COMPUTE_QUEUE_RESOURCE_STATES) == OldState);
+        ASSERT((NewState & VALID_COMPUTE_QUEUE_RESOURCE_STATES) == NewState);
+    }
+
+    if (OldState != NewState)
+    {
+        if (m_NumBarriersToFlush >= 16)
+            FlushResourceBarriers();
+
+        D3D12_RESOURCE_BARRIER& BarrierDesc = m_ResourceBarrierBuffer[m_NumBarriersToFlush++];
+        BarrierDesc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        BarrierDesc.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        BarrierDesc.Transition.pResource = Resource.GetResource();
+        BarrierDesc.Transition.Subresource = Subresource;
+        BarrierDesc.Transition.StateBefore = OldState;
+        BarrierDesc.Transition.StateAfter = NewState;
+    }
+
+    if (FlushImmediate || m_NumBarriersToFlush == 16)
+        FlushResourceBarriers();
+}
+
+void CommandContext::SetTrackedResourceState(GpuResource& Resource, D3D12_RESOURCE_STATES State)
+{
+    Resource.m_UsageState = State;
+    Resource.m_TransitioningState = (D3D12_RESOURCE_STATES)-1;
+}
+
 void CommandContext::BeginResourceTransition(GpuResource& Resource, D3D12_RESOURCE_STATES NewState, bool FlushImmediate)
 {
     // If it's already transitioning, finish that transition

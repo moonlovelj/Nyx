@@ -23,13 +23,16 @@ class ColorBuffer : public PixelBuffer
 {
 public:
     ColorBuffer( Color ClearColor = Color(0.0f, 0.0f, 0.0f, 0.0f)  )
-        : m_ClearColor(ClearColor), m_NumMipMaps(0), m_FragmentCount(1), m_SampleCount(1)
+        : m_ClearColor(ClearColor), m_NumMipMaps(0), m_FragmentCount(1), m_SampleCount(1), m_IsCubeMap(false)
     {
         m_RTVHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
         m_SRVHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
         m_ArraySRVHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
         for (int i = 0; i < _countof(m_UAVHandle); ++i)
+        {
             m_UAVHandle[i].ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+            m_MipSRVHandle[i].ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+        }
     }
 
     // Create a color buffer from a swap chain buffer.  Unordered access is restricted.
@@ -115,7 +118,9 @@ protected:
 	D3D12_CPU_DESCRIPTOR_HANDLE m_ArraySRVHandle;
     D3D12_CPU_DESCRIPTOR_HANDLE m_RTVHandle;
     D3D12_CPU_DESCRIPTOR_HANDLE m_UAVHandle[13];
+    D3D12_CPU_DESCRIPTOR_HANDLE m_MipSRVHandle[13];
     uint32_t m_NumMipMaps; // number of texture sublevels
     uint32_t m_FragmentCount;
     uint32_t m_SampleCount;
+    bool m_IsCubeMap;
 };

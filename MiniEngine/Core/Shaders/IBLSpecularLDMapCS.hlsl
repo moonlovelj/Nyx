@@ -45,7 +45,7 @@ float4 IntegrateCubeLDOnly(in float3 V, in float3 N, in float Roughness)
             ImportanceSampleCosDir(eta, N, L, NdotL, PDF);
             if (NdotL > 0)
             {
-                float mipLevel = clamp(ComputeMipLevel(kSampleCount, PDF, HDRITextureSize) + 1, 0, HDRIMipCount - 1);
+                float mipLevel = clamp(ComputeMipLevel(kSampleCount, PDF, HDRITextureSize, L) + 1, 0, HDRIMipCount - 1);
                 AccBrdf += IBLHDRITexture.SampleLevel(CubeMapSampler, L, mipLevel).rgb;
                 AccBrdfWeight += 1.0f;
             }
@@ -72,7 +72,7 @@ float4 IntegrateCubeLDOnly(in float3 V, in float3 N, in float Roughness)
                 // PDF = Specular_D_GGX(NdotH, roughness * roughness * roughness * roughness) * NdotH / (4 * LdotH)
                 // but since V = N => VoH == NoH
                 float PDF = Specular_D_GGX(Pow4(Roughness), NdotH) * 0.25f;
-                float mipLevel = clamp(ComputeMipLevel(kSampleCount, PDF, HDRITextureSize) + 1, 0, HDRIMipCount - 1);
+                float mipLevel = clamp(ComputeMipLevel(kSampleCount, PDF, HDRITextureSize, L) + 1, 0, HDRIMipCount - 1);
                 float4 Li = IBLHDRITexture.SampleLevel(CubeMapSampler, L, mipLevel);
                 AccBrdf += Li.rgb * NdotL;
                 AccBrdfWeight += NdotL;

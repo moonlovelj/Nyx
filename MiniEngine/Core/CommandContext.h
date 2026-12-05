@@ -145,6 +145,9 @@ public:
     void FillBuffer( GpuResource& Dest, size_t DestOffset, DWParam Value, size_t NumBytes );
 
     void TransitionResource(GpuResource& Resource, D3D12_RESOURCE_STATES NewState, bool FlushImmediate = false);
+    void TransitionSubresource(GpuResource& Resource, uint32_t Subresource,
+        D3D12_RESOURCE_STATES OldState, D3D12_RESOURCE_STATES NewState, bool FlushImmediate = false);
+    void SetTrackedResourceState(GpuResource& Resource, D3D12_RESOURCE_STATES State);
     void BeginResourceTransition(GpuResource& Resource, D3D12_RESOURCE_STATES NewState, bool FlushImmediate = false);
     void InsertUAVBarrier(GpuResource& Resource, bool FlushImmediate = false);
     void InsertAliasBarrier(GpuResource& Before, GpuResource& After, bool FlushImmediate = false);

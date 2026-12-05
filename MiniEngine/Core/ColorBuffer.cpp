@@ -24,6 +24,8 @@ void ColorBuffer::CreateDerivedViews(ID3D12Device* Device, DXGI_FORMAT Format, u
     //ASSERT(ArraySize == 1 || NumMips == 1, "We don't support auto-mips on texture arrays");
 
     m_NumMipMaps = NumMips - 1;
+    m_IsCubeMap = isCubeMap;
+    ASSERT(NumMips <= _countof(m_UAVHandle));
 
     D3D12_RENDER_TARGET_VIEW_DESC RTVDesc = {};
     D3D12_UNORDERED_ACCESS_VIEW_DESC UAVDesc = {};
@@ -46,11 +48,23 @@ void ColorBuffer::CreateDerivedViews(ID3D12Device* Device, DXGI_FORMAT Format, u
         UAVDesc.Texture2DArray.FirstArraySlice = 0;
         UAVDesc.Texture2DArray.ArraySize = (UINT)ArraySize;
 
-        SRVDesc.ViewDimension = isCubeMap ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-        SRVDesc.Texture2DArray.MipLevels = NumMips;
-        SRVDesc.Texture2DArray.MostDetailedMip = 0;
-        SRVDesc.Texture2DArray.FirstArraySlice = 0;
-        SRVDesc.Texture2DArray.ArraySize = (UINT)ArraySize;
+        if (isCubeMap)
+        {
+            SRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            SRVDesc.TextureCube.MipLevels = NumMips;
+            SRVDesc.TextureCube.MostDetailedMip = 0;
+            SRVDesc.TextureCube.ResourceMinLODClamp = 0.0f;
+        }
+        else
+        {
+            SRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            SRVDesc.Texture2DArray.MipLevels = NumMips;
+            SRVDesc.Texture2DArray.MostDetailedMip = 0;
+            SRVDesc.Texture2DArray.FirstArraySlice = 0;
+            SRVDesc.Texture2DArray.ArraySize = (UINT)ArraySize;
+            SRVDesc.Texture2DArray.PlaneSlice = 0;
+            SRVDesc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+        }
     }
     else if (m_FragmentCount > 1)
     {
@@ -91,22 +105,65 @@ void ColorBuffer::CreateDerivedViews(ID3D12Device* Device, DXGI_FORMAT Format, u
 
     if (isCubeMap)
     {
-        SRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-        Device->CreateShaderResourceView(Resource, &SRVDesc, m_ArraySRVHandle);
+        D3D12_SHADER_RESOURCE_VIEW_DESC ArraySRVDesc = {};
+        ArraySRVDesc.Format = Format;
+        ArraySRVDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        ArraySRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        ArraySRVDesc.Texture2DArray.MipLevels = NumMips;
+        ArraySRVDesc.Texture2DArray.MostDetailedMip = 0;
+        ArraySRVDesc.Texture2DArray.FirstArraySlice = 0;
+        ArraySRVDesc.Texture2DArray.ArraySize = (UINT)ArraySize;
+        ArraySRVDesc.Texture2DArray.PlaneSlice = 0;
+        ArraySRVDesc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+        Device->CreateShaderResourceView(Resource, &ArraySRVDesc, m_ArraySRVHandle);
     }
 
     if (m_FragmentCount > 1)
         return;
 
-    // Create the UAVs for each mip level (RWTexture2D)
+    // Create per-mip UAVs and non-overlapping per-mip SRVs for valid DX12 mip generation.
     for (uint32_t i = 0; i < NumMips; ++i)
     {
         if (m_UAVHandle[i].ptr == D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
             m_UAVHandle[i] = Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (m_MipSRVHandle[i].ptr == D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
+            m_MipSRVHandle[i] = Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
+        if (ArraySize > 1)
+            UAVDesc.Texture2DArray.MipSlice = i;
+        else
+            UAVDesc.Texture2D.MipSlice = i;
         Device->CreateUnorderedAccessView(Resource, nullptr, &UAVDesc, m_UAVHandle[i]);
 
-        UAVDesc.Texture2D.MipSlice++;
+        D3D12_SHADER_RESOURCE_VIEW_DESC MipSRVDesc = {};
+        MipSRVDesc.Format = Format;
+        MipSRVDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (isCubeMap)
+        {
+            MipSRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            MipSRVDesc.TextureCube.MostDetailedMip = i;
+            MipSRVDesc.TextureCube.MipLevels = 1;
+            MipSRVDesc.TextureCube.ResourceMinLODClamp = 0.0f;
+        }
+        else if (ArraySize > 1)
+        {
+            MipSRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            MipSRVDesc.Texture2DArray.MostDetailedMip = i;
+            MipSRVDesc.Texture2DArray.MipLevels = 1;
+            MipSRVDesc.Texture2DArray.FirstArraySlice = 0;
+            MipSRVDesc.Texture2DArray.ArraySize = (UINT)ArraySize;
+            MipSRVDesc.Texture2DArray.PlaneSlice = 0;
+            MipSRVDesc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+        }
+        else
+        {
+            MipSRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            MipSRVDesc.Texture2D.MostDetailedMip = i;
+            MipSRVDesc.Texture2D.MipLevels = 1;
+            MipSRVDesc.Texture2D.PlaneSlice = 0;
+            MipSRVDesc.Texture2D.ResourceMinLODClamp = 0.0f;
+        }
+        Device->CreateShaderResourceView(Resource, &MipSRVDesc, m_MipSRVHandle[i]);
     }
 }
 
@@ -205,20 +262,54 @@ void ColorBuffer::GenerateMipMaps(CommandContext& BaseContext)
 
     Context.SetRootSignature(Graphics::g_CommonRS);
 
-    Context.TransitionResource(*this, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const D3D12_RESOURCE_DESC& Desc = GetResource()->GetDesc();
+    const uint32_t ArraySize = Desc.DepthOrArraySize;
+    const uint32_t TotalMips = m_NumMipMaps + 1;
 
-	const D3D12_RESOURCE_DESC& Desc = GetResource()->GetDesc();
-	const uint32_t ArraySize = Desc.DepthOrArraySize;
-    if (ArraySize > 1 && m_ArraySRVHandle.ptr != D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
+    // Establish uniform UAV state across all subresources, then transition Mip 0 to
+    // NON_PIXEL_SHADER_RESOURCE so every pass reads strictly from SRV subresources and
+    // writes strictly to distinct UAV subresources (zero DX12 state overlap).
+    Context.TransitionResource(*this, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+
+    auto TransitionMipRangeToSRV = [&](uint32_t FirstMip, uint32_t MipCount)
     {
-        Context.SetDynamicDescriptor(1, 0, m_ArraySRVHandle);
+        for (uint32_t Mip = FirstMip; Mip < FirstMip + MipCount; ++Mip)
+        {
+            for (uint32_t Slice = 0; Slice < ArraySize; ++Slice)
+            {
+                const uint32_t Subresource = D3D12CalcSubresource(Mip, Slice, 0, TotalMips, ArraySize);
+                Context.TransitionSubresource(*this, Subresource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+        }
+        Context.FlushResourceBarriers();
+    };
+
+    TransitionMipRangeToSRV(0, 1);
+
+    if (m_IsCubeMap && ArraySize == 6)
+    {
+        Context.SetPipelineState(Graphics::g_GenerateMipsCubeLinearPSO);
+
+        for (uint32_t DstMip = 1; DstMip < TotalMips; ++DstMip)
+        {
+            const uint32_t SrcMip = DstMip - 1;
+            const uint32_t SrcSize = std::max(1u, m_Width >> SrcMip);
+            const uint32_t DstSize = std::max(1u, m_Width >> DstMip);
+
+            Context.SetConstants(0, DstSize, SrcSize);
+            Context.SetDynamicDescriptor(1, 0, m_MipSRVHandle[SrcMip]);
+            Context.SetDynamicDescriptor(2, 0, m_UAVHandle[DstMip]);
+
+            const uint32_t GroupCountX = Math::DivideByMultiple(DstSize, 8);
+            const uint32_t GroupCountY = Math::DivideByMultiple(DstSize, 8);
+            Context.Dispatch(GroupCountX, GroupCountY, 6);
+
+            TransitionMipRangeToSRV(DstMip, 1);
+        }
     }
     else
-    {
-        Context.SetDynamicDescriptor(1, 0, m_SRVHandle);
-    }
-    
-    for (uint32_t SliceIndex = 0; SliceIndex < ArraySize; ++SliceIndex)
     {
         for (uint32_t TopMip = 0; TopMip < m_NumMipMaps; )
         {
@@ -230,35 +321,10 @@ void ColorBuffer::GenerateMipMaps(CommandContext& BaseContext)
             // Determine if the first downsample is more than 2:1.  This happens whenever
             // the source width or height is odd.
             uint32_t NonPowerOfTwo = (SrcWidth & 1) | (SrcHeight & 1) << 1;
-            if (ArraySize > 1)
-            {
-				if (m_Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-					Context.SetPipelineState(Graphics::g_GenerateMipsArrayGammaPSO[NonPowerOfTwo]);
-				else
-					Context.SetPipelineState(Graphics::g_GenerateMipsArrayLinearPSO[NonPowerOfTwo]);
-
-				__declspec(align(16)) struct ArrayConstants
-				{
-					uint32_t SliceIndex;
-				};
-
-                ArrayConstants cbData;
-                cbData.SliceIndex = SliceIndex;
-                Context.SetDynamicConstantBufferView(3, sizeof(ArrayConstants), &cbData);
-            }
-            else
-            {
-                if (m_Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-                    Context.SetPipelineState(Graphics::g_GenerateMipsGammaPSO[NonPowerOfTwo]);
-                else
-                    Context.SetPipelineState(Graphics::g_GenerateMipsLinearPSO[NonPowerOfTwo]);
-            }
 
             // We can downsample up to four times, but if the ratio between levels is not
             // exactly 2:1, we have to shift our blend weights, which gets complicated or
-            // expensive.  Maybe we can update the code later to compute sample weights for
-            // each successive downsample.  We use _BitScanForward to count number of zeros
-            // in the low bits.  Zeros indicate we can divide by two without truncating.
+            // expensive.  We use _BitScanForward to count number of zeros in the low bits.
             uint32_t AdditionalMips;
             _BitScanForward((unsigned long*)&AdditionalMips,
                 (DstWidth == 1 ? DstHeight : DstWidth) | (DstHeight == 1 ? DstWidth : DstHeight));
@@ -266,23 +332,54 @@ void ColorBuffer::GenerateMipMaps(CommandContext& BaseContext)
             if (TopMip + NumMips > m_NumMipMaps)
                 NumMips = m_NumMipMaps - TopMip;
 
-            // These are clamped to 1 after computing additional mips because clamped
-            // dimensions should not limit us from downsampling multiple times.  (E.g.
-            // 16x1 -> 8x1 -> 4x1 -> 2x1 -> 1x1.)
             if (DstWidth == 0)
                 DstWidth = 1;
             if (DstHeight == 0)
                 DstHeight = 1;
 
-            Context.SetConstants(0, TopMip, NumMips, 1.0f / DstWidth, 1.0f / DstHeight);
+            // Per-mip SRV has MostDetailedMip = TopMip, so SrcMipLevel is always 0.
+            Context.SetDynamicDescriptor(1, 0, m_MipSRVHandle[TopMip]);
+            Context.SetConstants(0, 0u, NumMips, 1.0f / DstWidth, 1.0f / DstHeight);
             Context.SetDynamicDescriptors(2, 0, NumMips, m_UAVHandle + TopMip + 1);
-            Context.Dispatch2D(DstWidth, DstHeight);
 
-            Context.InsertUAVBarrier(*this);
+            if (ArraySize > 1)
+            {
+                if (m_Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+                    Context.SetPipelineState(Graphics::g_GenerateMipsArrayGammaPSO[NonPowerOfTwo]);
+                else
+                    Context.SetPipelineState(Graphics::g_GenerateMipsArrayLinearPSO[NonPowerOfTwo]);
+
+                __declspec(align(16)) struct ArrayConstants
+                {
+                    uint32_t SliceIndex;
+                };
+
+                for (uint32_t SliceIndex = 0; SliceIndex < ArraySize; ++SliceIndex)
+                {
+                    ArrayConstants cbData;
+                    cbData.SliceIndex = SliceIndex;
+                    Context.SetDynamicConstantBufferView(3, sizeof(ArrayConstants), &cbData);
+                    Context.Dispatch2D(DstWidth, DstHeight);
+                }
+            }
+            else
+            {
+                if (m_Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+                    Context.SetPipelineState(Graphics::g_GenerateMipsGammaPSO[NonPowerOfTwo]);
+                else
+                    Context.SetPipelineState(Graphics::g_GenerateMipsLinearPSO[NonPowerOfTwo]);
+
+                Context.Dispatch2D(DstWidth, DstHeight);
+            }
+
+            TransitionMipRangeToSRV(TopMip + 1, NumMips);
 
             TopMip += NumMips;
         }
     }
+
+    // All subresources are now uniformly in NON_PIXEL_SHADER_RESOURCE.
+    Context.SetTrackedResourceState(*this, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(*this, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }

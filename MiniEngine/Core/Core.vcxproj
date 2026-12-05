@@ -367,6 +367,7 @@
     <FxCompile Include="Shaders\GenerateMipsArrayLinearOddCS.hlsl" />
     <FxCompile Include="Shaders\GenerateMipsArrayLinearOddXCS.hlsl" />
     <FxCompile Include="Shaders\GenerateMipsArrayLinearOddYCS.hlsl" />
+    <FxCompile Include="Shaders\GenerateMipsCubeCS.hlsl" />
     <FxCompile Include="Shaders\GenerateMipsGammaCS.hlsl" />
     <FxCompile Include="Shaders\GenerateMipsGammaOddCS.hlsl" />
     <FxCompile Include="Shaders\GenerateMipsGammaOddXCS.hlsl" />

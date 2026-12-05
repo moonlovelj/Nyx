@@ -30,18 +30,18 @@ float4 IntegrateDFGOnly(in float3 V, in float3 N, in float Roughness)
 
         // See [Karis13] for implementation
         ImportanceSampleGGX(u, Roughness, V, N, H, L);
-        float NdotH = dot(N, H);
-        float  LdotH = dot(H, L);
+        float NdotH = saturate(dot(N, H));
+        float LdotH = saturate(dot(H, L));
         float NdotL = saturate(dot(N, L));
-        float G = G_SmithGGXCorrelated(Pow4(Roughness), NdotV, NdotL);
 
         // Specular GGX DFG preIntegration
-        
-        if (NdotL > 0 && G > 0.0)
+        if (NdotL > 0.0f && NdotH > 0.0f)
         {
-            float GVis = G * LdotH / (NdotH * NdotV);
-            float Fc = Pow5(1 - LdotH);
-            Acc.x += (1 - Fc) * GVis;
+            // G = 4 * NdotV * NdotL * V -> cancels NdotV in denominator of (G * LdotH) / (NdotH * NdotV)
+            float VTerm = V_SmithGGXCorrelated(Pow4(Roughness), NdotV, NdotL);
+            float GVis = (4.0f * VTerm * NdotL * LdotH) / NdotH;
+            float Fc = Pow5(1.0f - LdotH);
+            Acc.x += (1.0f - Fc) * GVis;
             Acc.y += Fc * GVis;
         }
 

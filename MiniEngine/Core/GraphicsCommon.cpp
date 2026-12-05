@@ -38,6 +38,7 @@
 #include "CompiledShaders/GenerateMipsArrayGammaOddCS.h"
 #include "CompiledShaders/GenerateMipsArrayGammaOddXCS.h"
 #include "CompiledShaders/GenerateMipsArrayGammaOddYCS.h"
+#include "CompiledShaders/GenerateMipsCubeCS.h"
 
 #include "CompiledShaders/GenerateHZBCS.h"
 #include "CompiledShaders/BufferClearCS.h"
@@ -130,6 +131,8 @@ namespace Graphics
 		{ L"Generate Mips Array Gamma Odd Y CS" },
 		{ L"Generate Mips Array Gamma Odd CS" },
 	};
+
+    ComputePSO g_GenerateMipsCubeLinearPSO(L"Generate Mips Cube Linear CS");
 
     ComputePSO g_GenerateHZBPSO(L"GenerateHZB PSO");
     ComputePSO g_BufferClearPSO(L"Buffer Clear PSO");
@@ -325,6 +328,7 @@ void Graphics::InitializeCommonState(void)
 	CreatePSO(g_GenerateMipsArrayGammaPSO[1], g_pGenerateMipsArrayGammaOddXCS);
 	CreatePSO(g_GenerateMipsArrayGammaPSO[2], g_pGenerateMipsArrayGammaOddYCS);
 	CreatePSO(g_GenerateMipsArrayGammaPSO[3], g_pGenerateMipsArrayGammaOddCS);
+    CreatePSO(g_GenerateMipsCubeLinearPSO, g_pGenerateMipsCubeCS);
 
     CreatePSO(g_GenerateHZBPSO, g_pGenerateHZBCS);
 
