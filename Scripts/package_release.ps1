@@ -18,7 +18,7 @@ param(
   [string]$DistDir = "dist",
   [string]$PackageName = "Nyx-SceneViewer-win64",
   [string]$Version = "",
-  [string]$EnvironmentMap = "citrus_orchard_road_puresky_4k.dds",
+  [string]$EnvironmentMap = "golden_gate_hills_4k.dds",
   [string]$VCRedistRoot = "",
   [switch]$IncludeSymbols,
   [switch]$ValidationBuild,

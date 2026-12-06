@@ -37,20 +37,33 @@ The comparison uses the same camera in all six modes. Click a mode below for its
 
 ## Bistro Showcase
 
-Bistro showcases the same virtualized geometry and virtual shadow map pipeline in a textured scene, highlighting shadow cache invalidation from animated objects.
+Bistro showcases virtualized geometry, virtual texturing, GT7 HDR tone mapping, and virtual shadow maps in a textured scene, highlighting shadow cache invalidation from animated objects.
 
-[![Bistro rendered in Nyx: cafe frontage and sunlit street](Images/Bistro/main.jpg)](Images/Bistro/main.jpg)
+[![Bistro rendered in Nyx: cafe frontage and sunlit street](Images/Bistro/main.avif)](Images/Bistro/main.avif)
 
 ### Dynamic Shadow Cache Invalidation
 
-<img src="Images/Bistro/VSM_Dynamic_1080P.gif" alt="Animated objects in Bistro invalidate affected virtual shadow map pages" width="100%">
+<img src="Images/Bistro/VSM_Dynamic_1080P.avif" alt="Animated objects in Bistro invalidate affected virtual shadow map pages" width="100%">
 
 Moving objects invalidate affected cached shadow pages, which are then updated. The animation shows the shadow cache responding as objects move through the scene.
 
 <details>
-<summary>More Bistro views</summary>
+<summary>More Bistro views — click a screenshot for the 4K HDR original</summary>
 
-[![Bistro viewed from above](Images/Bistro/1.jpg)](Images/Bistro/1.jpg)
+<table>
+  <tr>
+    <td><a href="Images/Bistro/1.avif"><img src="Images/Bistro/1.avif" alt="Bistro view 1: elevated overview of cafe corner and cobblestone square" width="480"></a></td>
+    <td><a href="Images/Bistro/2.avif"><img src="Images/Bistro/2.avif" alt="Bistro view 2: outdoor terrace tables, cafe frontage, and Vespa" width="480"></a></td>
+  </tr>
+  <tr>
+    <td><a href="Images/Bistro/3.avif"><img src="Images/Bistro/3.avif" alt="Bistro view 3: close-up of Vespa, chalkboard menu, and cafe doorway" width="480"></a></td>
+    <td><a href="Images/Bistro/4.avif"><img src="Images/Bistro/4.avif" alt="Bistro view 4: bistro interior bar, warm pendant lights, and dining tables" width="480"></a></td>
+  </tr>
+  <tr>
+    <td><a href="Images/Bistro/5.avif"><img src="Images/Bistro/5.avif" alt="Bistro view 5: Parisian boulevard, bookshop storefront, and stone archway" width="480"></a></td>
+    <td><a href="Images/Bistro/6.avif"><img src="Images/Bistro/6.avif" alt="Bistro view 6: roundabout courtyard and linden tree beyond the archway" width="480"></a></td>
+  </tr>
+</table>
 
 </details>
 
