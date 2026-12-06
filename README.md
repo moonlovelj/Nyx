@@ -1,8 +1,8 @@
-# Nyx — Virtualized Geometry & Virtual Shadow Maps
+# Nyx — Virtualized Geometry, Virtual Texturing & Virtual Shadow Maps
 
-A personal DirectX 12 renderer exploring Nanite-style geometry, demand-driven streaming, and cached virtual shadow maps. Built on Microsoft MiniEngine.
+A personal DirectX 12 renderer exploring Nanite-style geometry, virtual texturing, demand-driven streaming, and cached virtual shadow maps. Built on Microsoft MiniEngine.
 
-**Mesh shaders · Continuous LOD · Geometry streaming · Virtual shadow maps**
+**Mesh shaders · Continuous LOD · Virtual texturing · Virtual shadow maps**
 
 [Watch Demo](https://www.youtube.com/watch?v=4YmfQTLy4jc) · [Download](https://github.com/moonlovelj/Nyx/releases/latest) · [Zorah](#zorah-showcase) · [Bistro](#bistro-showcase) · [Gallery](#zorah-gallery) · [Build and Run](#build-and-run) · [Architecture](#architecture-overview)
 
@@ -84,7 +84,13 @@ Moving objects invalidate affected cached shadow pages, which are then updated. 
 - GPU-driven rendering via indirect `DispatchMesh`
 - Two-pass frustum and HZB occlusion culling
 - Visibility buffer rendering with deferred GBuffer resolve
-- Demand-driven streaming with residency/address table updates, async page I/O, and LZ4-compressed geometry pages
+- Demand-driven streaming with VRAM-adaptive LOD, overlapped async I/O, and LZ4-compressed geometry pages
+
+### Virtual Texturing
+
+- Scene-wide `.nyxvt` BC6H/BC7 container with tiled mips and packed mip tails
+- D3D12 Tiled Resources + Sampler Feedback streaming with a VRAM-aware physical page pool
+- Per-material binding table with automatic fallback to resident loading on unsupported GPUs
 
 ### Virtual Shadow Maps
 
@@ -107,6 +113,7 @@ Download the Windows x64 ZIP from the [latest release](https://github.com/moonlo
 - Windows 10/11
 - Visual Studio 2022 with the Desktop development with C++ workload
 - DX12 GPU and driver supporting mesh shaders, Shader Model 6.6, and 64-bit integer atomics on typed textures
+- Optional for hardware virtual texturing: D3D12 Tiled Resources Tier 2 and Sampler Feedback Tier 0.9 (falls back to resident textures otherwise)
 - NuGet package restore enabled
 - Git and Git LFS
 
@@ -192,7 +199,8 @@ Arguments:
 
 - `-model <path>`: glTF/glb scene path
 - `-instances <N>`: instance count when used with `-model` (default **1**, clamped to `1..1000000`)
-- `-rebuild 1`: force rebuild `.mini` cache
+- `-rebuild 1`: force rebuild `.mini` and `.nyxvt` caches
+- `-vt <0|1>`, `-vtUploadsPerFrame <1..256>`, `-vtFeedbackPerFrame <0..4096>`: override virtual texturing and per-frame streaming budgets
 
 ## Controls
 
@@ -207,7 +215,7 @@ Arguments:
 
 Display resolution defaults to **Monitor Native**, using the window's monitor desktop resolution in physical pixels, with a borderless fullscreen window. Under `Graphics/Display`, select a `Display Resolution` preset to return to a regular window. DLSS derives the internal render resolution from the selected quality mode and output size; all other modes render at display resolution. Windows DPI scaling does not reduce the selected output resolution.
 
-Source LDR material textures default to BC7 DDS with full mip chains when both dimensions are multiples of four; other LDR dimensions use uncompressed RGBA8. Color maps use sRGB formats, and data maps use linear formats. Existing `.mini` geometry caches automatically adopt this policy. Stale DDS files and caches with incompatible formats are rebuilt from the source image on load; the first conversion can take longer. BC6H/BC7 encoding uses GPU acceleration when available, with a CPU fallback. Authored DDS inputs are preserved, and DDS-only packages remain loadable.
+Scene material textures are compiled into a scene-wide `.nyxvt` container (BC7 for LDR, BC6H for HDR, with full mip chains and GPU-accelerated encoding with CPU fallback). Authored BC7/BC6H DDS inputs are repacked losslessly, stale caches rebuild automatically, and non-VT GPUs fall back to resident loading from `.nyxvt` (or DDS).
 
 ## Architecture Overview
 
@@ -308,6 +316,7 @@ The retry budget and pending/retried page counts are available under
 - [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)
 - [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.616.1) and [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/)
 - [Intel XeGTAO](https://github.com/GameTechDev/XeGTAO) and [Intel TAA](https://github.com/GameTechDev/TAA)
+- GT7 Tone Mapping (Polyphony Digital, SIGGRAPH 2025)
 - Inspiration references: [nanite-webgpu](https://github.com/Scthe/nanite-webgpu), [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters)
 
 ## License

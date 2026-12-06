@@ -105,6 +105,36 @@ function Assert-MiniCache {
   }
 }
 
+function Assert-NyxVtCache {
+  param([string]$Path, [string]$SourceModel)
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+    throw "Required virtual texture cache not found. Load the model before packaging: $Path"
+  }
+  $stream = [IO.File]::OpenRead($Path)
+  $reader = [IO.BinaryReader]::new($stream)
+  try {
+    if ($stream.Length -lt 80) {
+      throw "Virtual texture cache is truncated. Rebuild before packaging: $Path"
+    }
+    $magicBytes = $reader.ReadBytes(8)
+    $expectedMagic = [byte[]](0x4E, 0x59, 0x58, 0x56, 0x54, 0x00, 0x00, 0x00) # "NYXVT\0\0\0"
+    $magicMatches = $magicBytes.Length -eq $expectedMagic.Length
+    for ($i = 0; $magicMatches -and $i -lt $expectedMagic.Length; $i++) {
+      if ($magicBytes[$i] -ne $expectedMagic[$i]) { $magicMatches = $false }
+    }
+    $version = $reader.ReadUInt32()
+    $headerSize = $reader.ReadUInt32()
+    if (-not $magicMatches -or $version -ne $nyxVtVersion -or $headerSize -ne 80) {
+      throw "Rebuild the virtual texture cache with this release before packaging: $Path"
+    }
+  } finally {
+    $reader.Dispose()
+  }
+  if ((Get-Item -LiteralPath $Path).LastWriteTimeUtc -lt (Get-Item -LiteralPath $SourceModel).LastWriteTimeUtc) {
+    throw "Virtual texture cache is older than its source. Load the model before packaging: $Path"
+  }
+}
+
 function Assert-DdsTexture {
   param([string]$Path)
   $stream = [IO.File]::OpenRead($Path)
@@ -128,6 +158,9 @@ if ($PackageName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
 $miniVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $repoRoot "MiniEngine\Model\ModelLoader.h") -Raw), '#define\s+CURRENT_MINI_FILE_VERSION\s+(\d+)')
 if (-not $miniVersionMatch.Success) { throw "Could not determine the model cache version." }
 $miniVersion = [uint32]$miniVersionMatch.Groups[1].Value
+$nyxVtVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $repoRoot "MiniEngine\Core\NyxVtContainer.h") -Raw), 'kNyxVtVersion\s*=\s*(\d+)u?')
+if (-not $nyxVtVersionMatch.Success) { throw "Could not determine the virtual texture cache version." }
+$nyxVtVersion = [uint32]$nyxVtVersionMatch.Groups[1].Value
 $sourceCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw "Could not determine the source commit." }
 $sourceChanges = @(& git -C $repoRoot diff HEAD --name-only --ignore-submodules=untracked -- MiniEngine)
@@ -297,6 +330,7 @@ $modelShaderHeaders = @(
   "StructsIO.h",
   "MeshletStructs.h",
   "GeometryStreamingShared.h",
+  "MaterialBindingShared.h",
   "VirtualShadowMapShared.h",
   "VirtualShadowMapCullShared.h"
 )
@@ -334,13 +368,10 @@ foreach ($sampleName in @("bunny", "bistro-metalrough")) {
     Copy-PayloadFile -Source (Resolve-ChildPath -Root $sampleRoot -RelativePath $bufferPath) -RelativePath "Assets\$sampleName\$bufferPath"
   }
   $imagesProperty = $gltf.PSObject.Properties['images']
-  if ($null -ne $imagesProperty) {
-    foreach ($image in $gltf.images) {
-      $texturePath = [IO.Path]::ChangeExtension([Uri]::UnescapeDataString([string]$image.uri), ".dds")
-      $textureSource = Resolve-ChildPath -Root $sampleRoot -RelativePath $texturePath
-      Assert-DdsTexture -Path $textureSource
-      Copy-PayloadFile -Source $textureSource -RelativePath "Assets\$sampleName\$texturePath"
-    }
+  if ($null -ne $imagesProperty -and @($gltf.images).Count -gt 0) {
+    $vtCacheSource = Join-Path $sampleRoot "$modelName.nyxvt"
+    Assert-NyxVtCache -Path $vtCacheSource -SourceModel $modelSource
+    Copy-PayloadFile -Source $vtCacheSource -RelativePath "Assets\$sampleName\$modelName.nyxvt"
   }
   Write-Host "Included prebuilt scene: $sampleName"
 }
@@ -395,7 +426,7 @@ exit /b %result%
 '@
 [IO.File]::WriteAllText((Join-Path $payloadRoot "LaunchBistro.cmd"), ($launcher -replace "\r?\n", "`r`n") + "`r`n", [Text.Encoding]::ASCII)
 $readme = @"
-Nyx $Version - Virtual Shadow Maps and Bistro Demo
+Nyx $Version - Virtualized Geometry, Virtual Texturing & VSM Demo
 
 Quick start
   Extract the entire ZIP to a writable directory and run LaunchBistro.cmd.
@@ -404,9 +435,11 @@ Quick start
 Requirements
   Windows 10/11 x64; a current graphics driver; DirectX 12 mesh shaders,
   Shader Model 6.6, and 64-bit integer atomics on typed textures.
+  Optional hardware virtual texturing: D3D12 Tiled Resources Tier 2 and
+  Sampler Feedback Tier 0.9 (falls back to resident textures otherwise).
 
 Included
-  Bistro with prebuilt geometry, original-resolution BC7 textures, and animations.
+  Bistro with prebuilt geometry, virtual texture (.nyxvt) BC7 cache, and animations.
   The default bunny scene and one precompiled environment map.
   Slang/DXC, D3D12 Agility, Visual C++ and OpenMP runtime dependencies.
   Shaders compile at startup; scene geometry and textures are already compiled.
@@ -420,6 +453,7 @@ Controls
   Application/GLTF: switch included scenes; Application/IBL: environment.
 
 Display Resolution defaults to Monitor Native. Change it under Graphics/Display.
+Graphics/HDR selects tone mapping (default: GT7) and exposure settings.
 Graphics/AA selects AA and diagnostic views. Default: DLSS Quality, with TAA fallback.
 DLAA/DLSS require a compatible NVIDIA RTX GPU and driver.
 DLSS derives render size; other modes render at display size. Disable diagnostics when profiling.
@@ -433,7 +467,7 @@ See LICENSE, THIRD_PARTY_NOTICES.md, and the included component licenses.
 [IO.File]::WriteAllText((Join-Path $payloadRoot "README.txt"), $readme, [Text.Encoding]::ASCII)
 $bistroCommit = (& git -C (Join-Path $assetSourceRoot "bistro-metalrough") rev-parse HEAD).Trim()
 $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
-$buildInfo = "Version: $Version`r`nSource commit: $sourceCommit`r`nBistro commit: $bistroCommit`r`nConfiguration: Release x64`r`nMINI cache version: $miniVersion`r`nSceneViewer.exe SHA256: $exeHash`r`n"
+$buildInfo = "Version: $Version`r`nSource commit: $sourceCommit`r`nBistro commit: $bistroCommit`r`nConfiguration: Release x64`r`nMINI cache version: $miniVersion`r`nNYXVT cache version: $nyxVtVersion`r`nSceneViewer.exe SHA256: $exeHash`r`n"
 $buildInfo += "DLSS enabled: $($dlssBuild.Enabled)`r`n"
 $buildInfo += "DXC tag: $($dxcBuild.Tag)`r`nDXC channel: $($dxcBuild.Channel)`r`nDXC archive SHA256: $($dxcBuild.Sha256)`r`n"
 $buildInfo += "Slang version: $($slangBuild.Version)`r`nSlang release archive SHA256: $($slangBuild.Sha256)`r`n"
@@ -463,6 +497,7 @@ $requiredPackagePaths = @(
   "MiniEngine\Model\StructsIO.h",
   "MiniEngine\Model\MeshletStructs.h",
   "MiniEngine\Model\GeometryStreamingShared.h",
+  "MiniEngine\Model\MaterialBindingShared.h",
   "MiniEngine\Model\VirtualShadowMapShared.h",
   "MiniEngine\Model\VirtualShadowMapCullShared.h",
   "MiniEngine\Core\Shaders\Math.hlsli",
@@ -470,6 +505,7 @@ $requiredPackagePaths = @(
   "Assets\bunny\bunny.mini",
   "Assets\bistro-metalrough\bistro_metalrough.gltf",
   "Assets\bistro-metalrough\bistro_metalrough.mini",
+  "Assets\bistro-metalrough\bistro_metalrough.nyxvt",
   "Assets\bistro-metalrough\bistro-anim.bin",
   "Assets\bistro-metalrough\LICENSE"
 )

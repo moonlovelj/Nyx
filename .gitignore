@@ -25,6 +25,9 @@
 /.codex_build/
 /tmp/
 /dist/
+imgui.ini
+__pycache__/
+*.pyc
 
 # External scene resources. Existing tracked assets remain tracked.
 /MiniEngine/SceneViewer/Assets/

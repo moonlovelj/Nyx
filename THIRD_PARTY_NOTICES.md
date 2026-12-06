@@ -40,6 +40,7 @@ notices are available under `Packages/` after NuGet restore.
 | --- | --- | --- |
 | [Intel XeGTAO](https://github.com/GameTechDev/XeGTAO) | [MIT](https://github.com/GameTechDev/XeGTAO/blob/master/LICENSE), Intel Corporation | [Integration](MiniEngine/Core/XeGTAO.cpp), [shaders](MiniEngine/Core/Shaders/XeGTAOCommon.hlsli) |
 | [Intel TAA](https://github.com/GameTechDev/TAA) | MIT, 2019-2020 Intel Corporation; notice retained in the shader | [TemporalBlendCS.hlsl](MiniEngine/Core/Shaders/TemporalBlendCS.hlsl) |
+| GT7 Tone Mapping (SIGGRAPH 2025) | MIT, 2025 Polyphony Digital Inc.; notice retained in the shader | [GT7ToneMapping.hlsli](MiniEngine/Core/Shaders/GT7ToneMapping.hlsli) |
 
 ## Tool Dependencies
 
