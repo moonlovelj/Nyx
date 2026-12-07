@@ -99,16 +99,25 @@ namespace GeometryStreaming
     }
 
     static ReadOnlyVar s_StreamingInfo("Renderer/Geometry Streaming", [] {
-        uint64_t residentPages = 0;
+        uint64_t residentSlots = 0;
+        uint64_t totalSlots = 0;
+        uint64_t activeChunks = 0;
         for (size_t index = 0; index < s_ChunkLifetimes.size(); ++index)
+        {
             if (m_GeometryChunksGPU[index].GetResource())
-                residentPages += m_SlotsPerChunk - s_ChunkLifetimes[index].FreeSlots.size();
+            {
+                ++activeChunks;
+                totalSlots += m_SlotsPerChunk;
+                residentSlots += m_SlotsPerChunk - s_ChunkLifetimes[index].FreeSlots.size();
+            }
+        }
         // Allocated bytes include empty chunks and resources awaiting their retirement fence.
         char adaptiveText[96];
         std::snprintf(adaptiveText, sizeof(adaptiveText), " | LOD scale: %.2fx | VRAM: %.0f%% (avg %.0f%%)",
             GetAdaptiveLodScale(), QueryVramLoad() * 100.0f, s_SmoothedVramLoad * 100.0f);
-        return std::to_string(residentPages) + " pages | " +
-            std::to_string(s_AllocatedBytes >> 20) + " MiB (chunks)" + adaptiveText;
+        return std::to_string(residentSlots) + "/" + std::to_string(totalSlots) + " slots (" +
+            std::to_string(activeChunks) + " chunks, " +
+            std::to_string(s_AllocatedBytes >> 20) + " MiB)" + adaptiveText;
     });
 
     std::deque<uint32_t> m_PagesToLoad;

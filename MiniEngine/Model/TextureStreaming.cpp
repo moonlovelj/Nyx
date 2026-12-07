@@ -29,7 +29,7 @@ namespace TextureStreaming
     {
         using Clock = std::chrono::steady_clock;
 
-        constexpr uint32_t kDefaultTilesPerHeap = 512u; // 32 MiB per heap chunk (512 * 64 KiB)
+        constexpr uint32_t kDefaultTilesPerHeap = 128u; // 8 MiB per heap chunk (128 * 64 KiB)
         constexpr uint32_t kAmpleEvictAgeFrames = 120u;
         constexpr uint32_t kTightEvictAgeFrames = 60u;
         constexpr auto kEmptyHeapRetireDelay = std::chrono::seconds(5);
@@ -53,6 +53,7 @@ namespace TextureStreaming
             Microsoft::WRL::ComPtr<ID3D12Heap> RetiredHeap;
 
             bool IsActive() const { return Heap != nullptr; }
+            size_t EffectiveFreeSlotCount() const { return FreeSlots.size() + PendingDeferredCount; }
             bool IsCompletelyEmpty(uint32_t tilesPerHeap) const
             {
                 return IsActive() && FreeSlots.size() == tilesPerHeap && PendingDeferredCount == 0u;
@@ -244,16 +245,24 @@ namespace TextureStreaming
                 return static_cast<uint16_t>(idx);
             }
 
-            // Best-Fit: prefer the fullest active heap so holes drain out of sparse tail heaps.
+            // Best-Fit: prefer the heap with the most live resident tiles (fewest free + pending-deferred slots)
+            // so holes drain out of sparse heaps instead of refilling heaps awaiting fence reclamation.
             uint16_t FindAllocationHeap() const
             {
                 uint16_t best = UINT16_MAX;
+                size_t bestEffectiveFree = SIZE_MAX;
                 for (uint32_t i = 0u; i < Heaps.size(); ++i)
                 {
                     const HeapChunk& h = Heaps[i];
                     if (!h.IsActive() || h.FreeSlots.empty()) continue;
-                    if (best == UINT16_MAX || h.FreeSlots.size() < Heaps[best].FreeSlots.size())
+                    const size_t effectiveFree = h.EffectiveFreeSlotCount();
+                    if (best == UINT16_MAX ||
+                        effectiveFree < bestEffectiveFree ||
+                        (effectiveFree == bestEffectiveFree && h.PendingDeferredCount < Heaps[best].PendingDeferredCount))
+                    {
                         best = static_cast<uint16_t>(i);
+                        bestEffectiveFree = effectiveFree;
+                    }
                 }
                 return best;
             }

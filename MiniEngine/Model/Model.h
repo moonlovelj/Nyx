@@ -39,7 +39,7 @@
 namespace Renderer
 {
 	inline constexpr uint32_t kPageSizeInBytes = 256u * 1024u;             // 256 KB
-	inline constexpr uint32_t kChunkSizeInBytes = kPageSizeInBytes * 512u; // 128 MB
+	inline constexpr uint32_t kChunkSizeInBytes = kPageSizeInBytes * 128u; // 32 MB
 
 	enum GeometryCompressionType : uint32_t
 	{
