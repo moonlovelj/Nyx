@@ -24,11 +24,12 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <vector>
 
 namespace glTF { class Asset; struct Mesh; }
 
-#define CURRENT_MINI_FILE_VERSION 34
+#define CURRENT_MINI_FILE_VERSION 35
 
 namespace Renderer
 {
@@ -45,20 +46,32 @@ namespace Renderer
 	};
 
 	struct GlobalStreamingContext {
-		//const std::string FileName = "geometry_build_temp.bin";
-		//std::ofstream TempGeoFile;          // Temporary file stream
+		GlobalStreamingContext() = default;
+		GlobalStreamingContext(const GlobalStreamingContext&) = delete;
+		GlobalStreamingContext& operator=(const GlobalStreamingContext&) = delete;
 
 		// Deferred write queue
 		std::vector<PendingGroupWrite> PendingWrites;
 		// Temporary files to keep alive (for final cleanup)
 		std::vector<std::wstring> TempFilesToClean;
+		// Isolated per-build temporary directory (removed on cleanup/destruction)
+		std::wstring TempDirectory;
 
-        // Create temporary file
-        //TempGeoFile.open(FileName, std::ios::binary | std::ios::out | std::ios::trunc);
+		void CleanupTempFiles() noexcept {
+			std::error_code ec;
+			for (const auto& f : TempFilesToClean) {
+				if (!f.empty())
+					std::filesystem::remove(f, ec);
+			}
+			TempFilesToClean.clear();
+			if (!TempDirectory.empty()) {
+				std::filesystem::remove_all(TempDirectory, ec);
+				TempDirectory.clear();
+			}
+		}
 
 		~GlobalStreamingContext() {
-			//if (TempGeoFile.is_open()) TempGeoFile.close();
-			for (const auto& f : TempFilesToClean) _wremove(f.c_str());
+			CleanupTempFiles();
 		}
 	};
 

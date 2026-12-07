@@ -33,15 +33,18 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
-#include <execution>
+#include <filesystem>
 #include <omp.h>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <limits>
+#include <mutex>
 #include <string_view>
+#include <thread>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <execution>
 
 using namespace DirectX;
 using namespace Math;
@@ -94,12 +97,197 @@ using MeshCache = std::unordered_map<const cgltf_mesh*, CompiledMeshData>;
 // Node map: for animation and skinning association
 using NodeMap = std::unordered_map<const cgltf_node*, uint32_t>;
 
+namespace
+{
+	int GetPhysicalCoreCount()
+	{
+		DWORD len = 0;
+		GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+		if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0)
+			return std::max(1, omp_get_max_threads() / 2);
+
+		std::vector<uint8_t> buf(len);
+		if (!GetLogicalProcessorInformationEx(
+				RelationProcessorCore,
+				reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+				&len))
+		{
+			return std::max(1, omp_get_max_threads() / 2);
+		}
+
+		int cores = 0;
+		size_t offset = 0;
+		while (offset < len)
+		{
+			const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + offset);
+			if (info->Size == 0) break;
+			if (info->Relationship == RelationProcessorCore)
+				++cores;
+			offset += info->Size;
+		}
+		return std::max(1, cores);
+	}
+
+	int GetBuildWorkerCount(int defaultCap = 0)
+	{
+		int count = GetPhysicalCoreCount();
+		if (defaultCap > 0)
+			count = std::min(count, defaultCap);
+		return std::max(1, count);
+	}
+
+	std::wstring CreateBuildTempDirectory()
+	{
+		wchar_t tempPath[MAX_PATH] = {};
+		const DWORD tempLen = GetTempPathW(_countof(tempPath), tempPath);
+		if (tempLen == 0 || tempLen >= _countof(tempPath))
+			return L"";
+
+		static std::atomic<uint64_t> s_BuildDirSeq{ 0 };
+		const DWORD pid = GetCurrentProcessId();
+		const uint64_t seq = ++s_BuildDirSeq;
+
+		const std::filesystem::path dirPath = std::filesystem::path(std::wstring(tempPath, tempLen)) /
+			(L"NyxBuild_" + std::to_wstring(pid) + L"_" + std::to_wstring(seq));
+
+		std::error_code ec;
+		std::filesystem::create_directories(dirPath, ec);
+		if (ec)
+		{
+			Utility::Printf(L"Error: Failed to create build temp directory %ls\n", dirPath.c_str());
+			return L"";
+		}
+		return dirPath.wstring();
+	}
+
+	bool WriteAllBytes(HANDLE hFile, const void* src, size_t size)
+	{
+		const auto* ptr = static_cast<const uint8_t*>(src);
+		size_t remaining = size;
+		while (remaining > 0)
+		{
+			constexpr size_t kMaxChunk = 256u * 1024u * 1024u;
+			const DWORD toWrite = static_cast<DWORD>(std::min(remaining, kMaxChunk));
+			DWORD written = 0;
+			if (!WriteFile(hFile, ptr, toWrite, &written, nullptr) || written == 0)
+				return false;
+			ptr += written;
+			remaining -= written;
+		}
+		return true;
+	}
+
+	bool WriteAllBytesAt(HANDLE hFile, uint64_t offset, const void* src, size_t size)
+	{
+		if (offset > static_cast<uint64_t>(INT64_MAX))
+			return false;
+		LARGE_INTEGER li{};
+		li.QuadPart = static_cast<LONGLONG>(offset);
+		if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN))
+			return false;
+		return WriteAllBytes(hFile, src, size);
+	}
+
+	bool ReadExactBytesAt(HANDLE hFile, uint64_t offset, void* dst, uint64_t sizeBytes)
+	{
+		if (offset > static_cast<uint64_t>(INT64_MAX))
+			return false;
+		LARGE_INTEGER li{};
+		li.QuadPart = static_cast<LONGLONG>(offset);
+		if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN))
+			return false;
+
+		auto* ptr = static_cast<uint8_t*>(dst);
+		uint64_t remaining = sizeBytes;
+		while (remaining > 0)
+		{
+			constexpr uint64_t kMaxChunk = 256ull * 1024ull * 1024ull;
+			const DWORD toRead = static_cast<DWORD>(std::min(remaining, kMaxChunk));
+			DWORD bytesRead = 0;
+			if (!ReadFile(hFile, ptr, toRead, &bytesRead, nullptr) || bytesRead == 0)
+				return false;
+			ptr += bytesRead;
+			remaining -= bytesRead;
+		}
+		return true;
+	}
+
+	class BufferedFileWriter
+	{
+	public:
+		BufferedFileWriter(HANDLE hFile, size_t bufferBytes)
+			: m_File(hFile)
+			, m_Buffer(bufferBytes)
+		{
+		}
+
+		bool Write(const void* src, size_t size)
+		{
+			if (size == 0)
+				return true;
+
+			if (size >= m_Buffer.size())
+			{
+				if (!Flush())
+					return false;
+				if (!WriteAllBytes(m_File, src, size))
+					return false;
+				m_TotalWritten += size;
+				return true;
+			}
+
+			if (m_Used + size > m_Buffer.size())
+			{
+				if (!Flush())
+					return false;
+			}
+
+			std::memcpy(m_Buffer.data() + m_Used, src, size);
+			m_Used += size;
+			m_TotalWritten += size;
+			return true;
+		}
+
+		bool WriteZeros(uint64_t size)
+		{
+			constexpr size_t kZeroChunk = 64 * 1024;
+			static const std::vector<uint8_t> kZeros(kZeroChunk, 0);
+			while (size > 0)
+			{
+				const size_t chunk = static_cast<size_t>(std::min<uint64_t>(size, kZeros.size()));
+				if (!Write(kZeros.data(), chunk))
+					return false;
+				size -= chunk;
+			}
+			return true;
+		}
+
+		bool Flush()
+		{
+			if (m_Used == 0)
+				return true;
+			if (!WriteAllBytes(m_File, m_Buffer.data(), m_Used))
+				return false;
+			m_Used = 0;
+			return true;
+		}
+
+		uint64_t TotalWritten() const { return m_TotalWritten; }
+
+	private:
+		HANDLE m_File = INVALID_HANDLE_VALUE;
+		std::vector<uint8_t> m_Buffer;
+		size_t m_Used = 0;
+		uint64_t m_TotalWritten = 0;
+	};
+}
+
 /**
  * Compile mesh geometry in parallel.
  * Build meshlets in parallel in memory.
  * Serially patch indices and write to disk.
  */
-static void ParallelCompileMeshes(
+static bool ParallelCompileMeshes(
 	ModelData& modelData,
 	MeshCache& meshCache,
 	const cgltf_data* data,
@@ -119,129 +307,195 @@ static void ParallelCompileMeshes(
 		}
 	}
 
+	if (uniqueMeshes.empty())
+		return true;
+
+	if (streamCtx.TempDirectory.empty())
+	{
+		streamCtx.TempDirectory = CreateBuildTempDirectory();
+		if (streamCtx.TempDirectory.empty())
+			return false;
+	}
+
 	std::vector<MeshBuildResult> buildResults(uniqueMeshes.size());
 
-	// Auxiliary indices for parallel traversal
+	// LPT (Longest Processing Time first) scheduling order: compile largest meshes first
+	// while still writing each result into buildResults[taskIndex] to keep deterministic commit order.
 	std::vector<size_t> taskIndices(uniqueMeshes.size());
-	for (size_t i = 0; i < taskIndices.size(); ++i) taskIndices[i] = i;
+	std::vector<uint64_t> meshWorkWeights(uniqueMeshes.size(), 0);
+	for (size_t i = 0; i < uniqueMeshes.size(); ++i)
+	{
+		taskIndices[i] = i;
+		const cgltf_mesh* srcMesh = uniqueMeshes[i];
+		uint64_t weight = 0;
+		for (size_t p = 0; p < srcMesh->primitives_count; ++p)
+		{
+			const cgltf_primitive& prim = srcMesh->primitives[p];
+			if (prim.indices)
+			{
+				weight += prim.indices->count;
+			}
+			else
+			{
+				for (size_t a = 0; a < prim.attributes_count; ++a)
+				{
+					if (prim.attributes[a].type == cgltf_attribute_type_position && prim.attributes[a].data)
+					{
+						weight += prim.attributes[a].data->count;
+						break;
+					}
+				}
+			}
+		}
+		meshWorkWeights[i] = weight;
+	}
+	std::stable_sort(taskIndices.begin(), taskIndices.end(), [&](size_t a, size_t b) {
+		return meshWorkWeights[a] > meshWorkWeights[b];
+	});
 
-	Utility::Printf("Compiling %zu unique meshes in parallel...\n", uniqueMeshes.size());
+	const int workerCount = GetBuildWorkerCount();
+	Utility::Printf("Compiling %zu unique meshes in parallel (%d workers, LPT order)...\n",
+		uniqueMeshes.size(), workerCount);
 
 	// Atomic counter for parallel progress
 	std::atomic<uint32_t> processedCount = 0;
+	std::atomic<bool> hadWriteError = false;
 	const uint32_t totalMeshes = (uint32_t)uniqueMeshes.size();
+	const std::filesystem::path tempDirPath(streamCtx.TempDirectory);
 
-	// Run meshlet build in parallel (compute bounds)
-	//int maxThreads = std::max(1, (int)omp_get_max_threads());
-	int workerCount = (int)omp_get_max_threads();//std::min((int)omp_get_max_threads(), 8);
-
-	#pragma omp parallel for schedule(dynamic, 1) num_threads(workerCount)
-	for (int taskIndex = 0; taskIndex < taskIndices.size(); taskIndex++)
+	#pragma omp parallel num_threads(workerCount)
 	{
-		const cgltf_mesh* srcMesh = uniqueMeshes[taskIndex];
-		MeshBuildResult& result = buildResults[taskIndex];
-		result.sourceMesh = srcMesh;
+		// Thread-local write buffer reused across all meshes processed by this worker.
+		constexpr size_t kTempWriteBufferSize = 2u * 1024u * 1024u;
+		std::vector<char> threadStreamBuffer(kTempWriteBufferSize);
 
-		// Create a unique temp file for this task
-		wchar_t tempPath[MAX_PATH];
-		GetTempPathW(MAX_PATH, tempPath);
-		wchar_t tempFileName[MAX_PATH];
-		// Use taskIndex as part of the unique identifier
-		swprintf_s(tempFileName, L"%sNYX_TASK_%d.tmp", tempPath, taskIndex);
-		result.tempFilePath = tempFileName;
-
-		// Open the task's temp file stream (binary write)
-		std::ofstream localTempFile(result.tempFilePath, std::ios::out | std::ios::binary | std::ios::trunc);
-		uint64_t localFileCursor = 0;
-
-		// Initialize
-		result.meshData.boundsLS = BoundingSphere(kZero);
-		result.meshData.bboxLS = AxisAlignedBox(kZero);
-
-		Matrix4 identityXform(kIdentity);
-		std::vector<Primitive> primitives(srcMesh->primitives_count);
-		BoundingSphere sphereAccum(kZero);
-		AxisAlignedBox bboxAccum(kZero);
-
-		// Optimization and bounds calculation
-		for (uint32_t p = 0; p < primitives.size(); ++p)
+		#pragma omp for schedule(dynamic, 1)
+		for (int orderIdx = 0; orderIdx < (int)taskIndices.size(); orderIdx++)
 		{
-			OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform, defaultMaterialIdx);
-			sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
-			bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
-		}
-		result.meshData.boundsLS = sphereAccum;
-		result.meshData.bboxLS = bboxAccum;
+			if (hadWriteError.load(std::memory_order_relaxed))
+				continue;
 
-		// Grouping
-		std::map<uint32_t, std::vector<Primitive*>> renderGroups;
-		for (auto& prim : primitives)
-			renderGroups[prim.hash].push_back(&prim);
+			const size_t taskIndex = taskIndices[orderIdx];
+			const cgltf_mesh* srcMesh = uniqueMeshes[taskIndex];
+			MeshBuildResult& result = buildResults[taskIndex];
+			result.sourceMesh = srcMesh;
 
-		// Meshlet build
-		for (auto& iter : renderGroups)
-		{
-			const auto& groupPrims = iter.second;
-			if (groupPrims.empty()) continue;
+			// Create a unique temp file inside this build's isolated temp directory.
+			result.tempFilePath = (tempDirPath / (L"NYX_TASK_" + std::to_wstring(taskIndex) + L".tmp")).wstring();
 
-			MeshletBuildArgs buildArgs = {};
-			buildArgs.meshBufferIndex = 0;
-			buildArgs.materialBufferIndex = groupPrims[0]->materialIdx;
-			buildArgs.psoFlags = groupPrims[0]->psoFlags;
-			// Global offsets are unknown in parallel; set to 0 and patch later
-			buildArgs.baseGroupIndex = 0;
-			buildArgs.baseNodeIndex = 0;
-
-			for (Primitive* draw : groupPrims)
+			// Open the task's temp file stream with the thread-local 2 MB buffer.
+			std::ofstream localTempFile;
+			localTempFile.rdbuf()->pubsetbuf(threadStreamBuffer.data(), static_cast<std::streamsize>(threadStreamBuffer.size()));
+			localTempFile.open(result.tempFilePath, std::ios::out | std::ios::binary | std::ios::trunc);
+			if (!localTempFile)
 			{
-				buildArgs.vertexStride = draw->vertexStride;
-				buildArgs.vertexCount = static_cast<uint32_t>(draw->VB->size() / draw->vertexStride);
-				buildArgs.VBData = draw->VB->data();
-				buildArgs.IBData = draw->IB->data();
-				buildArgs.indexCount = draw->primCount;
+				Utility::Printf("Error: Failed to create temp file %s\n", Utility::WideStringToUTF8(result.tempFilePath).c_str());
+				hadWriteError.store(true, std::memory_order_relaxed);
+				continue;
+			}
+			uint64_t localFileCursor = 0;
 
-				// --- Build meshlets ---
-				auto products = MeshletBuilder::Build(buildArgs);
+			// Initialize
+			result.meshData.boundsLS = BoundingSphere(kZero);
+			result.meshData.bboxLS = AxisAlignedBox(kZero);
 
-				for (auto& group : products.Groups)
+			Matrix4 identityXform(kIdentity);
+			std::vector<Primitive> primitives(srcMesh->primitives_count);
+			BoundingSphere sphereAccum(kZero);
+			AxisAlignedBox bboxAccum(kZero);
+
+			// Optimization and bounds calculation
+			for (uint32_t p = 0; p < primitives.size(); ++p)
+			{
+				OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform, defaultMaterialIdx);
+				sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
+				bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
+			}
+			result.meshData.boundsLS = sphereAccum;
+			result.meshData.bboxLS = bboxAccum;
+
+			// Grouping
+			std::map<uint32_t, std::vector<Primitive*>> renderGroups;
+			for (auto& prim : primitives)
+				renderGroups[prim.hash].push_back(&prim);
+
+			// Meshlet build
+			for (auto& iter : renderGroups)
+			{
+				const auto& groupPrims = iter.second;
+				if (groupPrims.empty()) continue;
+
+				MeshletBuildArgs buildArgs = {};
+				buildArgs.meshBufferIndex = 0;
+				buildArgs.materialBufferIndex = groupPrims[0]->materialIdx;
+				buildArgs.psoFlags = groupPrims[0]->psoFlags;
+				// Global offsets are unknown in parallel; set to 0 and patch later
+				buildArgs.baseGroupIndex = 0;
+				buildArgs.baseNodeIndex = 0;
+
+				for (Primitive* draw : groupPrims)
 				{
-					if (!group.Blob.empty())
+					buildArgs.vertexStride = draw->vertexStride;
+					buildArgs.vertexCount = static_cast<uint32_t>(draw->VB->size() / draw->vertexStride);
+					buildArgs.VBData = draw->VB->data();
+					buildArgs.IBData = draw->IB->data();
+					buildArgs.indexCount = draw->primCount;
+
+					// --- Build meshlets ---
+					auto products = MeshletBuilder::Build(buildArgs);
+
+					for (auto& group : products.Groups)
 					{
-						group.TempFileOffset = localFileCursor; 
-						localTempFile.write(reinterpret_cast<const char*>(group.Blob.data()), group.Blob.size());
-						localFileCursor += group.Blob.size();
-						// Free memory
-						std::vector<uint8_t>().swap(group.Blob);
+						if (!group.Blob.empty())
+						{
+							group.TempFileOffset = localFileCursor;
+							localTempFile.write(reinterpret_cast<const char*>(group.Blob.data()), group.Blob.size());
+							localFileCursor += group.Blob.size();
+							// Free memory
+							std::vector<uint8_t>().swap(group.Blob);
+						}
 					}
+
+					CompiledPrimitive finalPrim = {};
+					finalPrim.rootNodeIndex = 0; // Patch later
+					finalPrim.materialIdx = draw->materialIdx;
+					finalPrim.psoFlags = draw->psoFlags;
+					finalPrim.vertexStride = draw->vertexStride;
+					finalPrim.indexCount = draw->primCount;
+					finalPrim.bboxLS = draw->m_BBoxLS;
+
+					result.meshData.primitives.push_back(finalPrim);
+					result.logicProducts.push_back(std::move(products));
 				}
+			}
 
-				CompiledPrimitive finalPrim = {};
-				finalPrim.rootNodeIndex = 0; // Patch later
-				finalPrim.materialIdx = draw->materialIdx;
-				finalPrim.psoFlags = draw->psoFlags;
-				finalPrim.vertexStride = draw->vertexStride;
-				finalPrim.indexCount = draw->primCount;
-				//finalPrim.boundsLS = draw->m_BoundsLS;
-                finalPrim.bboxLS = draw->m_BBoxLS;
+			localTempFile.close();
+			if (!localTempFile)
+			{
+				Utility::Printf("Error: Failed while writing temp file %s (disk full or I/O error).\n",
+					Utility::WideStringToUTF8(result.tempFilePath).c_str());
+				hadWriteError.store(true, std::memory_order_relaxed);
+				continue;
+			}
 
-				result.meshData.primitives.push_back(finalPrim);
-				result.logicProducts.push_back(std::move(products));
+			// Update and print progress
+			uint32_t current = ++processedCount;
+			uint32_t step = std::max(1u, totalMeshes / 20);
+			if (current % step == 0 || current == totalMeshes)
+			{
+				float percent = (float)current / totalMeshes * 100.0f;
+				Utility::Printf("Compiling Meshes: %u/%u (%.1f%%)\n", current, totalMeshes, percent);
 			}
 		}
+	}
 
-		localTempFile.close();
+	if (hadWriteError.load(std::memory_order_relaxed))
+	{
+		streamCtx.CleanupTempFiles();
+		return false;
+	}
 
-		// Update and print progress
-		uint32_t current = ++processedCount;
-		uint32_t step = std::max(1u, totalMeshes / 20);
-		if (current % step == 0 || current == totalMeshes)
-		{
-			float percent = (float)current / totalMeshes * 100.0f;
-			Utility::Printf("Compiling Meshes: %u/%u (%.1f%%)\n", current, totalMeshes, percent);
-		}
-	};
-
-	// Serial commit and patch
+	// Serial commit and patch (strictly original 0..N-1 order for deterministic output)
 	for (auto& result : buildResults)
 	{
 		streamCtx.TempFilesToClean.push_back(result.tempFilePath);
@@ -295,12 +549,14 @@ static void ParallelCompileMeshes(
 			modelData.m_TriangleCount += finalPrim.indexCount / 3;
 		}
 
+		// Release intermediate build products immediately to reduce peak RAM during commit.
+		std::vector<MeshletBuildProducts>().swap(result.logicProducts);
+
 		// Store in cache
 		meshCache[result.sourceMesh] = std::move(result.meshData);
-
-		//localTempFileIn.close();
-		//_wremove(result.tempFilePath.c_str());
 	}
+
+	return true;
 }
 
 /**
@@ -899,7 +1155,8 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 	// Compile geometry in parallel (heavy lifting)
 	if (!meshRequests.empty())
 	{
-		ParallelCompileMeshes(model, meshCache, data, meshRequests, defaultMaterialIdx, streamCtx);
+		if (!ParallelCompileMeshes(model, meshCache, data, meshRequests, defaultMaterialIdx, streamCtx))
+			return false;
 	}
 	Utility::Printf("Total triangles built: %llu\n", model.m_TriangleCount);
 
@@ -1026,14 +1283,9 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
     header.rootPageCount = data.m_RootPageCount;
 	auto CleanupTempFiles = [&]()
 		{
-			if (streamCtx.TempFilesToClean.empty()) return;
-			Utility::Printf("Deleting temp files...\n");
-			#pragma omp parallel for schedule(dynamic)
-			for (int i = 0; i < (int)streamCtx.TempFilesToClean.size(); ++i)
-			{
-				_wremove(streamCtx.TempFilesToClean[i].c_str());
-			}
-			streamCtx.TempFilesToClean.clear();
+			if (streamCtx.TempFilesToClean.empty() && streamCtx.TempDirectory.empty()) return;
+			Utility::Printf("Cleaning up remaining temp files...\n");
+			streamCtx.CleanupTempFiles();
 		};
 
 	auto CheckedU32 = [&](size_t value, const char* label, uint32_t& out) -> bool
@@ -1153,140 +1405,117 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 		pageCompressionInfos.resize(header.pageCount);
 
 	// -------------------------------------------------------------
-	// Write header + metadata (reserve compression table)
+	// Stream header + metadata + compressed pages to a staging file via WriteFile
+	// (no MapViewOfFile, no worst-case pre-allocation, bounded in-flight memory)
 	// -------------------------------------------------------------
-	uint64_t maxCompressedSize = 0;
+	uint64_t maxPerPage = 0;
 	if (header.pageCount > 0)
 	{
-		const uint64_t maxPerPage = static_cast<uint64_t>(LZ4_compressBound((int)pageSize));
-		if (maxPerPage == 0 || header.pageCount > (std::numeric_limits<uint64_t>::max() / maxPerPage))
+		maxPerPage = static_cast<uint64_t>(LZ4_compressBound((int)pageSize));
+		if (maxPerPage == 0)
 		{
-			Utility::Printf("Error: Compressed geometry size overflow.\n");
+			Utility::Printf("Error: Invalid LZ4 page compression bound.\n");
 			CleanupTempFiles();
 			return false;
 		}
-		maxCompressedSize = maxPerPage * header.pageCount;
 	}
 
+	const std::wstring stagingPath = filePath + L".building";
 	HANDLE hFile = INVALID_HANDLE_VALUE;
-	HANDLE hMapping = NULL;
-	uint8_t* pMappedData = nullptr;
-    bool saveSucceeded = false;
 
 	auto CleanupFileHandles = [&]()
 		{
-			if (pMappedData) UnmapViewOfFile(pMappedData);
-			if (hMapping) CloseHandle(hMapping);
-			if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
-			pMappedData = nullptr;
-			hMapping = NULL;
-			hFile = INVALID_HANDLE_VALUE;
-            if (!saveSucceeded) _wremove(filePath.c_str());
+			if (hFile != INVALID_HANDLE_VALUE)
+			{
+				CloseHandle(hFile);
+				hFile = INVALID_HANDLE_VALUE;
+			}
+			DeleteFileW(stagingPath.c_str());
 		};
 
-	hFile = CreateFileW(filePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (hFile == INVALID_HANDLE_VALUE) { CleanupTempFiles(); return false; }
-
-	// Pre-extend file size
-	if (geometryBlobOffset > std::numeric_limits<uint64_t>::max() - maxCompressedSize)
+	hFile = CreateFileW(
+		stagingPath.c_str(),
+		GENERIC_READ | GENERIC_WRITE,
+		0,
+		nullptr,
+		CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+		nullptr);
+	if (hFile == INVALID_HANDLE_VALUE)
 	{
-		Utility::Printf("Error: Final file size overflow.\n");
-		CleanupFileHandles();
+		Utility::Printf("Error: Failed to create output staging file (Win32 error %lu).\n", GetLastError());
 		CleanupTempFiles();
 		return false;
 	}
-	const uint64_t finalFileSize = geometryBlobOffset + maxCompressedSize; // allocate worst-case size
-    if (finalFileSize > INT64_MAX)
-    {
-        CleanupFileHandles(); CleanupTempFiles(); return false;
-    }
-	LARGE_INTEGER liSize;
-	liSize.QuadPart = finalFileSize;
-	if (!SetFilePointerEx(hFile, liSize, NULL, FILE_BEGIN) || !SetEndOfFile(hFile))
+
+	constexpr size_t kWriteBufferBytes = 8u * 1024u * 1024u; // 8 MB sequential write buffer
+	BufferedFileWriter writer(hFile, kWriteBufferBytes);
+
+	// Write header with zeroed magic first; real header is written back after all data flushes.
+	FileHeader placeholderHeader = header;
+	std::memset(placeholderHeader.id, 0, sizeof(placeholderHeader.id));
+
+	bool metadataOk = true;
+	auto WriteMeta = [&](const void* src, size_t size)
+		{
+			if (metadataOk && size > 0)
+				metadataOk = writer.Write(src, size);
+		};
+
+	WriteMeta(&placeholderHeader, sizeof(FileHeader));
+	WriteMeta(data.m_SceneGraph.data(), header.numNodes * sizeof(GraphNode));
+	for (const Mesh* mesh : data.m_Meshes)
 	{
-		Utility::Printf("Error: Failed to resize output file.\n");
-		CleanupFileHandles();
-		CleanupTempFiles();
-		return false;
-	}
-
-	hMapping = CreateFileMappingW(hFile, NULL, PAGE_READWRITE, 0, 0, NULL);
-	if (!hMapping) {
-		CleanupFileHandles();
-		CleanupTempFiles();
-		return false;
-	}
-
-	pMappedData = (uint8_t*)MapViewOfFile(hMapping, FILE_MAP_WRITE, 0, 0, 0);
-	if (!pMappedData) {
-		CleanupFileHandles();
-		CleanupTempFiles();
-		return false;
-	}
-
-	// Write header and metadata
-	// -------------------------------------------------------------
-	uint8_t* pCursor = pMappedData;
-	auto Write = [&](const void* src, size_t size) 
-		{
-			if (size) std::memcpy(pCursor, src, size);
-			pCursor += size;
-		};
-
-	auto WriteZeros = [&](uint64_t size) {
-		constexpr size_t kZeroChunk = 64 * 1024;
-		static const std::vector<char> kZeros(kZeroChunk, 0);
-		while (size > 0)
-		{
-			const size_t chunk = (size_t)std::min<uint64_t>(size, kZeros.size());
-			Write(kZeros.data(), chunk);
-			size -= chunk;
-		}
-		};
-
-	Write(&header, sizeof(FileHeader));
-    std::memset(pMappedData, 0, 4);
-	Write(data.m_SceneGraph.data(), header.numNodes * sizeof(GraphNode));
-	for (const Mesh* mesh : data.m_Meshes) {
 		const size_t meshSize = sizeof(Mesh) + sizeof(Mesh::Draw) * (mesh->numDraws - 1);
-		Write(mesh, meshSize);
+		WriteMeta(mesh, meshSize);
 	}
-	Write(data.m_MaterialConstants.data(), header.numMaterials * sizeof(MaterialConstants));
-	Write(data.m_MaterialTextureBindings.data(), header.numMaterialBindings * sizeof(MaterialTextureBindingData));
-	for (uint32_t i = 0; i < header.numTextures; ++i) {
+	WriteMeta(data.m_MaterialConstants.data(), header.numMaterials * sizeof(MaterialConstants));
+	WriteMeta(data.m_MaterialTextureBindings.data(), header.numMaterialBindings * sizeof(MaterialTextureBindingData));
+	for (uint32_t i = 0; i < header.numTextures; ++i)
+	{
 		const std::string& str = data.m_TextureNames[i];
-		Write(str.c_str(), str.size() + 1);
+		WriteMeta(str.c_str(), str.size() + 1);
 	}
-	Write(data.m_TextureOptions.data(), header.numTextures * sizeof(uint8_t));
+	WriteMeta(data.m_TextureOptions.data(), header.numTextures * sizeof(uint8_t));
 
-	if (header.numAnimations > 0) {
-		Write(data.m_AnimationKeyFrameData.data(), header.keyFrameDataSize);
-		Write(data.m_AnimationCurves.data(), header.numAnimationCurves * sizeof(AnimationCurve));
-		Write(data.m_Animations.data(), header.numAnimations * sizeof(AnimationSet));
+	if (header.numAnimations > 0)
+	{
+		WriteMeta(data.m_AnimationKeyFrameData.data(), header.keyFrameDataSize);
+		WriteMeta(data.m_AnimationCurves.data(), header.numAnimationCurves * sizeof(AnimationCurve));
+		WriteMeta(data.m_Animations.data(), header.numAnimations * sizeof(AnimationSet));
 	}
-	if (header.numJoints) {
-		Write(data.m_JointIndices.data(), header.numJoints * sizeof(uint16_t));
-		Write(data.m_JointIBMs.data(), header.numJoints * sizeof(Matrix4));
+	if (header.numJoints)
+	{
+		WriteMeta(data.m_JointIndices.data(), header.numJoints * sizeof(uint16_t));
+		WriteMeta(data.m_JointIBMs.data(), header.numJoints * sizeof(Matrix4));
 	}
-	if (header.numCameras) {
-		Write(data.m_Cameras.data(), header.numCameras * sizeof(CameraData));
+	if (header.numCameras)
+	{
+		WriteMeta(data.m_Cameras.data(), header.numCameras * sizeof(CameraData));
 	}
-	if (header.groupCount > 0) Write(data.m_GroupInfos.data(), header.groupCount * sizeof(GroupMetadata));
-	if (header.hierarchyNodeCount > 0) Write(data.m_Nodes.data(), header.hierarchyNodeCount * sizeof(HierarchyNode));
-	if (header.pageCount > 0) Write(data.m_Pages.data(), header.pageCount * sizeof(PageMetadata));
+	if (header.groupCount > 0) WriteMeta(data.m_GroupInfos.data(), header.groupCount * sizeof(GroupMetadata));
+	if (header.hierarchyNodeCount > 0) WriteMeta(data.m_Nodes.data(), header.hierarchyNodeCount * sizeof(HierarchyNode));
+	if (header.pageCount > 0) WriteMeta(data.m_Pages.data(), header.pageCount * sizeof(PageMetadata));
 
-	Write(data.m_PageGroupIndices.data(), uint64_t(header.groupCount) * sizeof(uint32_t));
+	WriteMeta(data.m_PageGroupIndices.data(), uint64_t(header.groupCount) * sizeof(uint32_t));
 
 	uint64_t pageCompressionInfoOffset = 0;
 	if (header.pageCount > 0)
 	{
-		pageCompressionInfoOffset = (uint64_t)(pCursor - pMappedData);
-		WriteZeros(header.pageCount * sizeof(PageCompressionInfo));
+		pageCompressionInfoOffset = writer.TotalWritten();
+		if (metadataOk)
+			metadataOk = writer.WriteZeros(static_cast<uint64_t>(header.pageCount) * sizeof(PageCompressionInfo));
 	}
 
-	// Verify metadata size matches expected blob offset
-	const uint64_t currentOffset = (uint64_t)(pCursor - pMappedData);
-	if (currentOffset != geometryBlobOffset)
+	if (!metadataOk || !writer.Flush())
+	{
+		Utility::Printf("Error: Failed to write model metadata (Win32 error %lu).\n", GetLastError());
+		CleanupFileHandles();
+		CleanupTempFiles();
+		return false;
+	}
+
+	if (writer.TotalWritten() != geometryBlobOffset)
 	{
 		Utility::Printf("Error: Metadata size mismatch.\n");
 		CleanupFileHandles();
@@ -1295,182 +1524,497 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 	}
 
 	// -------------------------------------------------------------
-	// Compress geometry pages in parallel (low memory, write directly to disk)
+	// Compress geometry pages in parallel with bounded recycled buffers,
+	// stream sequentially to disk on this thread, and delete temp files
+	// as soon as their last referencing page finishes reading.
 	// -------------------------------------------------------------
-	std::atomic<uint64_t> compressedWriteOffset{ 0 };
+	uint64_t compressedWriteOffset = 0;
 	if (header.pageCount > 0)
 	{
-		std::atomic<bool> hadError{ false };
-		uint8_t* pBlobBase = pMappedData + geometryBlobOffset;
+		const uint32_t pageCount = header.pageCount;
 
-        const uint32_t pageCount = header.pageCount;
-        // FinalizeGeometryPacking guarantees one source job per GroupId.
-        std::vector<uint32_t> jobIndices(header.groupCount);
-        for (uint32_t index = 0; index < streamCtx.PendingWrites.size(); ++index)
-        {
-            const auto& job = streamCtx.PendingWrites[index];
-            jobIndices[job.GroupId] = index;
-        }
-
-		std::atomic<uint32_t> completedPages = 0;
-		const uint32_t reportStep = std::max(1u, pageCount / 20);
-
-		Utility::Printf("Compressing geometry pages (Total: %llu MB)...\n", uncompressedSize / (1024 * 1024));
-		#pragma omp parallel for schedule(dynamic)
-		for (int pageIdx = 0; pageIdx < (int)pageCount; ++pageIdx)
+		// FinalizeGeometryPacking guarantees one source job per GroupId.
+		std::vector<uint32_t> jobIndices(header.groupCount, UINT32_MAX);
+		for (uint32_t index = 0; index < streamCtx.PendingWrites.size(); ++index)
 		{
-			if (hadError.load(std::memory_order_relaxed)) continue;
-			std::vector<uint8_t> pageBuffer(pageSize, 0);
-
-			bool pageError = false;
-            std::ifstream localStream;
-            const std::wstring* currentSource = nullptr;
-			for (uint32_t ref = data.m_Pages[pageIdx].FirstGroupRef;
-                ref < data.m_Pages[pageIdx].FirstGroupRef + data.m_Pages[pageIdx].GroupCount; ++ref)
+			const auto& job = streamCtx.PendingWrites[index];
+			if (job.GroupId >= header.groupCount)
 			{
-				const uint32_t groupId = data.m_PageGroupIndices[ref];
-                const auto& job = streamCtx.PendingWrites[jobIndices[groupId]];
-                uint8_t* pDest = pageBuffer.data() + data.m_GroupInfos[groupId].OffsetInPage;
+				Utility::Printf("Error: Invalid GroupId %u in PendingWrites.\n", job.GroupId);
+				CleanupFileHandles();
+				CleanupTempFiles();
+				return false;
+			}
+			jobIndices[job.GroupId] = index;
+		}
 
+		// Map cleanable temp files to indices and count group references so each
+		// NYX_TASK_*.tmp file can be deleted immediately once all its pages are read.
+		std::vector<std::wstring> cleanFilePaths;
+		cleanFilePaths.reserve(streamCtx.TempFilesToClean.size());
+		std::unordered_map<std::wstring, int32_t> cleanPathToIndex;
+		cleanPathToIndex.reserve(streamCtx.TempFilesToClean.size());
+		for (const auto& path : streamCtx.TempFilesToClean)
+		{
+			if (path.empty()) continue;
+			const int32_t nextIdx = static_cast<int32_t>(cleanFilePaths.size());
+			if (cleanPathToIndex.emplace(path, nextIdx).second)
+				cleanFilePaths.push_back(path);
+		}
+
+		std::vector<int32_t> jobCleanIdx(streamCtx.PendingWrites.size(), -1);
+		for (size_t i = 0; i < streamCtx.PendingWrites.size(); ++i)
+		{
+			auto it = cleanPathToIndex.find(streamCtx.PendingWrites[i].TempSourcePath);
+			if (it != cleanPathToIndex.end())
+				jobCleanIdx[i] = it->second;
+		}
+
+		std::unique_ptr<std::atomic<uint32_t>[]> remainingGroupRefs;
+		if (!cleanFilePaths.empty())
+		{
+			remainingGroupRefs = std::make_unique<std::atomic<uint32_t>[]>(cleanFilePaths.size());
+			for (size_t i = 0; i < cleanFilePaths.size(); ++i)
+				remainingGroupRefs[i].store(0, std::memory_order_relaxed);
+
+			for (uint32_t p = 0; p < pageCount; ++p)
+			{
+				const uint32_t firstRef = data.m_Pages[p].FirstGroupRef;
+				const uint32_t endRef = firstRef + data.m_Pages[p].GroupCount;
+				for (uint32_t ref = firstRef; ref < endRef; ++ref)
 				{
-                    // Adjacent groups usually share a primitive source file. Reuse its handle
-                    // within this page without keeping an unbounded per-worker handle cache.
-                    if (!currentSource || *currentSource != job.TempSourcePath)
-                    {
-                        localStream.close();
-                        localStream.clear();
-                        localStream.open(job.TempSourcePath, std::ios::in | std::ios::binary);
-                        currentSource = &job.TempSourcePath;
-                    }
-					if (!localStream) 
-					{ 
-						Utility::Printf("Error: Failed to open temp file %s for reading.\n", Utility::WideStringToUTF8(job.TempSourcePath).c_str());
-						pageError = true;
-						break; 
-					}
-
-					localStream.seekg(job.SourceOffset);
-					localStream.read(reinterpret_cast<char*>(pDest), job.SizeBytes);
-					if (!localStream) 
-					{ 
-						Utility::Printf("Error: Failed to read data from temp file %s.\n", Utility::WideStringToUTF8(job.TempSourcePath).c_str());
-						pageError = true;
-						break; 
-					}
-
-					if (job.SizeBytes >= sizeof(GroupHeader))
+					const uint32_t groupId = data.m_PageGroupIndices[ref];
+					const uint32_t jobIdx = jobIndices[groupId];
+					if (jobIdx == UINT32_MAX)
 					{
-						auto* gHeader = reinterpret_cast<GroupHeader*>(pDest);
-						if (uint64_t(gHeader->MeshletCount) * sizeof(MeshletHeader) > job.SizeBytes - sizeof(GroupHeader))
-                        { pageError = true; break; }
-                        auto* mHeaders = reinterpret_cast<MeshletHeader*>(pDest + sizeof(GroupHeader));
-						for (uint32_t m = 0; m < gHeader->MeshletCount; ++m)
-						{
-							if (mHeaders[m].RefineGroupIndex != 0xFFFFFFFF)
-							{
-								const uint64_t patched = uint64_t(mHeaders[m].RefineGroupIndex) + job.BaseGroupIndexPatchValue;
-                                if (patched >= header.groupCount) { pageError = true; break; }
-                                mHeaders[m].RefineGroupIndex = static_cast<uint32_t>(patched);
-							}
-						}
+						Utility::Printf("Error: Missing PendingGroupWrite for GroupId %u.\n", groupId);
+						CleanupFileHandles();
+						CleanupTempFiles();
+						return false;
 					}
-                    else { pageError = true; }
+					const int32_t cleanIdx = jobCleanIdx[jobIdx];
+					if (cleanIdx >= 0)
+						remainingGroupRefs[cleanIdx].fetch_add(1, std::memory_order_relaxed);
 				}
 			}
 
-			if (pageError)
+			// Delete any empty/unreferenced temp files right away.
+			for (size_t i = 0; i < cleanFilePaths.size(); ++i)
 			{
-                Utility::Printf("Error: Invalid source data or refinement reference on page %d\n", pageIdx);
-				hadError.store(true, std::memory_order_relaxed);
-				continue;
-			}
-
-			std::vector<char> compressed((size_t)LZ4_compressBound((int)pageSize));
-			const int compressedSize = LZ4_compress_default(
-				reinterpret_cast<const char*>(pageBuffer.data()),
-				compressed.data(),
-				(int)pageSize,
-				(int)compressed.size());
-			if (compressedSize <= 0)
-			{
-				Utility::Printf("Error: LZ4 compression failed on page %d.\n", pageIdx);
-				hadError.store(true, std::memory_order_relaxed);
-				continue;
-			}
-
-			const uint64_t pageOffset = compressedWriteOffset.fetch_add((uint64_t)compressedSize);
-			if (pageOffset + (uint64_t)compressedSize > maxCompressedSize)
-			{
-				Utility::Printf("Error: Compressed data exceeds reserved size on page %d.\n", pageIdx);
-				hadError.store(true, std::memory_order_relaxed);
-				continue;
-			}
-			pageCompressionInfos[pageIdx].CompressedOffset = pageOffset;
-			pageCompressionInfos[pageIdx].CompressedSize = (uint32_t)compressedSize;
-
-			std::memcpy(pBlobBase + pageOffset, compressed.data(), compressedSize);
-
-			const uint32_t done = ++completedPages;
-			if ((done % reportStep) == 0 || done == pageCount)
-			{
-				const float percent = (float)done / (float)pageCount * 100.0f;
-				Utility::Printf("Compressing Pages: %u/%u (%.1f%%)\n", done, pageCount, percent);
+				if (remainingGroupRefs[i].load(std::memory_order_relaxed) == 0)
+					DeleteFileW(cleanFilePaths[i].c_str());
 			}
 		}
 
-		if (hadError.load(std::memory_order_relaxed))
+		struct CompressedPageSlot
 		{
-			Utility::Printf("Error: Geometry compression failed. Aborting save.\n");
+			uint32_t PageIndex = 0;
+			uint32_t CompressedSize = 0;
+			std::vector<char> Buffer;
+		};
+
+		const uint32_t workerCount = std::max(1u, std::min<uint32_t>(pageCount, static_cast<uint32_t>(GetBuildWorkerCount(16))));
+		const size_t queueCapacity = std::max<size_t>(static_cast<size_t>(workerCount) * 4u, 64u);
+
+		std::deque<CompressedPageSlot> freeSlots;
+		std::deque<CompressedPageSlot> readySlots;
+		for (size_t i = 0; i < queueCapacity; ++i)
+		{
+			CompressedPageSlot slot;
+			slot.Buffer.resize(static_cast<size_t>(maxPerPage));
+			freeSlots.push_back(std::move(slot));
+		}
+
+		std::mutex queueMutex;
+		std::condition_variable cvFree;
+		std::condition_variable cvReady;
+		std::atomic<uint32_t> nextPageIdx{ 0 };
+		std::atomic<bool> hadError{ false };
+		uint32_t activeWorkers = workerCount;
+
+		auto SignalError = [&]()
+			{
+				hadError.store(true, std::memory_order_release);
+				{
+					std::lock_guard<std::mutex> lock(queueMutex);
+				}
+				cvFree.notify_all();
+				cvReady.notify_all();
+			};
+
+		Utility::Printf("Compressing & streaming geometry pages (Total: %llu MB, %u workers, %zu-slot queue)...\n",
+			uncompressedSize / (1024 * 1024), workerCount, queueCapacity);
+
+		std::vector<std::thread> workers;
+		workers.reserve(workerCount);
+		for (uint32_t w = 0; w < workerCount; ++w)
+		{
+			workers.emplace_back([&]()
+				{
+					// Thread-local reusable buffers: allocated once per worker thread.
+					std::vector<uint8_t> pageBuffer(pageSize, 0);
+					std::vector<std::pair<int32_t, uint32_t>> pageFileUses;
+					pageFileUses.reserve(16);
+
+					HANDLE hSource = INVALID_HANDLE_VALUE;
+					int32_t cachedCleanIdx = -1;
+					const std::wstring* currentSource = nullptr;
+
+					auto CloseCachedSource = [&]()
+						{
+							if (hSource != INVALID_HANDLE_VALUE)
+							{
+								CloseHandle(hSource);
+								hSource = INVALID_HANDLE_VALUE;
+							}
+							cachedCleanIdx = -1;
+							currentSource = nullptr;
+						};
+
+					while (!hadError.load(std::memory_order_acquire))
+					{
+						const uint32_t pageIdx = nextPageIdx.fetch_add(1, std::memory_order_relaxed);
+						if (pageIdx >= pageCount)
+							break;
+
+						bool pageError = false;
+						uint32_t initializedEnd = 0;
+						pageFileUses.clear();
+
+						const uint32_t firstRef = data.m_Pages[pageIdx].FirstGroupRef;
+						const uint32_t endRef = firstRef + data.m_Pages[pageIdx].GroupCount;
+						for (uint32_t ref = firstRef; ref < endRef; ++ref)
+						{
+							const uint32_t groupId = data.m_PageGroupIndices[ref];
+							const uint32_t jobIdx = jobIndices[groupId];
+							if (jobIdx == UINT32_MAX)
+							{
+								pageError = true;
+								break;
+							}
+							const auto& job = streamCtx.PendingWrites[jobIdx];
+							const uint32_t offsetInPage = data.m_GroupInfos[groupId].OffsetInPage;
+							if (offsetInPage > pageSize || job.SizeBytes > pageSize - offsetInPage)
+							{
+								pageError = true;
+								break;
+							}
+
+							if (offsetInPage > initializedEnd)
+								std::memset(pageBuffer.data() + initializedEnd, 0, offsetInPage - initializedEnd);
+
+							uint8_t* pDest = pageBuffer.data() + offsetInPage;
+
+							// Adjacent groups usually share a source file. Open with FILE_SHARE_DELETE
+							// so incremental deletion never fails with sharing violations.
+							if (!currentSource || *currentSource != job.TempSourcePath)
+							{
+								CloseCachedSource();
+								hSource = CreateFileW(
+									job.TempSourcePath.c_str(),
+									GENERIC_READ,
+									FILE_SHARE_READ | FILE_SHARE_DELETE,
+									nullptr,
+									OPEN_EXISTING,
+									FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+									nullptr);
+								if (hSource == INVALID_HANDLE_VALUE)
+								{
+									Utility::Printf("Error: Failed to open temp file %s for reading (Win32 error %lu).\n",
+										Utility::WideStringToUTF8(job.TempSourcePath).c_str(), GetLastError());
+									pageError = true;
+									break;
+								}
+								currentSource = &job.TempSourcePath;
+								cachedCleanIdx = jobCleanIdx[jobIdx];
+							}
+
+							if (!ReadExactBytesAt(hSource, job.SourceOffset, pDest, job.SizeBytes))
+							{
+								Utility::Printf("Error: Failed to read data from temp file %s (Win32 error %lu).\n",
+									Utility::WideStringToUTF8(job.TempSourcePath).c_str(), GetLastError());
+								pageError = true;
+								break;
+							}
+
+							initializedEnd = std::max(initializedEnd, offsetInPage + static_cast<uint32_t>(job.SizeBytes));
+
+							const int32_t cleanIdx = jobCleanIdx[jobIdx];
+							if (cleanIdx >= 0)
+							{
+								if (!pageFileUses.empty() && pageFileUses.back().first == cleanIdx)
+								{
+									++pageFileUses.back().second;
+								}
+								else
+								{
+									bool found = false;
+									for (auto& entry : pageFileUses)
+									{
+										if (entry.first == cleanIdx)
+										{
+											++entry.second;
+											found = true;
+											break;
+										}
+									}
+									if (!found)
+										pageFileUses.emplace_back(cleanIdx, 1u);
+								}
+							}
+
+							if (job.SizeBytes >= sizeof(GroupHeader))
+							{
+								auto* gHeader = reinterpret_cast<GroupHeader*>(pDest);
+								if (uint64_t(gHeader->MeshletCount) * sizeof(MeshletHeader) > job.SizeBytes - sizeof(GroupHeader))
+								{
+									pageError = true;
+									break;
+								}
+								auto* mHeaders = reinterpret_cast<MeshletHeader*>(pDest + sizeof(GroupHeader));
+								for (uint32_t m = 0; m < gHeader->MeshletCount; ++m)
+								{
+									if (mHeaders[m].RefineGroupIndex != 0xFFFFFFFF)
+									{
+										const uint64_t patched = uint64_t(mHeaders[m].RefineGroupIndex) + job.BaseGroupIndexPatchValue;
+										if (patched >= header.groupCount)
+										{
+											pageError = true;
+											break;
+										}
+										mHeaders[m].RefineGroupIndex = static_cast<uint32_t>(patched);
+									}
+								}
+								if (pageError)
+									break;
+							}
+							else
+							{
+								pageError = true;
+								break;
+							}
+						}
+
+						if (pageError)
+						{
+							Utility::Printf("Error: Invalid source data or refinement reference on page %u\n", pageIdx);
+							SignalError();
+							break;
+						}
+
+						// Zero only the trailing padding bytes not overwritten by groups.
+						if (initializedEnd < pageSize)
+							std::memset(pageBuffer.data() + initializedEnd, 0, pageSize - initializedEnd);
+
+						// Release source file refcounts and delete completed temp files immediately
+						// to cut peak disk usage during large scene builds.
+						if (remainingGroupRefs)
+						{
+							for (const auto& [cleanIdx, usedCount] : pageFileUses)
+							{
+								const uint32_t prev = remainingGroupRefs[cleanIdx].fetch_sub(usedCount, std::memory_order_acq_rel);
+								if (prev == usedCount)
+								{
+									if (cachedCleanIdx == cleanIdx)
+										CloseCachedSource();
+									DeleteFileW(cleanFilePaths[cleanIdx].c_str());
+								}
+							}
+							if (cachedCleanIdx >= 0 &&
+								remainingGroupRefs[cachedCleanIdx].load(std::memory_order_acquire) == 0)
+							{
+								CloseCachedSource();
+							}
+						}
+
+						// Acquire a recycled compressed buffer slot (backpressure when writer is busy).
+						CompressedPageSlot slot;
+						{
+							std::unique_lock<std::mutex> lock(queueMutex);
+							cvFree.wait(lock, [&]() {
+								return !freeSlots.empty() || hadError.load(std::memory_order_acquire);
+							});
+							if (hadError.load(std::memory_order_acquire))
+								break;
+							slot = std::move(freeSlots.front());
+							freeSlots.pop_front();
+						}
+
+						const int compressedSize = LZ4_compress_default(
+							reinterpret_cast<const char*>(pageBuffer.data()),
+							slot.Buffer.data(),
+							static_cast<int>(pageSize),
+							static_cast<int>(slot.Buffer.size()));
+						if (compressedSize <= 0 || static_cast<uint64_t>(compressedSize) > maxPerPage)
+						{
+							Utility::Printf("Error: LZ4 compression failed on page %u.\n", pageIdx);
+							{
+								std::lock_guard<std::mutex> lock(queueMutex);
+								freeSlots.push_back(std::move(slot));
+							}
+							SignalError();
+							break;
+						}
+
+						slot.PageIndex = pageIdx;
+						slot.CompressedSize = static_cast<uint32_t>(compressedSize);
+
+						{
+							std::lock_guard<std::mutex> lock(queueMutex);
+							readySlots.push_back(std::move(slot));
+						}
+						cvReady.notify_one();
+					}
+
+					CloseCachedSource();
+
+					{
+						std::lock_guard<std::mutex> lock(queueMutex);
+						--activeWorkers;
+					}
+					cvReady.notify_all();
+				});
+		}
+
+		// Dedicated sequential writer loop on the calling thread.
+		uint32_t completedPages = 0;
+		const uint32_t reportStep = std::max(1u, pageCount / 20);
+		while (true)
+		{
+			CompressedPageSlot slot;
+			{
+				std::unique_lock<std::mutex> lock(queueMutex);
+				cvReady.wait(lock, [&]() {
+					return !readySlots.empty() || activeWorkers == 0 || hadError.load(std::memory_order_acquire);
+				});
+				if (hadError.load(std::memory_order_acquire))
+					break;
+				if (readySlots.empty())
+				{
+					if (activeWorkers == 0)
+						break;
+					continue;
+				}
+				slot = std::move(readySlots.front());
+				readySlots.pop_front();
+			}
+
+			if (compressedWriteOffset > static_cast<uint64_t>(INT64_MAX) - geometryBlobOffset - slot.CompressedSize)
+			{
+				Utility::Printf("Error: Output file size overflow while writing page %u.\n", slot.PageIndex);
+				{
+					std::lock_guard<std::mutex> lock(queueMutex);
+					freeSlots.push_back(std::move(slot));
+				}
+				SignalError();
+				break;
+			}
+
+			pageCompressionInfos[slot.PageIndex].CompressedOffset = compressedWriteOffset;
+			pageCompressionInfos[slot.PageIndex].CompressedSize = slot.CompressedSize;
+
+			if (!writer.Write(slot.Buffer.data(), slot.CompressedSize))
+			{
+				Utility::Printf("Error: WriteFile failed on page %u (Win32 error %lu).\n",
+					slot.PageIndex, GetLastError());
+				{
+					std::lock_guard<std::mutex> lock(queueMutex);
+					freeSlots.push_back(std::move(slot));
+				}
+				SignalError();
+				break;
+			}
+
+			compressedWriteOffset += slot.CompressedSize;
+
+			{
+				std::lock_guard<std::mutex> lock(queueMutex);
+				freeSlots.push_back(std::move(slot));
+			}
+			cvFree.notify_one();
+
+			++completedPages;
+			if ((completedPages % reportStep) == 0 || completedPages == pageCount)
+			{
+				const float percent = (float)completedPages / (float)pageCount * 100.0f;
+				Utility::Printf("Compressing & Writing Pages: %u/%u (%.1f%%)\n", completedPages, pageCount, percent);
+			}
+		}
+
+		for (auto& worker : workers)
+		{
+			if (worker.joinable())
+				worker.join();
+		}
+
+		if (hadError.load(std::memory_order_acquire) || completedPages != pageCount)
+		{
+			Utility::Printf("Error: Geometry compression/streaming failed. Aborting save.\n");
+			CleanupFileHandles();
+			CleanupTempFiles();
+			return false;
+		}
+
+		if (!writer.Flush())
+		{
+			Utility::Printf("Error: Failed to flush compressed geometry data (Win32 error %lu).\n", GetLastError());
 			CleanupFileHandles();
 			CleanupTempFiles();
 			return false;
 		}
 	}
 
-	header.geometryBlobSize = compressedWriteOffset.load();
+	header.geometryBlobSize = compressedWriteOffset;
 
-	Utility::Printf("Total compressed geometry size: %llu MB\n", compressedWriteOffset.load() / (1024 * 1024));
+	Utility::Printf("Total compressed geometry size: %llu MB\n", compressedWriteOffset / (1024 * 1024));
 
-	// Write back header and compression table
-	pCursor = pMappedData;
-	Write(&header, sizeof(FileHeader));
+	// Backfill real header (including "MINI" magic and final blob size) and compression table.
+	if (!WriteAllBytesAt(hFile, 0, &header, sizeof(FileHeader)))
+	{
+		Utility::Printf("Error: Failed to write back FileHeader (Win32 error %lu).\n", GetLastError());
+		CleanupFileHandles();
+		CleanupTempFiles();
+		return false;
+	}
 	if (header.pageCount > 0)
 	{
-		pCursor = pMappedData + pageCompressionInfoOffset;
-		Write(pageCompressionInfos.data(), header.pageCount * sizeof(PageCompressionInfo));
+		if (!WriteAllBytesAt(
+				hFile,
+				pageCompressionInfoOffset,
+				pageCompressionInfos.data(),
+				static_cast<size_t>(header.pageCount) * sizeof(PageCompressionInfo)))
+		{
+			Utility::Printf("Error: Failed to write back PageCompressionInfo table (Win32 error %lu).\n", GetLastError());
+			CleanupFileHandles();
+			CleanupTempFiles();
+			return false;
+		}
 	}
 
-	if (!FlushViewOfFile(pMappedData, 0))
+	if (!FlushFileBuffers(hFile))
 	{
-		Utility::Printf("Failed to flush view of file: %d\n", GetLastError());
-        CleanupFileHandles(); CleanupTempFiles(); return false;
+		Utility::Printf("Error: FlushFileBuffers failed (Win32 error %lu).\n", GetLastError());
+		CleanupFileHandles();
+		CleanupTempFiles();
+		return false;
 	}
 
-	UnmapViewOfFile(pMappedData);
-	pMappedData = nullptr;
-	CloseHandle(hMapping);
-	hMapping = NULL;
+	CloseHandle(hFile);
+	hFile = INVALID_HANDLE_VALUE;
 
-	LARGE_INTEGER finalliSize;
-	finalliSize.QuadPart = geometryBlobOffset + compressedWriteOffset.load();
-	if (!SetFilePointerEx(hFile, finalliSize, NULL, FILE_BEGIN)) {
-		Utility::Printf("SetFilePointerEx failed: %lu\n", GetLastError());
-        CleanupFileHandles(); CleanupTempFiles(); return false;
+	if (!MoveFileExW(stagingPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	{
+		if (!MoveFileExW(stagingPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING))
+		{
+			Utility::Printf("Error: Failed to finalize %s (Win32 error %lu).\n",
+				Utility::WideStringToUTF8(filePath).c_str(), GetLastError());
+			CleanupFileHandles();
+			CleanupTempFiles();
+			return false;
+		}
 	}
-	if (!SetEndOfFile(hFile)) {
-		Utility::Printf("SetEndOfFile failed: %lu\n", GetLastError());
-        CleanupFileHandles(); CleanupTempFiles(); return false;
-	}
 
-    if (!FlushFileBuffers(hFile))
-    {
-        CleanupFileHandles(); CleanupTempFiles(); return false;
-    }
-    saveSucceeded = true;
-
-	CleanupFileHandles();
-
-	// Clean up temporary files
+	// Clean up any remaining temporary files and remove the isolated build temp directory.
 	CleanupTempFiles();
 
 	Utility::Printf("Build geometry result:\n");
@@ -1478,5 +2022,5 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 	Utility::Printf("BVH node count: %d\n", header.hierarchyNodeCount);
 	Utility::Printf("Page count: %d\n", header.pageCount);
 
-    return true;
+	return true;
 }
