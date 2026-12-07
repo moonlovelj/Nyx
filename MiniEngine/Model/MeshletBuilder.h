@@ -20,7 +20,7 @@ struct MeshletBuildSettings
 
 	// Simplification targets and failure thresholds
 	float TargetSimplifyRatio = 0.5f;
-	float SimplificationFailurePercentage = 0.51f;
+	float SimplificationFailurePercentage = 0.85f;
 	float SimplificationSloppyFailurePercentage = 0.85f;
 	float minReductionRatio = 0.01f; // Stop simplifying below this ratio
 
