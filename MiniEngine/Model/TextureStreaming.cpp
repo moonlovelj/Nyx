@@ -32,6 +32,8 @@ namespace TextureStreaming
         constexpr uint32_t kDefaultTilesPerHeap = 128u; // 8 MiB per heap chunk (128 * 64 KiB)
         constexpr uint32_t kAmpleEvictAgeFrames = 120u;
         constexpr uint32_t kTightEvictAgeFrames = 60u;
+        constexpr uint32_t kDrainingColdEvictAgeFrames = 15u;
+        constexpr uint32_t kMaxTileRelocationsPerFrame = 8u; // 512 KiB GPU scratch buffer (8 * 64 KiB)
         constexpr auto kEmptyHeapRetireDelay = std::chrono::seconds(5);
 
         enum class MemoryPressure : uint8_t { Ample, Tight, OverBudget };
@@ -43,17 +45,33 @@ namespace TextureStreaming
             bool IsValid() const { return HeapIdx != UINT16_MAX && SlotIdx != UINT16_MAX; }
         };
 
+        struct ResidentRef
+        {
+            uint32_t TexIdx = UINT32_MAX;
+            uint32_t FlatIdx = UINT32_MAX;
+            bool IsValid() const { return TexIdx != UINT32_MAX && FlatIdx != UINT32_MAX; }
+        };
+
         struct HeapChunk
         {
             Microsoft::WRL::ComPtr<ID3D12Heap> Heap;
             std::vector<uint16_t> FreeSlots;
+            std::vector<ResidentRef> SlotOwners;
             uint32_t PendingDeferredCount = 0u;
             Clock::time_point EmptySince{};
             uint64_t RetireFence = 0u;
             Microsoft::WRL::ComPtr<ID3D12Heap> RetiredHeap;
+            bool Draining = false;
 
             bool IsActive() const { return Heap != nullptr; }
             size_t EffectiveFreeSlotCount() const { return FreeSlots.size() + PendingDeferredCount; }
+            uint32_t LiveTileCount(uint32_t tilesPerHeap) const
+            {
+                const size_t freeAndDeferred = FreeSlots.size() + PendingDeferredCount;
+                return (IsActive() && freeAndDeferred < tilesPerHeap)
+                    ? static_cast<uint32_t>(tilesPerHeap - freeAndDeferred)
+                    : 0u;
+            }
             bool IsCompletelyEmpty(uint32_t tilesPerHeap) const
             {
                 return IsActive() && FreeSlots.size() == tilesPerHeap && PendingDeferredCount == 0u;
@@ -84,6 +102,7 @@ namespace TextureStreaming
             {
                 VirtualTileCoord Coord = {};
                 TileState State = TileState::Unmapped;
+                bool Relocating = false;
                 TileSlotRef Slot = {};
                 uint32_t ResidentIndex = UINT32_MAX;
                 uint32_t UnusedCollections = 0u;
@@ -92,10 +111,12 @@ namespace TextureStreaming
                 uint64_t RetryNotBeforeFrame = 0u;
             };
 
-            struct ResidentRef
+            struct StagedRelocation
             {
                 uint32_t TexIdx = 0u;
                 uint32_t FlatIdx = 0u;
+                TileSlotRef SrcSlot = {};
+                uint32_t ScratchSlotIdx = 0u;
             };
 
             struct EvictionCandidate
@@ -163,6 +184,9 @@ namespace TextureStreaming
 
             std::deque<std::pair<TileSlotRef, uint64_t>> DeferredFreeSlots;
             std::vector<TileSlotRef> PendingEvictedThisFrame;
+
+            GpuResource RelocateScratchBuffer;
+            std::vector<StagedRelocation> StagedRelocations;
 
             std::shared_ptr<const Graphics::NyxVtContainer> Container;
             std::vector<ManagedTexture> Textures;
@@ -238,8 +262,10 @@ namespace TextureStreaming
                 chunk.FreeSlots.resize(TilesPerHeap);
                 for (uint32_t i = 0u; i < TilesPerHeap; ++i)
                     chunk.FreeSlots[i] = static_cast<uint16_t>(TilesPerHeap - 1u - i);
+                chunk.SlotOwners.assign(TilesPerHeap, ResidentRef{});
                 chunk.PendingDeferredCount = 0u;
                 chunk.EmptySince = Clock::now();
+                chunk.Draining = false;
                 ++ActiveHeapCount;
                 TotalFreeSlots += TilesPerHeap;
                 return static_cast<uint16_t>(idx);
@@ -247,7 +273,7 @@ namespace TextureStreaming
 
             // Best-Fit: prefer the heap with the most live resident tiles (fewest free + pending-deferred slots)
             // so holes drain out of sparse heaps instead of refilling heaps awaiting fence reclamation.
-            uint16_t FindAllocationHeap() const
+            uint16_t FindAllocationHeap(bool excludeDraining = true, bool excludeEmpty = false) const
             {
                 uint16_t best = UINT16_MAX;
                 size_t bestEffectiveFree = SIZE_MAX;
@@ -255,6 +281,8 @@ namespace TextureStreaming
                 {
                     const HeapChunk& h = Heaps[i];
                     if (!h.IsActive() || h.FreeSlots.empty()) continue;
+                    if (excludeDraining && h.Draining) continue;
+                    if (excludeEmpty && h.LiveTileCount(TilesPerHeap) == 0u) continue;
                     const size_t effectiveFree = h.EffectiveFreeSlotCount();
                     if (best == UINT16_MAX ||
                         effectiveFree < bestEffectiveFree ||
@@ -265,6 +293,105 @@ namespace TextureStreaming
                     }
                 }
                 return best;
+            }
+
+            void ClearDrainingHeaps()
+            {
+                for (HeapChunk& h : Heaps)
+                    h.Draining = false;
+            }
+
+            uint32_t CountRelocationTargetFreeSlots(uint32_t excludeHeapIdx = UINT32_MAX, bool includeDeferred = false) const
+            {
+                uint32_t count = 0u;
+                for (uint32_t i = 0u; i < Heaps.size(); ++i)
+                {
+                    if (i == excludeHeapIdx) continue;
+                    const HeapChunk& h = Heaps[i];
+                    if (!h.IsActive() || h.Draining || h.LiveTileCount(TilesPerHeap) == 0u) continue;
+                    count += static_cast<uint32_t>(h.FreeSlots.size());
+                    if (includeDeferred)
+                        count += h.PendingDeferredCount;
+                }
+                return count;
+            }
+
+            bool EnsureRelocateScratchBuffer()
+            {
+                if (RelocateScratchBuffer.GetResource() != nullptr)
+                    return true;
+                if (Device == nullptr)
+                    return false;
+
+                const D3D12_HEAP_PROPERTIES heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+                const D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(
+                    static_cast<UINT64>(kMaxTileRelocationsPerFrame) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
+                Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+                if (FAILED(Device->CreateCommittedResource(
+                    &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, MY_IID_PPV_ARGS(&buf))))
+                    return false;
+                buf->SetName(L"VT Tile Relocation Scratch Buffer");
+                RelocateScratchBuffer = GpuResource(buf.Get(), D3D12_RESOURCE_STATE_COMMON);
+                return true;
+            }
+
+            uint16_t UpdateDrainingHeap(MemoryPressure pressure)
+            {
+                if (ActiveHeapCount <= 1u)
+                {
+                    ClearDrainingHeaps();
+                    return UINT16_MAX;
+                }
+
+                for (uint32_t i = 0u; i < Heaps.size(); ++i)
+                {
+                    HeapChunk& h = Heaps[i];
+                    if (!h.IsActive() || !h.Draining) continue;
+                    if (h.IsCompletelyEmpty(TilesPerHeap))
+                    {
+                        h.Draining = false;
+                        break;
+                    }
+                    const uint32_t live = h.LiveTileCount(TilesPerHeap);
+                    if (live > CountRelocationTargetFreeSlots(i, /*includeDeferred=*/true))
+                    {
+                        h.Draining = false;
+                        break;
+                    }
+                    return static_cast<uint16_t>(i);
+                }
+
+                // Select the sparsest non-empty active heap (tail-most on tie) when other non-empty heaps can absorb it.
+                uint32_t candidate = UINT32_MAX;
+                uint32_t candidateLive = UINT32_MAX;
+                for (uint32_t i = 0u; i < Heaps.size(); ++i)
+                {
+                    const HeapChunk& h = Heaps[i];
+                    const uint32_t live = h.LiveTileCount(TilesPerHeap);
+                    if (live == 0u) continue;
+                    if (candidate == UINT32_MAX || live <= candidateLive)
+                    {
+                        candidate = i;
+                        candidateLive = live;
+                    }
+                }
+                if (candidate == UINT32_MAX)
+                    return UINT16_MAX;
+
+                const bool sparseEnough = (pressure == MemoryPressure::OverBudget)
+                    ? (candidateLive * 2u <= TilesPerHeap)
+                    : (candidateLive * 4u <= TilesPerHeap);
+                if (!sparseEnough)
+                    return UINT16_MAX;
+
+                const uint32_t margin = (pressure == MemoryPressure::OverBudget)
+                    ? 0u : std::min<uint32_t>(TilesPerHeap / 8u, 16u);
+                if (CountRelocationTargetFreeSlots(candidate, /*includeDeferred=*/false) < candidateLive + margin)
+                    return UINT16_MAX;
+
+                Heaps[candidate].Draining = true;
+                return static_cast<uint16_t>(candidate);
             }
 
             TileSlotRef PopFreeSlot(uint16_t heapIdx)
@@ -334,7 +461,9 @@ namespace TextureStreaming
                     TotalFreeSlots -= TilesPerHeap;
                     --ActiveHeapCount;
                     h.FreeSlots.clear();
+                    h.SlotOwners.clear();
                     h.EmptySince = {};
+                    h.Draining = false;
                     h.RetireFence = Graphics::g_CommandManager.GetGraphicsQueue().IncrementFence();
                     h.RetiredHeap = std::move(h.Heap);
                     break;
@@ -478,6 +607,13 @@ namespace TextureStreaming
 
                 for (ReadyTile& r : ReadyQueue) ReleaseStaging(std::move(r.StagingBuffer));
                 ReadyQueue.clear();
+                StagedRelocations.clear();
+                for (HeapChunk& h : Heaps)
+                {
+                    if (h.IsActive())
+                        std::fill(h.SlotOwners.begin(), h.SlotOwners.end(), ResidentRef{});
+                    h.Draining = false;
+                }
                 Textures.clear();
                 ResidentTiles.clear();
                 Container.reset();
@@ -703,6 +839,7 @@ namespace TextureStreaming
                 LastHeapAllocResult = S_OK;
                 DeferredFreeSlots.clear();
                 PendingEvictedThisFrame.clear();
+                StagedRelocations.clear();
                 FrameCounter = TouchTick = LastSubmittedFence = 0u;
                 Collector.Reset();
                 Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
@@ -756,6 +893,8 @@ namespace TextureStreaming
 
                 DeferredFreeSlots.clear();
                 PendingEvictedThisFrame.clear();
+                StagedRelocations.clear();
+                RelocateScratchBuffer.Destroy();
                 Heaps.clear();
                 ActiveHeapCount = TotalFreeSlots = AllocatedTiles = ResidentTailTiles = 0u;
                 Device = nullptr;
@@ -821,12 +960,7 @@ namespace TextureStreaming
 
                 ++FrameCounter;
                 const Clock::time_point now = Clock::now();
-                if (!PendingEvictedThisFrame.empty())
-                {
-                    const uint64_t f = Graphics::g_CommandManager.GetGraphicsQueue().GetNextFenceValue();
-                    for (TileSlotRef ref : PendingEvictedThisFrame) DeferredFreeSlots.emplace_back(ref, f);
-                    PendingEvictedThisFrame.clear();
-                }
+                ASSERT(PendingEvictedThisFrame.empty(), "TextureStreaming: CommitFrame must be called after Update");
 
                 ReclaimDeferredSlots(now);
 
@@ -840,14 +974,21 @@ namespace TextureStreaming
                 DrainCompletedIo();
                 if (Textures.empty())
                 {
+                    StagedRelocations.clear();
+                    ClearDrainingHeaps();
                     RetireEmptyHeaps(now, pressure);
                     return false;
                 }
 
                 struct UnmapOp { uint32_t TexIdx, FlatIdx; };
+                struct MapOp { uint32_t TexIdx, FlatIdx; TileSlotRef Slot; };
                 struct UploadOp { uint32_t TexIdx, FlatIdx; TileSlotRef Slot; uint32_t ValidBytes; StagingBufferPtr Buf; };
+                struct RelocateWriteOp { uint32_t TexIdx, FlatIdx; TileSlotRef DstSlot; uint32_t ScratchSlotIdx; };
+                struct RelocateReadOp { uint32_t TexIdx, FlatIdx; uint32_t ScratchSlotIdx; };
                 std::vector<UnmapOp> unmaps;
                 std::vector<UploadOp> uploads;
+                std::vector<RelocateWriteOp> relocateWrites;
+                std::vector<RelocateReadOp> relocateReads;
                 std::vector<uint32_t> dirtyMinMipTextures;
 
                 auto markMinMipDirty = [&](uint32_t ti)
@@ -873,10 +1014,12 @@ namespace TextureStreaming
                     }
                     ResidentTiles.pop_back();
                     tile.ResidentIndex = UINT32_MAX;
+                    Heaps[tile.Slot.HeapIdx].SlotOwners[tile.Slot.SlotIdx] = {};
                     ++Heaps[tile.Slot.HeapIdx].PendingDeferredCount;
                     PendingEvictedThisFrame.push_back(tile.Slot);
                     tile.Slot = {};
                     tile.State = TileState::Unmapped;
+                    tile.Relocating = false;
                     tile.UnusedCollections = 0u;
                     tex.TileResidentFlags[fi] = 0u;
                     markMinMipDirty(ti);
@@ -884,11 +1027,14 @@ namespace TextureStreaming
                     unmaps.push_back({ ti, fi });
                 };
 
+                // Select/maintain draining heap before Step A so newly draining sparse heaps evict aged cold tiles first.
+                UpdateDrainingHeap(pressure);
+
                 // A. Every frame (regardless of uploads), proactively evict cold pages according to VRAM watermark.
                 {
                     const uint32_t proactiveBudget = (pressure == MemoryPressure::OverBudget)
                         ? (MaxTileEvictionsPerFrame * 2u) : MaxTileEvictionsPerFrame;
-                    using ColdKey = std::tuple<uint32_t, uint32_t, uint64_t, uint32_t, uint32_t>;
+                    using ColdKey = std::tuple<bool, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t>;
                     std::vector<ColdKey> coldCandidates;
 
                     for (const ResidentRef ref : ResidentTiles)
@@ -896,13 +1042,15 @@ namespace TextureStreaming
                         const ManagedTile& t = Textures[ref.TexIdx].Tiles[ref.FlatIdx];
                         if (t.UnusedCollections == 0u)
                             continue;
+                        const bool inDrainingHeap = Heaps[t.Slot.HeapIdx].Draining;
                         const uint64_t ageFrames = (FrameCounter > t.LastUsedFrame) ? (FrameCounter - t.LastUsedFrame) : 0u;
                         const bool eligible =
                             (pressure == MemoryPressure::OverBudget) ||
                             (pressure == MemoryPressure::Tight && ageFrames > kTightEvictAgeFrames) ||
+                            (inDrainingHeap && ageFrames > kDrainingColdEvictAgeFrames) ||
                             (t.UnusedCollections >= 2u && ageFrames > kAmpleEvictAgeFrames);
                         if (eligible)
-                            coldCandidates.emplace_back(t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick, ref.TexIdx, ref.FlatIdx);
+                            coldCandidates.emplace_back(inDrainingHeap, t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick, ref.TexIdx, ref.FlatIdx);
                     }
 
                     if (!coldCandidates.empty())
@@ -911,7 +1059,7 @@ namespace TextureStreaming
                         std::partial_sort(coldCandidates.begin(), coldCandidates.begin() + evictCount, coldCandidates.end(),
                             [](const ColdKey& a, const ColdKey& b) { return a > b; });
                         for (size_t i = 0u; i < evictCount; ++i)
-                            evictTile(std::get<3>(coldCandidates[i]), std::get<4>(coldCandidates[i]));
+                            evictTile(std::get<4>(coldCandidates[i]), std::get<5>(coldCandidates[i]));
                     }
                 }
 
@@ -952,8 +1100,14 @@ namespace TextureStreaming
 
                     if (TotalFreeSlots > 0u)
                     {
-                        const uint16_t heapIdx = FindAllocationHeap();
+                        uint16_t heapIdx = FindAllocationHeap(/*excludeDraining=*/true);
+                        if (heapIdx == UINT16_MAX)
+                        {
+                            ClearDrainingHeaps();
+                            heapIdx = FindAllocationHeap(/*excludeDraining=*/false);
+                        }
                         const TileSlotRef slot = PopFreeSlot(heapIdx);
+                        Heaps[slot.HeapIdx].SlotOwners[slot.SlotIdx] = { r.ManagedTexIdx, r.FlatTileIdx };
                         tile.State = TileState::Mapped;
                         tile.Slot = slot;
                         tile.ResidentIndex = static_cast<uint32_t>(ResidentTiles.size());
@@ -1023,13 +1177,70 @@ namespace TextureStreaming
                 }
                 ReadyQueue = std::move(remaining);
 
+                // B2. Commit previous frame's staged CopyTiles relocations into non-draining heaps.
+                if (!StagedRelocations.empty())
+                {
+                    std::vector<StagedRelocation> pending;
+                    pending.swap(StagedRelocations);
+
+                    for (const StagedRelocation& sr : pending)
+                    {
+                        if (sr.TexIdx >= Textures.size() || sr.FlatIdx >= Textures[sr.TexIdx].Tiles.size())
+                            continue;
+                        ManagedTile& tile = Textures[sr.TexIdx].Tiles[sr.FlatIdx];
+                        const bool valid =
+                            tile.State == TileState::Mapped &&
+                            tile.Relocating &&
+                            tile.UnusedCollections == 0u &&
+                            tile.Slot.HeapIdx == sr.SrcSlot.HeapIdx &&
+                            tile.Slot.SlotIdx == sr.SrcSlot.SlotIdx;
+                        tile.Relocating = false;
+                        if (!valid || !Heaps[sr.SrcSlot.HeapIdx].Draining)
+                            continue;
+
+                        const uint16_t dstHeap = FindAllocationHeap(/*excludeDraining=*/true, /*excludeEmpty=*/true);
+                        if (dstHeap == UINT16_MAX)
+                            continue;
+
+                        const TileSlotRef dstSlot = PopFreeSlot(dstHeap);
+                        Heaps[sr.SrcSlot.HeapIdx].SlotOwners[sr.SrcSlot.SlotIdx] = {};
+                        Heaps[dstSlot.HeapIdx].SlotOwners[dstSlot.SlotIdx] = { sr.TexIdx, sr.FlatIdx };
+                        ++Heaps[sr.SrcSlot.HeapIdx].PendingDeferredCount;
+                        PendingEvictedThisFrame.push_back(sr.SrcSlot);
+                        --AllocatedTiles;
+                        tile.Slot = dstSlot;
+                        relocateWrites.push_back({ sr.TexIdx, sr.FlatIdx, dstSlot, sr.ScratchSlotIdx });
+                    }
+                }
+
+                // B3. Refresh draining heap after A/B/B2 and stage only hot tiles into the GPU scratch buffer.
+                const uint16_t drainingHeap = UpdateDrainingHeap(pressure);
+                if (drainingHeap != UINT16_MAX)
+                {
+                    const uint32_t targetFree = CountRelocationTargetFreeSlots(drainingHeap, /*includeDeferred=*/false);
+                    const uint32_t maxStage = std::min(kMaxTileRelocationsPerFrame, targetFree);
+                    const HeapChunk& dh = Heaps[drainingHeap];
+                    for (uint32_t slotIdx = 0u; slotIdx < dh.SlotOwners.size() && relocateReads.size() < maxStage; ++slotIdx)
+                    {
+                        const ResidentRef owner = dh.SlotOwners[slotIdx];
+                        if (!owner.IsValid()) continue;
+                        ManagedTile& tile = Textures[owner.TexIdx].Tiles[owner.FlatIdx];
+                        if (tile.State != TileState::Mapped || tile.Relocating || tile.UnusedCollections > 0u) continue;
+                        if (!EnsureRelocateScratchBuffer()) break;
+                        const uint32_t scratchSlot = static_cast<uint32_t>(relocateReads.size());
+                        tile.Relocating = true;
+                        StagedRelocations.push_back({ owner.TexIdx, owner.FlatIdx, tile.Slot, scratchSlot });
+                        relocateReads.push_back({ owner.TexIdx, owner.FlatIdx, scratchSlot });
+                    }
+                }
+
                 // Give new requests first use of empty capacity before retiring surplus heaps.
                 RetireEmptyHeaps(now, pressure);
 
-                if (unmaps.empty() && uploads.empty() && dirtyMinMipTextures.empty())
+                if (unmaps.empty() && uploads.empty() && relocateWrites.empty() && relocateReads.empty() && dirtyMinMipTextures.empty())
                     return false;
 
-                // C. Graphics Queue UpdateTileMappings (unmaps per texture, maps per (texture, heap)) BEFORE upload.
+                // C. Graphics Queue UpdateTileMappings (unmaps per texture, maps per (texture, heap)) BEFORE GPU copies.
                 std::sort(unmaps.begin(), unmaps.end(), [](const UnmapOp& a, const UnmapOp& b) { return a.TexIdx < b.TexIdx; });
                 for (size_t i = 0u, j = 0u; i < unmaps.size(); i = j)
                 {
@@ -1049,15 +1260,21 @@ namespace TextureStreaming
                         nullptr, 1u, &nullFlag, nullptr, &n, D3D12_TILE_MAPPING_FLAG_NONE);
                 }
 
-                std::sort(uploads.begin(), uploads.end(), [](const UploadOp& a, const UploadOp& b)
+                std::vector<MapOp> maps;
+                maps.reserve(uploads.size() + relocateWrites.size());
+                for (const UploadOp& u : uploads)
+                    maps.push_back({ u.TexIdx, u.FlatIdx, u.Slot });
+                for (const RelocateWriteOp& rw : relocateWrites)
+                    maps.push_back({ rw.TexIdx, rw.FlatIdx, rw.DstSlot });
+                std::sort(maps.begin(), maps.end(), [](const MapOp& a, const MapOp& b)
                 {
                     return std::tie(a.TexIdx, a.Slot.HeapIdx) < std::tie(b.TexIdx, b.Slot.HeapIdx);
                 });
-                for (size_t i = 0u, j = 0u; i < uploads.size(); i = j)
+                for (size_t i = 0u, j = 0u; i < maps.size(); i = j)
                 {
-                    const uint32_t ti = uploads[i].TexIdx;
-                    const uint16_t hi = uploads[i].Slot.HeapIdx;
-                    while (j < uploads.size() && uploads[j].TexIdx == ti && uploads[j].Slot.HeapIdx == hi) ++j;
+                    const uint32_t ti = maps[i].TexIdx;
+                    const uint16_t hi = maps[i].Slot.HeapIdx;
+                    while (j < maps.size() && maps[j].TexIdx == ti && maps[j].Slot.HeapIdx == hi) ++j;
                     const UINT n = static_cast<UINT>(j - i);
                     std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords(n);
                     std::vector<D3D12_TILE_REGION_SIZE> regions(n, { 1u, TRUE, 1u, 1u, 1u });
@@ -1065,42 +1282,89 @@ namespace TextureStreaming
                     std::vector<UINT> offsets(n), counts(n, 1u);
                     for (UINT k = 0u; k < n; ++k)
                     {
-                        const VirtualTileCoord& c = Textures[ti].Tiles[uploads[i + k].FlatIdx].Coord;
+                        const VirtualTileCoord& c = Textures[ti].Tiles[maps[i + k].FlatIdx].Coord;
                         coords[k] = { c.TileX, c.TileY, 0u, c.MipLevel };
-                        offsets[k] = uploads[i + k].Slot.SlotIdx;
+                        offsets[k] = maps[i + k].Slot.SlotIdx;
                     }
                     commandQueue->UpdateTileMappings(
                         Textures[ti].Texture->GetResource(), n, coords.data(), regions.data(),
                         Heaps[hi].Heap.Get(), n, flags.data(), offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
                 }
 
-                // D. Command list COPY_DEST barriers -> tile & MinMip uploads -> GENERIC_READ barriers.
-                for (const UploadOp& u : uploads)
-                    ctx.TransitionResource(*Textures[u.TexIdx].Texture, D3D12_RESOURCE_STATE_COPY_DEST);
-                for (uint32_t ti : dirtyMinMipTextures)
-                    ctx.TransitionResource(Textures[ti].Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_COPY_DEST);
-                ctx.FlushResourceBarriers();
+                // D. Command list copies: (1) CopyTiles write-in + tile & MinMip uploads, (2) CopyTiles read-out, (3) GENERIC_READ.
+                ID3D12GraphicsCommandList* cmdList = ctx.GetCommandList();
+                const D3D12_TILE_REGION_SIZE singleTileRegion = { 1u, TRUE, 1u, 1u, 1u };
 
-                for (UploadOp& u : uploads)
+                if (!uploads.empty() || !relocateWrites.empty() || !dirtyMinMipTextures.empty())
                 {
-                    const VirtualTileCoord& c = Textures[u.TexIdx].Tiles[u.FlatIdx].Coord;
-                    UploadStandardTile(ctx, *Textures[u.TexIdx].Texture, c.MipLevel, c.TileX, c.TileY, u.Buf->data(), u.ValidBytes);
-                    ReleaseStaging(std::move(u.Buf));
+                    if (!relocateWrites.empty())
+                        ctx.TransitionResource(RelocateScratchBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    for (const UploadOp& u : uploads)
+                        ctx.TransitionResource(*Textures[u.TexIdx].Texture, D3D12_RESOURCE_STATE_COPY_DEST);
+                    for (const RelocateWriteOp& rw : relocateWrites)
+                        ctx.TransitionResource(*Textures[rw.TexIdx].Texture, D3D12_RESOURCE_STATE_COPY_DEST);
+                    for (uint32_t ti : dirtyMinMipTextures)
+                        ctx.TransitionResource(Textures[ti].Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_COPY_DEST);
+                    ctx.FlushResourceBarriers();
+
+                    for (const RelocateWriteOp& rw : relocateWrites)
+                    {
+                        const VirtualTileCoord& c = Textures[rw.TexIdx].Tiles[rw.FlatIdx].Coord;
+                        const D3D12_TILED_RESOURCE_COORDINATE coord = { c.TileX, c.TileY, 0u, c.MipLevel };
+                        cmdList->CopyTiles(
+                            Textures[rw.TexIdx].Texture->GetResource(), &coord, &singleTileRegion,
+                            RelocateScratchBuffer.GetResource(),
+                            static_cast<UINT64>(rw.ScratchSlotIdx) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES,
+                            D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+                    }
+
+                    for (UploadOp& u : uploads)
+                    {
+                        const VirtualTileCoord& c = Textures[u.TexIdx].Tiles[u.FlatIdx].Coord;
+                        UploadStandardTile(ctx, *Textures[u.TexIdx].Texture, c.MipLevel, c.TileX, c.TileY, u.Buf->data(), u.ValidBytes);
+                        ReleaseStaging(std::move(u.Buf));
+                    }
+
+                    for (uint32_t ti : dirtyMinMipTextures)
+                    {
+                        auto& m = Textures[ti];
+                        const FeedbackGridDesc& grid = m.Texture->GetFeedbackGrid();
+                        ComputeMinMipResidencyMap(m.Texture->GetTilingLayout(), grid, m.TileResidentFlags.data(), m.TileResidentFlags.size(), m.MinMipCpuData);
+                        Detail::StageAndCopyTextureRegion(
+                            ctx, m.Texture->GetMinMipTexture().GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
+                            grid.GridWidth, grid.GridHeight, m.MinMipCpuData.data(), grid.GridWidth, grid.GridHeight);
+                        m.MinMipDirty = false;
+                        ctx.TransitionResource(m.Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_GENERIC_READ);
+                    }
                 }
 
-                for (uint32_t ti : dirtyMinMipTextures)
+                if (!relocateReads.empty())
                 {
-                    auto& m = Textures[ti];
-                    const FeedbackGridDesc& grid = m.Texture->GetFeedbackGrid();
-                    ComputeMinMipResidencyMap(m.Texture->GetTilingLayout(), grid, m.TileResidentFlags.data(), m.TileResidentFlags.size(), m.MinMipCpuData);
-                    Detail::StageAndCopyTextureRegion(
-                        ctx, m.Texture->GetMinMipTexture().GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
-                        grid.GridWidth, grid.GridHeight, m.MinMipCpuData.data(), grid.GridWidth, grid.GridHeight);
-                    m.MinMipDirty = false;
-                    ctx.TransitionResource(m.Texture->GetMinMipTexture(), D3D12_RESOURCE_STATE_GENERIC_READ);
+                    ctx.TransitionResource(RelocateScratchBuffer, D3D12_RESOURCE_STATE_COPY_DEST);
+                    for (const RelocateReadOp& rr : relocateReads)
+                        ctx.TransitionResource(*Textures[rr.TexIdx].Texture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    ctx.FlushResourceBarriers();
+
+                    for (const RelocateReadOp& rr : relocateReads)
+                    {
+                        const VirtualTileCoord& c = Textures[rr.TexIdx].Tiles[rr.FlatIdx].Coord;
+                        const D3D12_TILED_RESOURCE_COORDINATE coord = { c.TileX, c.TileY, 0u, c.MipLevel };
+                        cmdList->CopyTiles(
+                            Textures[rr.TexIdx].Texture->GetResource(), &coord, &singleTileRegion,
+                            RelocateScratchBuffer.GetResource(),
+                            static_cast<UINT64>(rr.ScratchSlotIdx) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES,
+                            D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+                    }
                 }
+
                 for (const UploadOp& u : uploads)
                     ctx.TransitionResource(*Textures[u.TexIdx].Texture, D3D12_RESOURCE_STATE_GENERIC_READ);
+                for (const RelocateWriteOp& rw : relocateWrites)
+                    ctx.TransitionResource(*Textures[rw.TexIdx].Texture, D3D12_RESOURCE_STATE_GENERIC_READ);
+                for (const RelocateReadOp& rr : relocateReads)
+                    ctx.TransitionResource(*Textures[rr.TexIdx].Texture, D3D12_RESOURCE_STATE_GENERIC_READ);
+                if (!relocateReads.empty())
+                    ctx.TransitionResource(RelocateScratchBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 ctx.FlushResourceBarriers();
 
                 if (!uploads.empty())
