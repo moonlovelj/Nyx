@@ -134,8 +134,8 @@ DAGCullViewData GetDAGCullViewData(uint viewId)
     view.LodScale = view.ShadowView.LodScale;
     view.IsPerspective = false;
     view.HasHistory = false;
-    view.HZBSourceWidth = VSM_PHYSICAL_POOL_RESOLUTION;
-    view.HZBSourceHeight = VSM_PHYSICAL_POOL_RESOLUTION;
+    view.HZBSourceWidth = VSM_PHYSICAL_POOL_WIDTH;
+    view.HZBSourceHeight = VSM_PHYSICAL_POOL_HEIGHT;
     view.HZBUvScaleBias = float4(1.0f, 1.0f, 0.0f, 0.0f);
     return view;
 }

@@ -99,9 +99,11 @@ VsmPhysicalPageView BuildPhysicalPageView(
         pageView.PrevViewProjRow3 = pageProjection.Row3;
     }
 
-    float physicalAtlasUvScale = 1.0f / float(VSM_PHYSICAL_POOL_DIM_PAGES);
+    float2 physicalAtlasUvScale = float2(
+        1.0f / float(VSM_PHYSICAL_POOL_WIDTH_PAGES),
+        1.0f / float(VSM_PHYSICAL_POOL_HEIGHT_PAGES));
     pageView.PhysicalAtlasUvScaleBias =
-        float4(float2(physicalAtlasUvScale), float2(physicalPageCoord) * physicalAtlasUvScale);
+        float4(physicalAtlasUvScale, float2(physicalPageCoord) * physicalAtlasUvScale);
     pageView.ViewerPositionAndProjectionType = projectionData.ViewerPositionAndProjectionType;
     pageView.VirtualPage = virtualPage;
     pageView.PhysicalPageIndex = request.PhysicalPageIndex;

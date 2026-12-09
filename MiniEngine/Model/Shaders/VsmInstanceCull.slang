@@ -57,8 +57,8 @@ void computeMain(uint3 groupId : SV_GroupID, uint groupIndex : SV_GroupIndex)
     CullCommonContext cullContext;
     cullContext.ViewportWidth = VSM_PAGE_SIZE;
     cullContext.ViewportHeight = VSM_PAGE_SIZE;
-    cullContext.HZBSourceWidth = VSM_PHYSICAL_POOL_RESOLUTION;
-    cullContext.HZBSourceHeight = VSM_PHYSICAL_POOL_RESOLUTION;
+    cullContext.HZBSourceWidth = VSM_PHYSICAL_POOL_WIDTH;
+    cullContext.HZBSourceHeight = VSM_PHYSICAL_POOL_HEIGHT;
     cullContext.HZBSizeAndInv = g_VsmInstanceCull.HZBSizeAndInv;
     cullContext.HZBUvScaleBias = float4(1.0f, 1.0f, 0.0f, 0.0f);
 

@@ -20,11 +20,14 @@
 #define VSM_PAGE_FLAGS_MIP_COUNT (VSM_PAGE_TABLE_DIM_LOG2 + 1u)
 #define VSM_PAGE_FLAGS_NODES_PER_VIEW ((4u * VSM_PAGES_PER_VIEW - 1u) / 3u)
 
-#define VSM_PHYSICAL_POOL_DIM_PAGES_LOG2 6u
-#define VSM_PHYSICAL_POOL_DIM_PAGES (1u << VSM_PHYSICAL_POOL_DIM_PAGES_LOG2)
-#define VSM_PHYSICAL_POOL_DIM_PAGES_MASK (VSM_PHYSICAL_POOL_DIM_PAGES - 1u)
-#define VSM_PHYSICAL_PAGE_CAPACITY (VSM_PHYSICAL_POOL_DIM_PAGES * VSM_PHYSICAL_POOL_DIM_PAGES)
-#define VSM_PHYSICAL_POOL_RESOLUTION (VSM_PHYSICAL_POOL_DIM_PAGES * VSM_PAGE_SIZE)
+#define VSM_PHYSICAL_POOL_WIDTH_PAGES_LOG2 6u
+#define VSM_PHYSICAL_POOL_HEIGHT_PAGES_LOG2 5u
+#define VSM_PHYSICAL_POOL_WIDTH_PAGES (1u << VSM_PHYSICAL_POOL_WIDTH_PAGES_LOG2)
+#define VSM_PHYSICAL_POOL_HEIGHT_PAGES (1u << VSM_PHYSICAL_POOL_HEIGHT_PAGES_LOG2)
+#define VSM_PHYSICAL_POOL_WIDTH_PAGES_MASK (VSM_PHYSICAL_POOL_WIDTH_PAGES - 1u)
+#define VSM_PHYSICAL_PAGE_CAPACITY (VSM_PHYSICAL_POOL_WIDTH_PAGES * VSM_PHYSICAL_POOL_HEIGHT_PAGES)
+#define VSM_PHYSICAL_POOL_WIDTH (VSM_PHYSICAL_POOL_WIDTH_PAGES * VSM_PAGE_SIZE)
+#define VSM_PHYSICAL_POOL_HEIGHT (VSM_PHYSICAL_POOL_HEIGHT_PAGES * VSM_PAGE_SIZE)
 
 // The shared HZB generator starts at half source resolution. Mips above this
 // page-local range combine texels from adjacent physical pages.
@@ -128,11 +131,14 @@ namespace Renderer::VirtualShadowMap
     inline constexpr uint32_t kPageFlagsMipCount = VSM_PAGE_FLAGS_MIP_COUNT;
     inline constexpr uint32_t kPageFlagsNodesPerView = VSM_PAGE_FLAGS_NODES_PER_VIEW;
 
-    inline constexpr uint32_t kPhysicalPoolDimPagesLog2 = VSM_PHYSICAL_POOL_DIM_PAGES_LOG2;
-    inline constexpr uint32_t kPhysicalPoolDimPages = VSM_PHYSICAL_POOL_DIM_PAGES;
-    inline constexpr uint32_t kPhysicalPoolDimPagesMask = VSM_PHYSICAL_POOL_DIM_PAGES_MASK;
+    inline constexpr uint32_t kPhysicalPoolWidthPagesLog2 = VSM_PHYSICAL_POOL_WIDTH_PAGES_LOG2;
+    inline constexpr uint32_t kPhysicalPoolHeightPagesLog2 = VSM_PHYSICAL_POOL_HEIGHT_PAGES_LOG2;
+    inline constexpr uint32_t kPhysicalPoolWidthPages = VSM_PHYSICAL_POOL_WIDTH_PAGES;
+    inline constexpr uint32_t kPhysicalPoolHeightPages = VSM_PHYSICAL_POOL_HEIGHT_PAGES;
+    inline constexpr uint32_t kPhysicalPoolWidthPagesMask = VSM_PHYSICAL_POOL_WIDTH_PAGES_MASK;
     inline constexpr uint32_t kPhysicalPageCapacity = VSM_PHYSICAL_PAGE_CAPACITY;
-    inline constexpr uint32_t kPhysicalPoolResolution = VSM_PHYSICAL_POOL_RESOLUTION;
+    inline constexpr uint32_t kPhysicalPoolWidth = VSM_PHYSICAL_POOL_WIDTH;
+    inline constexpr uint32_t kPhysicalPoolHeight = VSM_PHYSICAL_POOL_HEIGHT;
     inline constexpr uint32_t kPhysicalHZBPageSize = VSM_PHYSICAL_HZB_PAGE_SIZE;
     inline constexpr uint32_t kPhysicalHZBMaxPageMip = VSM_PHYSICAL_HZB_MAX_PAGE_MIP;
     inline constexpr uint32_t kInvalidPhysicalPage = VSM_INVALID_PHYSICAL_PAGE;
@@ -146,8 +152,9 @@ namespace Renderer::VirtualShadowMap
     static_assert(kPagesPerView % kRequestMaskWordBits == 0);
     static_assert(kPageFlagsNodesPerView == 21845);
     static_assert(kPhysicalPageCapacity <= VSM_PAGE_TABLE_PHYSICAL_PAGE_INDEX_MASK + 1u);
-    static_assert(kPhysicalPageCapacity == 4096);
-    static_assert(kPhysicalPoolResolution == 8192);
+    static_assert(kPhysicalPageCapacity == 2048);
+    static_assert(kPhysicalPoolWidth == 8192);
+    static_assert(kPhysicalPoolHeight == 4096);
 
 #else
 

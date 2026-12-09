@@ -1702,18 +1702,18 @@ namespace Renderer::VirtualShadowMap
         s_CullResources.Create();
         s_PhysicalPagePool.Create(
             L"VSM Physical Page Pool",
-            kPhysicalPoolResolution,
-            kPhysicalPoolResolution,
+            kPhysicalPoolWidth,
+            kPhysicalPoolHeight,
             DXGI_FORMAT_D32_FLOAT);
         s_PhysicalHZBs[0].Create(
             L"VSM Physical HZB 0",
-            kPhysicalPoolResolution,
-            kPhysicalPoolResolution,
+            kPhysicalPoolWidth,
+            kPhysicalPoolHeight,
             DXGI_FORMAT_R32_FLOAT);
         s_PhysicalHZBs[1].Create(
             L"VSM Physical HZB 1",
-            kPhysicalPoolResolution,
-            kPhysicalPoolResolution,
+            kPhysicalPoolWidth,
+            kPhysicalPoolHeight,
             DXGI_FORMAT_R32_FLOAT);
         Renderer::SetBindlessResourceDescriptor(SRV_VSM_PHYSICAL_PAGE_POOL, s_PhysicalPagePool.GetDepthSRV());
         Renderer::SetBindlessResourceDescriptor(SRV_VSM_PHYSICAL_HZB0, s_PhysicalHZBs[0].GetSRV());
@@ -2620,7 +2620,7 @@ namespace Renderer::VirtualShadowMap
             binder.SetRootSignature();
             gfxContext.SetPipelineState(s_ClearRequestedPhysicalPagePSO);
             gfxContext.SetDepthStencilTarget(s_PhysicalPagePool.GetDSV());
-            gfxContext.SetViewportAndScissor(0, 0, kPhysicalPoolResolution, kPhysicalPoolResolution);
+            gfxContext.SetViewportAndScissor(0, 0, kPhysicalPoolWidth, kPhysicalPoolHeight);
             gfxContext.SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
             binder.SetRootBufferSRV("g_VsmShadowViews", s_ShadowViewsGpu);
@@ -2665,7 +2665,7 @@ namespace Renderer::VirtualShadowMap
                 D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
                 Renderer::s_SamplerHeap.GetHeapPointer());
             gfxContext.SetDepthStencilTarget(s_PhysicalPagePool.GetDSV());
-            gfxContext.SetViewportAndScissor(0, 0, kPhysicalPoolResolution, kPhysicalPoolResolution);
+            gfxContext.SetViewportAndScissor(0, 0, kPhysicalPoolWidth, kPhysicalPoolHeight);
             gfxContext.SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
             ProgramBinder binder(*s_DirectionalRasterDepthProgram, gfxContext);

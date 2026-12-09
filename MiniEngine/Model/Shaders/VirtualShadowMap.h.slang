@@ -39,8 +39,8 @@ uint GetVsmPageTableIndex(uint2 pageTableCoord)
 uint2 GetVsmPhysicalPageCoord(uint physicalPageIndex)
 {
     return uint2(
-        physicalPageIndex & VSM_PHYSICAL_POOL_DIM_PAGES_MASK,
-        physicalPageIndex >> VSM_PHYSICAL_POOL_DIM_PAGES_LOG2);
+        physicalPageIndex & VSM_PHYSICAL_POOL_WIDTH_PAGES_MASK,
+        physicalPageIndex >> VSM_PHYSICAL_POOL_WIDTH_PAGES_LOG2);
 }
 
 struct VsmProjectionRows

@@ -47,7 +47,7 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     }
 
     float2 pagePosition = float2(GetVsmPhysicalPageCoord(request.PhysicalPageIndex)) + quadPositions[vertexId];
-    float2 atlasUv = pagePosition / float(VSM_PHYSICAL_POOL_DIM_PAGES);
+    float2 atlasUv = pagePosition / float2(VSM_PHYSICAL_POOL_WIDTH_PAGES, VSM_PHYSICAL_POOL_HEIGHT_PAGES);
     output.Position = float4(atlasUv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
     return output;
 }
