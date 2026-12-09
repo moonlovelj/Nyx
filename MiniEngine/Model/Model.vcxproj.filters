@@ -251,6 +251,9 @@
     <None Include="Shaders\DataCodec.h.slang">
       <Filter>Source Files\Shaders</Filter>
     </None>
+    <None Include="Shaders\GBufferCommon.h.slang">
+      <Filter>Source Files\Shaders</Filter>
+    </None>
     <None Include="Shaders\ViewMode.h.slang">
       <Filter>Source Files\Shaders</Filter>
     </None>

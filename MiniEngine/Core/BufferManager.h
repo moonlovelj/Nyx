@@ -24,10 +24,9 @@ namespace Graphics
     extern DepthBuffer g_SceneDepthBuffer;  // D32_FLOAT_S8_UINT
     extern ColorBuffer g_SceneColorBuffer;  // R16G16B16A16_FLOAT
     extern ColorBuffer g_ReconstructionOutput; // Output-sized HDR UAV while reconstruction is active
-    extern ColorBuffer g_GBufferA;          // R16G16B16A16_FLOAT
-    extern ColorBuffer g_GBufferB;          // R16G16B16A16_FLOAT
-    extern ColorBuffer g_GBufferC;          // R16G16B16A16_FLOAT
-    extern ColorBuffer g_GBufferD;          // R16G16B16A16_FLOAT
+    extern ColorBuffer g_GBufferA;          // R16G16_UNORM (octahedral world shading normal)
+    extern ColorBuffer g_GBufferB;          // R8G8B8A8_UNORM_SRGB (BaseColor.rgb sRGB + Occlusion.a linear)
+    extern ColorBuffer g_GBufferC;          // R8G8B8A8_UNORM (Metallic, Roughness, oct8x8 geometric normal)
     extern ColorBuffer g_IBLCubeMap;        // R16G16B16A16_FLOAT
     extern ColorBuffer g_IBLDiffuseLDMap;   // R16G16B16A16_FLOAT
     extern ColorBuffer g_IBLSpecularLDMap;  // R16G16B16A16_FLOAT

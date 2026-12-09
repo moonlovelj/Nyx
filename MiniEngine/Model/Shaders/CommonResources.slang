@@ -145,9 +145,9 @@ Texture2D<uint2> GetVBufferSRV()
     return GetBindlessResourceHandle<Texture2D<uint2>>(SRV_VBUFFER);
 }
 
-Texture2D<float4> GetGBufferASRV()
+Texture2D<float2> GetGBufferASRV()
 {
-    return GetBindlessResourceHandle<Texture2D<float4>>(SRV_GBUFFER_A);
+    return GetBindlessResourceHandle<Texture2D<float2>>(SRV_GBUFFER_A);
 }
 
 Texture2D<float4> GetGBufferBSRV()
@@ -158,11 +158,6 @@ Texture2D<float4> GetGBufferBSRV()
 Texture2D<float4> GetGBufferCSRV()
 {
     return GetBindlessResourceHandle<Texture2D<float4>>(SRV_GBUFFER_C);
-}
-
-Texture2D<float4> GetGBufferDSRV()
-{
-    return GetBindlessResourceHandle<Texture2D<float4>>(SRV_GBUFFER_D);
 }
 
 Texture2D<float> GetSceneDepthSRV()
@@ -322,9 +317,9 @@ RWTexture2D<float4> GetSceneColorUAV()
     return GetBindlessResourceHandle<RWTexture2D<float4>>(UAV_SCENE_COLOR);
 }
 
-RWTexture2D<float4> GetGBufferAUAV()
+RWTexture2D<float2> GetGBufferAUAV()
 {
-    return GetBindlessResourceHandle<RWTexture2D<float4>>(UAV_GBUFFER_A);
+    return GetBindlessResourceHandle<RWTexture2D<float2>>(UAV_GBUFFER_A);
 }
 
 RWTexture2D<float4> GetGBufferBUAV()
@@ -335,11 +330,6 @@ RWTexture2D<float4> GetGBufferBUAV()
 RWTexture2D<float4> GetGBufferCUAV()
 {
     return GetBindlessResourceHandle<RWTexture2D<float4>>(UAV_GBUFFER_C);
-}
-
-RWTexture2D<float4> GetGBufferDUAV()
-{
-    return GetBindlessResourceHandle<RWTexture2D<float4>>(UAV_GBUFFER_D);
 }
 
 RWTexture2D<uint64_t> GetVBufferUAV()

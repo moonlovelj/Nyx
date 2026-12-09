@@ -1,4 +1,5 @@
 #include "CommonResources.slang"
+#include "GBufferCommon.h.slang"
 #include "GeometryCommon.slang"
 #include "ViewMode.h.slang"
 
@@ -332,34 +333,67 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
 {
     if (DTid.x < g_ResolveVBufferToGBuffer.ViewportWidth && DTid.y < g_ResolveVBufferToGBuffer.ViewportHeight)
     {
+        const uint viewMode = g_ResolveVBufferToGBuffer.ViewMode;
+        if (viewMode >= VIEW_MODE_SHOW_VSM_PAGE_STATE)
+            return;
+
         Texture2D<uint2> VBuffer = GetVBufferSRV();
         RWTexture2D<float4> SceneColorUAV = GetSceneColorUAV();
-        RWTexture2D<float4> GBufferAUAV = GetGBufferAUAV();
-        RWTexture2D<float4> GBufferBUAV = GetGBufferBUAV();
-        RWTexture2D<float4> GBufferCUAV = GetGBufferCUAV();
-        RWTexture2D<float4> GBufferDUAV = GetGBufferDUAV();
         uint2 VBufferRaw = VBuffer[DTid];
 
         if (VBufferRaw.g > 0)
         {
             VSOutput vsOutput;
-            float depth = asfloat(VBufferRaw.g);
             uint primitiveIndex = VBufferRaw.r & 0x7F;
             uint commandIndex = (VBufferRaw.r >> 7);
 
             VisibleMeshletPayload payload = GetVisibleMeshletPayload(commandIndex);
             InstanceConstant inst = LoadInstanceConstant(payload.InstanceIndex);
-            MeshConstant meshInstance = LoadMeshConstant(inst.MeshBufferIdx);
-
             StructuredBuffer<GroupDataLocation> groupDataLocationSRV = GetGroupDataLocationBufferSRV();
             GroupDataLocation groupDataLocation = groupDataLocationSRV[payload.GetGroupIndex()];
             uint groupByteOffset = groupDataLocation.ByteOffset;
             ByteAddressBuffer geometryChunksBuffer = GetGeometryChunksBufferSRV(groupDataLocation.ChunkIndex);
             MeshletHeader meshletHeader = geometryChunksBuffer.Load<MeshletHeader>(
                 groupByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader));
-            MaterialConstant materilConstant = LoadMaterialConstant(meshletHeader.GetMaterialBufferIndex());
-            uint psoFlags = meshletHeader.GetPSOFlags();
             vsOutput.meshletIndex = payload.GetMeshletIndex();
+
+            if (viewMode != VIEW_MODE_LIT)
+            {
+                float3 debugColor = float3(0.0f, 0.0f, 0.0f);
+                if (viewMode == VIEW_MODE_SHOW_MESHLET_LOD)
+                {
+                    if (meshletHeader.GetLODLevel() == 0)
+                        debugColor = float3(0.8f, 0.8f, 0.8f);
+                    else
+                        debugColor = MakeDebugColor(meshletHeader.GetLODLevel(), 0x1f3d5b79u);
+                }
+                else if (viewMode == VIEW_MODE_SHOW_MESHLET_ID)
+                {
+                    debugColor = MakeDebugColor(vsOutput.meshletIndex, 0x6a09e667u);
+                }
+                else if (viewMode == VIEW_MODE_SHOW_TRIANGLE)
+                {
+                    debugColor = MakeDebugColor(primitiveIndex, 0xbb67ae85u);
+                }
+                else if (viewMode == VIEW_MODE_SHOW_MESH_ID)
+                {
+                    debugColor = MakeDebugColor(inst.MeshBufferIdx, 0x3c6ef372u);
+                }
+                else if (viewMode == VIEW_MODE_SHOW_INSTANCE_ID)
+                {
+                    debugColor = MakeDebugColor(payload.InstanceIndex, 0xa54ff53au);
+                }
+                else if (viewMode == VIEW_MODE_SHOW_MATERIAL_ID)
+                {
+                    debugColor = MakeDebugColor(meshletHeader.GetMaterialBufferIndex(), 0x510e527fu);
+                }
+
+                SceneColorUAV[DTid] = float4(debugColor, 1.0f);
+                return;
+            }
+
+            MeshConstant meshInstance = LoadMeshConstant(inst.MeshBufferIdx);
+            uint psoFlags = meshletHeader.GetPSOFlags();
 
             uint vertexByteOffset = groupByteOffset + meshletHeader.VertexOffset;
             uint indexByteOffset = groupByteOffset + meshletHeader.TriangleOffset;
@@ -388,10 +422,6 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
 
             Barycentrics barycentris =
                 CalculateTriangleBarycentrics(clipPos, DTid + float2(0.5, 0.5), g_ResolveVBufferToGBuffer.InvViewportSize);
-
-            float3 worldPosition = worldPos[0] * barycentris.Value.x +
-                                  worldPos[1] * barycentris.Value.y +
-                                  worldPos[2] * barycentris.Value.z;
 
             float3 geometricNormalWS = normalize(cross(
                 worldPos[1] - worldPos[0],
@@ -446,49 +476,22 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
                 geometricNormalWS = -geometricNormalWS;
             if (!logicalFrontFacing && (psoFlags & PSO_TWO_SIDED) != 0u)
                 geometricNormalWS = -geometricNormalWS;
+
+            RWTexture2D<float2> GBufferAUAV = GetGBufferAUAV();
+            RWTexture2D<float4> GBufferBUAV = GetGBufferBUAV();
+            RWTexture2D<float4> GBufferCUAV = GetGBufferCUAV();
+
             SceneColorUAV[DTid] = float4(MatProps.Emissive, 1.0f);
-            GBufferAUAV[DTid] = float4(MatProps.Normal, 1.0);
-            GBufferBUAV[DTid] = MatProps.BaseColor;
-            GBufferCUAV[DTid] = float4(MatProps.Metallic, MatProps.Roughness, MatProps.Occlusion, 0.f);
-            GBufferDUAV[DTid] = float4(0, 0, 0, g_ResolveVBufferToGBuffer.ViewMode);
-            if (g_ResolveVBufferToGBuffer.ViewMode == VIEW_MODE_SHOW_MESHLET_LOD)
-            {
-                if (meshletHeader.GetLODLevel() == 0)
-                    GBufferDUAV[DTid].rgb = float3(0.8, 0.8, 0.8);
-                else
-                    GBufferDUAV[DTid].rgb = MakeDebugColor(meshletHeader.GetLODLevel(), 0x1f3d5b79u);
-            }
-            else if (g_ResolveVBufferToGBuffer.ViewMode == VIEW_MODE_SHOW_MESHLET_ID)
-            {
-                GBufferDUAV[DTid].rgb = MakeDebugColor(vsOutput.meshletIndex, 0x6a09e667u);
-            }
-            else if (g_ResolveVBufferToGBuffer.ViewMode == VIEW_MODE_SHOW_TRIANGLE)
-            {
-                GBufferDUAV[DTid].rgb = MakeDebugColor(primitiveIndex, 0xbb67ae85u);
-            }
-            else if (g_ResolveVBufferToGBuffer.ViewMode == VIEW_MODE_SHOW_MESH_ID)
-            {
-                GBufferDUAV[DTid].rgb = MakeDebugColor(inst.MeshBufferIdx, 0x3c6ef372u);
-            }
-            else if (g_ResolveVBufferToGBuffer.ViewMode == VIEW_MODE_SHOW_INSTANCE_ID)
-            {
-                GBufferDUAV[DTid].rgb = MakeDebugColor(payload.InstanceIndex, 0xa54ff53au);
-            }
-            else if (g_ResolveVBufferToGBuffer.ViewMode == VIEW_MODE_SHOW_MATERIAL_ID)
-            {
-                GBufferDUAV[DTid].rgb = MakeDebugColor(meshletHeader.GetMaterialBufferIndex(), 0x510e527fu);
-            }
-            else
-            {
-                GBufferDUAV[DTid].rgb = geometricNormalWS;
-            }
+            GBufferAUAV[DTid] = EncodeOctahedralNormal(MatProps.Normal);
+            GBufferBUAV[DTid] = float4(ApplySRGBCurve(MatProps.BaseColor.rgb), saturate(MatProps.Occlusion));
+            GBufferCUAV[DTid] = float4(
+                saturate(MatProps.Metallic),
+                saturate(MatProps.Roughness),
+                EncodeOctahedralNormal(geometricNormalWS));
         }
-        else
+        else if (viewMode != VIEW_MODE_LIT)
         {
-            GBufferAUAV[DTid] = float4(0, 0, 0, 0);
-            GBufferBUAV[DTid] = float4(0, 0, 0, 0);
-            GBufferCUAV[DTid] = float4(0, 0, 0, 0);
-            GBufferDUAV[DTid] = float4(0, 0, 0, 0);
+            SceneColorUAV[DTid] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
     }
 }

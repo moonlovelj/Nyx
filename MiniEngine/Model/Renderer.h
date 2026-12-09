@@ -43,6 +43,7 @@ namespace Renderer
     using namespace Math;
 
     bool IsCullFrozen();
+    uint32_t GetViewMode();
 
     struct ViewConstants
     {

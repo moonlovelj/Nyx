@@ -8,6 +8,7 @@
 //
 
 #include "CommonResources.slang"
+#include "GBufferCommon.h.slang"
 #include "ViewCommon.h.slang"
 #include "VsmSampling.h.slang"
 #include "VsmSmrtDirectional.h.slang"
@@ -28,6 +29,7 @@ struct DeferredLightingConstants
     uint VsmClipmapId;
     uint EnableSunVsmSampling;
     uint EnableLocalLights;
+    uint ViewMode;
     float ScreenRayLengthMultiplier;
     float IBLIntensity;
 };
@@ -174,8 +176,7 @@ void computeMain(
     if (DTid.x < ViewportWidth && DTid.y < ViewportHeight)
     {
         RWTexture2D<float4> sceneColor = GetSceneColorUAV();
-        Texture2D<float4> gBufferD = GetGBufferDSRV();
-        uint viewMode = (uint)gBufferD[DTid].a;
+        uint viewMode = g_DeferredLighting.ViewMode;
         if (viewMode == VIEW_MODE_SHOW_VSM_PAGE_STATE || viewMode == VIEW_MODE_SHOW_VSM_DYNAMIC_INVALIDATION)
         {
             sceneColor[DTid] = float4(
@@ -187,78 +188,76 @@ void computeMain(
         }
         else if (viewMode == VIEW_MODE_LIT)
         {
-            Texture2D<float4> gBufferA = GetGBufferASRV();
+            float depth = GetSceneDepthSRV()[DTid];
+            if (depth == 0.0f)
+                return;
+
+            Texture2D<float2> gBufferA = GetGBufferASRV();
             Texture2D<float4> gBufferB = GetGBufferBSRV();
             Texture2D<float4> gBufferC = GetGBufferCSRV();
-            Texture2D<float> gSceneDepth = GetSceneDepthSRV();
 
-            float bShading = gBufferA[DTid].w;
-            if (bShading > 1e-6)
+            float4 colorAccum = sceneColor[DTid];
+            float3 posW = ReconstructWorldPosition(
+                DTid,
+                depth,
+                uint2(ViewportWidth, ViewportHeight),
+                InverseViewProjMatrix);
+            VsmScreenRayTraceContext screenRayTraceContext;
+            screenRayTraceContext.ScreenViewProjMatrix = ViewProjMatrix;
+            screenRayTraceContext.RayDirectionWS = SunDirection;
+            screenRayTraceContext.ViewportSize = uint2(ViewportWidth, ViewportHeight);
+            screenRayTraceContext.StartSceneDepth = depth;
+            screenRayTraceContext.ScreenRayLengthMultiplier =
+                g_DeferredLighting.ScreenRayLengthMultiplier;
+
+            float4 gBufferBData = gBufferB[DTid];
+            float4 gBufferCData = gBufferC[DTid];
+            float3 normal = DecodeOctahedralNormal(gBufferA[DTid]);
+            float3 baseColor = gBufferBData.rgb;
+            float bakedAO = saturate(gBufferBData.a);
+            float metallic = gBufferCData.r;
+            const float roughness = clamp(gBufferCData.g, 0.04f, 1.0f);
+            float3 geometricNormal = DecodeOctahedralNormal(gBufferCData.ba);
+            float ssao = GetSSAOSRV()[DTid];
+            float indirectAO = min(ssao, bakedAO);
+
+            SurfaceProperties Surface;
+            Surface.N = normal;
+            Surface.V = normalize(ViewerPos - posW);
+            Surface.NdotV = saturate(dot(Surface.N, Surface.V));
+            Surface.c_diff = baseColor * (1.0f - metallic);
+            Surface.c_spec = lerp(kDielectricSpecular, baseColor, metallic);
+            Surface.roughness = roughness;
+            Surface.alpha = roughness * roughness;
+            Surface.alphaSqr = Surface.alpha * Surface.alpha;
+
+            if (any(SunIntensity > 0.0f))
             {
-                float4 colorAccum = sceneColor[DTid];
-                float3 posW = ReconstructWorldPosition(
-                    DTid,
-                    gSceneDepth[DTid],
-                    uint2(ViewportWidth, ViewportHeight),
-                    InverseViewProjMatrix);
-                VsmScreenRayTraceContext screenRayTraceContext;
-                screenRayTraceContext.ScreenViewProjMatrix = ViewProjMatrix;
-                screenRayTraceContext.RayDirectionWS = SunDirection;
-                screenRayTraceContext.ViewportSize = uint2(ViewportWidth, ViewportHeight);
-                screenRayTraceContext.StartSceneDepth = gSceneDepth[DTid];
-                screenRayTraceContext.ScreenRayLengthMultiplier =
-                    g_DeferredLighting.ScreenRayLengthMultiplier;
-                float3 geometricNormal = normalize(gBufferD[DTid].xyz);
-                float3 normal = gBufferA[DTid].xyz;
-                float3 baseColor = gBufferB[DTid].xyz;
-                float3 metallicRoughnessOcclusion = gBufferC[DTid].xyz;
-                float ssao = GetSSAOSRV()[DTid];
-                float bakedAO = saturate(metallicRoughnessOcclusion.z);
-                float indirectAO = min(ssao, bakedAO);
-
-                SurfaceProperties Surface;
-                Surface.N = normal;
-                Surface.V = normalize(ViewerPos - posW);
-                Surface.NdotV = saturate(dot(Surface.N, Surface.V));
-                Surface.c_diff = baseColor.rgb * (1 - metallicRoughnessOcclusion.x);
-                Surface.c_spec = lerp(kDielectricSpecular, baseColor.rgb, metallicRoughnessOcclusion.x);
-                const float roughness = clamp(metallicRoughnessOcclusion.y, 0.04f, 1.0f);
-                Surface.roughness = roughness;
-                Surface.alpha = roughness * roughness;
-                Surface.alphaSqr = Surface.alpha * Surface.alpha;
-
-                if (any(SunIntensity > 0.0f))
+                float sunShadow = 1.0f;
+                if (g_DeferredLighting.EnableSunVsmSampling != 0u &&
+                    g_DeferredLighting.VsmClipmapId != VSM_INVALID_VIEW_ID)
                 {
-                    float sunShadow = 1.0f;
-                    if (g_DeferredLighting.EnableSunVsmSampling != 0u &&
-                        g_DeferredLighting.VsmClipmapId != VSM_INVALID_VIEW_ID)
-                    {
-                        sunShadow = SampleDirectionalVsmShadow(
-                            posW,
-                            geometricNormal,
-                            ViewerPos,
-                            DTid,
-                            g_DeferredLighting.VsmClipmapId,
-                            screenRayTraceContext);
-                    }
-
-                    // TODO: specular aliasing, especially when roughness is near 0
-                    colorAccum.rgb += ShadeDirectionalLight(Surface, SunDirection, sunShadow * SunIntensity);
+                    sunShadow = SampleDirectionalVsmShadow(
+                        posW,
+                        geometricNormal,
+                        ViewerPos,
+                        DTid,
+                        g_DeferredLighting.VsmClipmapId,
+                        screenRayTraceContext);
                 }
 
-                if (g_DeferredLighting.EnableLocalLights != 0u)
-                    ShadeLights(colorAccum.rgb, Surface, DTid, posW);
-
-                // Apply baked AO and runtime SSAO strictly to indirect IBL lighting.
-                colorAccum.rgb += EvaluateIBLDiffuse(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
-                colorAccum.rgb += EvaluateIBLSpecular(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
-
-                sceneColor[DTid] = colorAccum;
+                // TODO: specular aliasing, especially when roughness is near 0
+                colorAccum.rgb += ShadeDirectionalLight(Surface, SunDirection, sunShadow * SunIntensity);
             }
-        }
-        else
-        {
-            sceneColor[DTid] = float4(gBufferD[DTid].rgb, 1.0f);
+
+            if (g_DeferredLighting.EnableLocalLights != 0u)
+                ShadeLights(colorAccum.rgb, Surface, DTid, posW);
+
+            // Apply baked AO and runtime SSAO strictly to indirect IBL lighting.
+            colorAccum.rgb += EvaluateIBLDiffuse(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
+            colorAccum.rgb += EvaluateIBLSpecular(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
+
+            sceneColor[DTid] = colorAccum;
         }
     }
 }

@@ -171,6 +171,11 @@ namespace Renderer
         return ViewMode != 0;
     }
 
+    uint32_t GetViewMode()
+    {
+        return static_cast<uint32_t>(static_cast<int32_t>(ViewMode));
+    }
+
     bool s_Initialized = false;
 
     DescriptorHeap s_TextureHeap;
@@ -560,7 +565,6 @@ void Renderer::UpdateGlobalDescriptors(bool forceUpdate)
         { SRV_GBUFFER_A, &g_GBufferA, g_GBufferA.GetSRV() },
         { SRV_GBUFFER_B, &g_GBufferB, g_GBufferB.GetSRV() },
         { SRV_GBUFFER_C, &g_GBufferC, g_GBufferC.GetSRV() },
-        { SRV_GBUFFER_D, &g_GBufferD, g_GBufferD.GetSRV() },
         { SRV_VBUFFER, &g_VisibilityBuffer, g_VisibilityBuffer.GetSRV() },
         { SRV_SSAO, &g_SSAOFullScreen, g_SSAOFullScreen.GetSRV() },
         { SRV_SCENE_HZB0, &g_FurthestHZB[0], g_FurthestHZB[0].GetSRV() },
@@ -570,7 +574,6 @@ void Renderer::UpdateGlobalDescriptors(bool forceUpdate)
         { UAV_GBUFFER_A, &g_GBufferA, g_GBufferA.GetUAV() },
         { UAV_GBUFFER_B, &g_GBufferB, g_GBufferB.GetUAV() },
         { UAV_GBUFFER_C, &g_GBufferC, g_GBufferC.GetUAV() },
-        { UAV_GBUFFER_D, &g_GBufferD, g_GBufferD.GetUAV() },
     };
     static uint32_t versions[_countof(bindings)] = {};
 
@@ -860,23 +863,14 @@ void Renderer::ResolveVBufferToGBuffer(
     if (!m_ResolveVBufferToGBufferProgram)
         return;
 
-    gfxContext.TransitionResource(g_GBufferA, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    gfxContext.TransitionResource(g_GBufferB, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    gfxContext.TransitionResource(g_GBufferC, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    gfxContext.TransitionResource(g_GBufferD, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    gfxContext.ClearColor(g_GBufferA);
-    gfxContext.ClearColor(g_GBufferB);
-    gfxContext.ClearColor(g_GBufferC);
-    gfxContext.ClearColor(g_GBufferD);
-
 	ComputeContext& context = gfxContext.GetComputeContext();
 
 	context.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     context.TransitionResource(DrawCommandManager::GetVisibleMeshletBufferGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	context.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	context.TransitionResource(g_GBufferA, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	context.TransitionResource(g_GBufferB, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	context.TransitionResource(g_GBufferC, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	context.TransitionResource(g_GBufferD, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 	context.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, s_TextureHeap.GetHeapPointer());
 	context.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, Renderer::s_SamplerHeap.GetHeapPointer());

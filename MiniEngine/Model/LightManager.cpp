@@ -443,6 +443,11 @@ void Lighting::RenderDeferredLighting(
     if (!m_DeferredLightingProgram)
         return;
 
+    const uint32_t viewMode = Renderer::GetViewMode();
+    // Geometry debug views (MeshletLOD..MaterialID) are written directly to SceneColor by ResolveVBufferToGBuffer.
+    if (viewMode >= 1u && viewMode <= 6u)
+        return;
+
     ComputeContext& Context = gfxContext.GetComputeContext();
 
     Context.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Renderer::s_TextureHeap.GetHeapPointer());
@@ -456,7 +461,6 @@ void Lighting::RenderDeferredLighting(
     Context.TransitionResource(g_GBufferA, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_GBufferB, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_GBufferC, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Context.TransitionResource(g_GBufferD, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     Context.TransitionResource(g_SSAOFullScreen, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -492,6 +496,7 @@ void Lighting::RenderDeferredLighting(
     constants["VsmClipmapId"].Set(frame.SunVsmClipmapId);
     constants["EnableSunVsmSampling"].Set(frame.EnableSunVsmSampling);
     constants["EnableLocalLights"].Set(s_LocalLightResourcesInitialized ? 1u : 0u);
+    constants["ViewMode"].Set(viewMode);
     constants["ScreenRayLengthMultiplier"].Set(projectionScaleY > 0.0f ? 1.0f / projectionScaleY : 0.0f);
     Renderer::VirtualShadowMap::BindSamplingResources(Context, binder);
     SetCommonResources(binder, frame);

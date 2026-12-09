@@ -19,8 +19,6 @@
 #include "CommandContext.h"
 #include "SystemTime.h"
 #include "PostEffects.h"
-#include "DepthOfField.h"
-#include "MotionBlur.h"
 #include <cmath>
 
 #include "CompiledShaders/TemporalBlendCS.h"
@@ -63,8 +61,9 @@ namespace TemporalEffects
 
     void ClearTaaHistory(CommandContext& context)
     {
-        if (s_Frame.mode != Mode::TAA || !g_TemporalColor[0].GetResource() || !g_TemporalColor[1].GetResource())
+        if (s_Frame.mode != Mode::TAA)
             return;
+        EnsureTemporalBuffers(g_SceneColorBuffer.GetWidth(), g_SceneColorBuffer.GetHeight());
         GraphicsContext& graphics = context.GetGraphicsContext();
         for (ColorBuffer& history : g_TemporalColor)
         {
@@ -141,16 +140,6 @@ void TemporalEffects::BeginFrame(uint64_t frameIndex, Mode mode, const FrameReso
         s_Frame.jitter = {Halton(sample, 2) - 0.5f, Halton(sample, 3) - 0.5f};
     }
     s_Frame.previousJitter = s_SubmittedFrame.jitter;
-
-    if (mode == Mode::TAA && resolution.renderSize.IsValid())
-        EnsureTemporalBuffers(resolution.renderSize.width, resolution.renderSize.height);
-    else
-        DestroyTemporalBuffers();
-
-    if (!DepthOfField::Enable || UsesDlss())
-        DestroyDoFBuffers();
-    if (!MotionBlur::Enable || UsesDlss())
-        DestroyMotionPrepBuffer();
 }
 
 const TemporalEffects::TemporalFrameState& TemporalEffects::GetFrameState() { return s_Frame; }

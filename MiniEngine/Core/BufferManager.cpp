@@ -27,7 +27,6 @@ namespace Graphics
     ColorBuffer g_GBufferA;
     ColorBuffer g_GBufferB;
     ColorBuffer g_GBufferC;
-    ColorBuffer g_GBufferD;
     ColorBuffer g_IBLCubeMap;
     ColorBuffer g_IBLDiffuseLDMap;
     ColorBuffer g_IBLSpecularLDMap;
@@ -119,7 +118,6 @@ void Graphics::EnsureTemporalBuffers(uint32_t width, uint32_t height)
     DestroyTemporalBuffers();
     g_TemporalColor[0].Create(L"Temporal Color 0", width, height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
     g_TemporalColor[1].Create(L"Temporal Color 1", width, height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::ResolutionChanged);
 }
 
 void Graphics::DestroyTemporalBuffers()
@@ -229,10 +227,9 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
     esram.PushStack();
 
         g_SceneColorBuffer.Create( L"Main Color Buffer", bufferWidth, bufferHeight, 1, DefaultHdrColorFormat, esram );
-        g_GBufferA.Create( L"GBufferA", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
-        g_GBufferB.Create( L"GBufferB", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
-        g_GBufferC.Create( L"GBufferC", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
-        g_GBufferD.Create( L"GBufferD", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
+        g_GBufferA.Create( L"GBufferA", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16_UNORM, esram );
+        g_GBufferB.Create( L"GBufferB", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, esram );
+        g_GBufferC.Create( L"GBufferC", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8G8B8A8_UNORM, esram );
         // IBL textures are independent of the render resolution. Preserve their
         // precomputed contents and shader-visible descriptors when scene buffers resize.
         if (g_IBLCubeMap.GetResource() == nullptr)
@@ -315,7 +312,6 @@ void Graphics::DestroyRenderingBuffers()
     g_GBufferA.Destroy();
     g_GBufferB.Destroy();
     g_GBufferC.Destroy();
-    g_GBufferD.Destroy();
     g_IBLCubeMap.Destroy();
     g_IBLDiffuseLDMap.Destroy();
     g_IBLSpecularLDMap.Destroy();

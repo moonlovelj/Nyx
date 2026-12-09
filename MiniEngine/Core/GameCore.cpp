@@ -19,6 +19,8 @@
 #include "BufferManager.h"
 #include "CommandContext.h"
 #include "PostEffects.h"
+#include "DepthOfField.h"
+#include "MotionBlur.h"
 #include "Display.h"
 #include "ImGuiManager.h"
 #include "Util/CommandLineArg.h"
@@ -84,8 +86,17 @@ namespace GameCore
         ImGuiManager::NewFrame();
         EngineProfiling::Update();
         EngineTuning::Update(DeltaTime);
-        
-        TemporalEffects::BeginFrame(Graphics::GetFrameCount(), game.GetTemporalMode(), Display::GetFrameResolution());
+
+        const TemporalEffects::Mode temporalMode = game.GetTemporalMode();
+        const bool usesDlss = temporalMode >= TemporalEffects::Mode::DLAA;
+        if (temporalMode != TemporalEffects::Mode::TAA)
+            DestroyTemporalBuffers();
+        if (!DepthOfField::Enable || usesDlss)
+            DestroyDoFBuffers();
+        if (!MotionBlur::Enable || usesDlss)
+            DestroyMotionPrepBuffer();
+
+        TemporalEffects::BeginFrame(Graphics::GetFrameCount(), temporalMode, Display::GetFrameResolution());
         game.Update(DeltaTime);
         game.RenderScene();
 

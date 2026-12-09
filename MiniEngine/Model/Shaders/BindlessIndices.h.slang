@@ -31,7 +31,6 @@
 #define SRV_GBUFFER_A              (SRV_GROUP_POST_BASE + 1)
 #define SRV_GBUFFER_B              (SRV_GROUP_POST_BASE + 2)
 #define SRV_GBUFFER_C              (SRV_GROUP_POST_BASE + 3)
-#define SRV_GBUFFER_D              (SRV_GROUP_POST_BASE + 4)
 #define SRV_SCENE_DEPTH            (SRV_GROUP_POST_BASE + 5)
 #define SRV_SCENE_STENCIL          (SRV_GROUP_POST_BASE + 6)
 #define SRV_SCENE_HZB0			   (SRV_GROUP_POST_BASE + 7)
@@ -81,7 +80,6 @@
 #define UAV_GBUFFER_A				   (UAV_GROUP_SCENE_BASE + 4)
 #define UAV_GBUFFER_B				   (UAV_GROUP_SCENE_BASE + 5)
 #define UAV_GBUFFER_C				   (UAV_GROUP_SCENE_BASE + 6)
-#define UAV_GBUFFER_D				   (UAV_GROUP_SCENE_BASE + 7)
 
 #define UAV_POST_TEMP0             (UAV_GROUP_POST_BASE + 0)
 #define UAV_POST_TEMP1             (UAV_GROUP_POST_BASE + 1)
