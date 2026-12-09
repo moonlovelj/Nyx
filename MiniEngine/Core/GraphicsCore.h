@@ -39,8 +39,28 @@ namespace Graphics
         uint64_t Budget = 0;               // OS budget for this process, local segment.
         uint64_t CurrentUsage = 0;         // Process usage in the same segment.
     };
+    enum class VideoMemoryPressure : uint8_t
+    {
+        Ample,      // CurrentUsage + headroom <= Budget
+        Tight,      // Within headroom of Budget
+        OverBudget, // CurrentUsage > Budget
+    };
     // All values are bytes. Returns false and clears info when unavailable.
     bool QueryVideoMemoryInfo(VideoMemoryInfo& info);
+    VideoMemoryPressure EvaluateVideoMemoryPressure(const VideoMemoryInfo& info);
+    VideoMemoryPressure QueryVideoMemoryPressure(VideoMemoryInfo* outInfo = nullptr);
+
+    // Shared EMA VRAM load tracker + [70%, 85%] hysteresis bias controller for VG LOD and VT Mip Bias.
+    struct VideoMemoryPressureBias
+    {
+        float SmoothedLoad = 0.0f;
+        float Bias = 0.0f;
+
+        void Reset(const VideoMemoryInfo& info = {});
+        float Update(const VideoMemoryInfo& info, VideoMemoryPressure pressure,
+            bool enabled, bool frozen, float maxBias,
+            float tightStep = 0.02f, float overBudgetStep = 0.05f, float relaxStep = 0.005f);
+    };
 
     bool IsDeviceNvidia(ID3D12Device* pDevice);
     bool IsDeviceAMD(ID3D12Device* pDevice);

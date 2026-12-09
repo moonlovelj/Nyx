@@ -11,11 +11,10 @@
 #include "ModelInstanceManager.h"
 #include "lz4.h"
 
-#include <numeric>
 #include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <intrin.h>
-#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <mutex>
@@ -26,14 +25,28 @@
 namespace GeometryStreaming
 {
     using Clock = std::chrono::steady_clock;
+    constexpr uint32_t kMaxRelocatedPagesPerFrame = 16u; // 4 MiB GPU-to-GPU copy/frame
+    constexpr uint32_t kCompactionMarginChunks = 2u;     // 64 MiB spare headroom under Ample/Tight
+
     struct ChunkLifetime
     {
         uint32_t Descriptor = INVALID_CHUNK_INDEX;
         std::vector<uint32_t> FreeSlots;
-        uint64_t LastUsedFrame = 0; // Most recent use among the current resident pages.
+        std::vector<uint32_t> SlotOwners; // UINT32_MAX = unoccupied, else resident pageIndex
+        uint32_t PinnedCount = 0u;
         Clock::time_point EmptySince{};
-        uint64_t Fence = 0;
+        uint64_t Fence = 0u;
         Microsoft::WRL::ComPtr<ID3D12Resource> RetiredResource;
+        bool Draining = false;
+
+        uint32_t LiveSlotCount(uint32_t slotsPerChunk) const
+        {
+            return (FreeSlots.size() < slotsPerChunk) ? static_cast<uint32_t>(slotsPerChunk - FreeSlots.size()) : 0u;
+        }
+        bool IsCompletelyEmpty(uint32_t slotsPerChunk) const
+        {
+            return FreeSlots.size() == slotsPerChunk;
+        }
     };
     static std::vector<ChunkLifetime> s_ChunkLifetimes;
     static uint64_t s_AllocatedBytes = 0;
@@ -62,63 +75,7 @@ namespace GeometryStreaming
 	std::vector<uint32_t> m_ResidentPages;
 
     static BoolVar s_AdaptiveLod("Renderer/Geometry Streaming/Adaptive LOD", true);
-    static float s_SmoothedVramLoad = 0.0f;
-    static float s_AdaptiveLodScale = 1.0f;
-
-    static float QueryVramLoad()
-    {
-        Graphics::VideoMemoryInfo memory{};
-        return (Graphics::QueryVideoMemoryInfo(memory) && memory.Budget > 0)
-            ? static_cast<float>(static_cast<double>(memory.CurrentUsage) / static_cast<double>(memory.Budget))
-            : 0.0f;
-    }
-
-    static bool IsVramPressured()
-    {
-        return s_AdaptiveLod && s_SmoothedVramLoad > 0.85f;
-    }
-
-    static void UpdateAdaptiveLod()
-    {
-        if (!s_AdaptiveLod)
-        {
-            s_AdaptiveLodScale = 1.0f;
-            s_SmoothedVramLoad = QueryVramLoad();
-            return;
-        }
-        if (Renderer::IsCullFrozen())
-            return;
-
-        const float load = QueryVramLoad();
-        s_SmoothedVramLoad += (load - s_SmoothedVramLoad) * 0.05f;
-        if (s_SmoothedVramLoad > 0.85f)
-            s_AdaptiveLodScale *= 1.02f;
-        else if (s_SmoothedVramLoad < 0.70f)
-            s_AdaptiveLodScale *= 0.995f;
-        s_AdaptiveLodScale = std::clamp(s_AdaptiveLodScale, 1.0f, 64.0f);
-    }
-
-    static ReadOnlyVar s_StreamingInfo("Renderer/Geometry Streaming", [] {
-        uint64_t residentSlots = 0;
-        uint64_t totalSlots = 0;
-        uint64_t activeChunks = 0;
-        for (size_t index = 0; index < s_ChunkLifetimes.size(); ++index)
-        {
-            if (m_GeometryChunksGPU[index].GetResource())
-            {
-                ++activeChunks;
-                totalSlots += m_SlotsPerChunk;
-                residentSlots += m_SlotsPerChunk - s_ChunkLifetimes[index].FreeSlots.size();
-            }
-        }
-        // Allocated bytes include empty chunks and resources awaiting their retirement fence.
-        char adaptiveText[96];
-        std::snprintf(adaptiveText, sizeof(adaptiveText), " | LOD scale: %.2fx | VRAM: %.0f%% (avg %.0f%%)",
-            GetAdaptiveLodScale(), QueryVramLoad() * 100.0f, s_SmoothedVramLoad * 100.0f);
-        return std::to_string(residentSlots) + "/" + std::to_string(totalSlots) + " slots (" +
-            std::to_string(activeChunks) + " chunks, " +
-            std::to_string(s_AllocatedBytes >> 20) + " MiB)" + adaptiveText;
-    });
+    static Graphics::VideoMemoryPressureBias s_PressureBias;
 
     std::deque<uint32_t> m_PagesToLoad;
     std::vector<uint32_t> m_PendingSortScratch;
@@ -156,8 +113,10 @@ namespace GeometryStreaming
 	constexpr uint32_t kMaxUploadPagesPerFrame = 64;
 	uint32_t m_PendingPageCount = 0;
 
-	static void SyncMemoryAndAddressTable(uint32_t frameIndex);
-    static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction);
+	static void SyncMemoryAndAddressTable(uint32_t frameIndex,
+        Graphics::VideoMemoryPressure pressure = Graphics::VideoMemoryPressure::Ample,
+        Clock::time_point now = Clock::now());
+    static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction, Graphics::VideoMemoryPressure pressure, Clock::time_point now);
 
 	std::vector<uint32_t> m_DirtyGroupIndices;
 	std::vector<std::vector<uint8_t>> m_RecycledPageBuffers;
@@ -200,20 +159,110 @@ namespace GeometryStreaming
 		uint32_t CompressionType;
 	};
 
-    // Prefer recently used chunks, then fill the fullest one; index breaks ties.
-    static uint32_t FindAllocationChunk()
+    static bool IsChunkActive(uint32_t index)
+    {
+        return index < m_GeometryChunksGPU.size() && m_GeometryChunksGPU[index].GetResource() != nullptr;
+    }
+
+    static void ClearDrainingChunks()
+    {
+        for (auto& chunk : s_ChunkLifetimes)
+            chunk.Draining = false;
+    }
+
+    // Best-Fit: prefer the fullest non-draining chunk (fewest free slots), breaking ties by lower chunk index.
+    static uint32_t FindAllocationChunk(bool excludeDraining = true, bool excludeEmpty = false)
     {
         uint32_t best = INVALID_CHUNK_INDEX;
-        for (uint32_t index = 0; index < s_ChunkLifetimes.size(); ++index)
+        size_t bestFree = SIZE_MAX;
+        for (uint32_t index = 0u; index < s_ChunkLifetimes.size(); ++index)
         {
+            if (!IsChunkActive(index)) continue;
             const auto& chunk = s_ChunkLifetimes[index];
-            if (!m_GeometryChunksGPU[index].GetResource() || chunk.FreeSlots.empty()) continue;
-            if (best == INVALID_CHUNK_INDEX || chunk.LastUsedFrame > s_ChunkLifetimes[best].LastUsedFrame ||
-                (chunk.LastUsedFrame == s_ChunkLifetimes[best].LastUsedFrame &&
-                    chunk.FreeSlots.size() < s_ChunkLifetimes[best].FreeSlots.size()))
+            if (chunk.FreeSlots.empty()) continue;
+            if (excludeDraining && chunk.Draining) continue;
+            if (excludeEmpty && chunk.LiveSlotCount(m_SlotsPerChunk) == 0u) continue;
+            if (best == INVALID_CHUNK_INDEX || chunk.FreeSlots.size() < bestFree)
+            {
                 best = index;
+                bestFree = chunk.FreeSlots.size();
+            }
         }
         return best;
+    }
+
+    static uint32_t CountRelocationTargetFreeSlots(uint32_t excludeChunkIndex = INVALID_CHUNK_INDEX)
+    {
+        uint32_t count = 0u;
+        for (uint32_t index = 0u; index < s_ChunkLifetimes.size(); ++index)
+        {
+            if (index == excludeChunkIndex || !IsChunkActive(index)) continue;
+            const auto& chunk = s_ChunkLifetimes[index];
+            if (chunk.Draining || chunk.LiveSlotCount(m_SlotsPerChunk) == 0u) continue;
+            count += static_cast<uint32_t>(chunk.FreeSlots.size());
+        }
+        return count;
+    }
+
+    static uint32_t UpdateDrainingChunk(Graphics::VideoMemoryPressure pressure)
+    {
+        uint32_t activeCount = 0u;
+        for (uint32_t index = 0u; index < s_ChunkLifetimes.size(); ++index)
+            if (IsChunkActive(index))
+                ++activeCount;
+        if (activeCount <= 1u)
+        {
+            ClearDrainingChunks();
+            return INVALID_CHUNK_INDEX;
+        }
+
+        for (uint32_t index = 0u; index < s_ChunkLifetimes.size(); ++index)
+        {
+            if (!IsChunkActive(index) || !s_ChunkLifetimes[index].Draining) continue;
+            auto& chunk = s_ChunkLifetimes[index];
+            if (chunk.PinnedCount > 0u || chunk.IsCompletelyEmpty(m_SlotsPerChunk))
+            {
+                chunk.Draining = false;
+                break;
+            }
+            const uint32_t live = chunk.LiveSlotCount(m_SlotsPerChunk);
+            if (live > CountRelocationTargetFreeSlots(index))
+            {
+                chunk.Draining = false;
+                break;
+            }
+            return index;
+        }
+
+        // Select the sparsest non-full active chunk with no pinned root pages (tail-most on tie).
+        uint32_t candidate = INVALID_CHUNK_INDEX;
+        uint32_t candidateLive = UINT32_MAX;
+        for (uint32_t index = 0u; index < s_ChunkLifetimes.size(); ++index)
+        {
+            if (!IsChunkActive(index)) continue;
+            const auto& chunk = s_ChunkLifetimes[index];
+            if (chunk.PinnedCount > 0u) continue;
+            const uint32_t live = chunk.LiveSlotCount(m_SlotsPerChunk);
+            if (live == 0u) continue;
+            if (candidate == INVALID_CHUNK_INDEX || live <= candidateLive)
+            {
+                candidate = index;
+                candidateLive = live;
+            }
+        }
+        if (candidate == INVALID_CHUNK_INDEX || candidateLive >= m_SlotsPerChunk)
+            return INVALID_CHUNK_INDEX;
+
+        const uint32_t margin = (pressure == Graphics::VideoMemoryPressure::OverBudget)
+            ? 0u : (m_SlotsPerChunk * kCompactionMarginChunks);
+        const uint64_t pendingDemand = std::min<uint64_t>(
+            kMaxPendingPages, static_cast<uint64_t>(m_PendingPageCount) + m_PagesToLoad.size());
+        const uint64_t requiredFree = static_cast<uint64_t>(candidateLive) + margin + pendingDemand;
+        if (CountRelocationTargetFreeSlots(candidate) < requiredFree)
+            return INVALID_CHUNK_INDEX;
+
+        s_ChunkLifetimes[candidate].Draining = true;
+        return candidate;
     }
 
     static void LogChunkStats(const wchar_t* tag)
@@ -254,54 +303,65 @@ namespace GeometryStreaming
         s_LastAllocationResult = S_OK;
         auto& lifetime = s_ChunkLifetimes[index];
         lifetime.EmptySince = Clock::now();
-        lifetime.LastUsedFrame = 0;
+        lifetime.PinnedCount = 0u;
+        lifetime.Draining = false;
         Graphics::g_Device->CopyDescriptorsSimple(1, Renderer::s_TextureHeap[lifetime.Descriptor],
             chunk.GetSRV(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         s_AllocatedBytes += Renderer::kChunkSizeInBytes;
         lifetime.FreeSlots.resize(m_SlotsPerChunk);
-        std::iota(lifetime.FreeSlots.begin(), lifetime.FreeSlots.end(), 0u);
+        for (uint32_t i = 0u; i < m_SlotsPerChunk; ++i)
+            lifetime.FreeSlots[i] = m_SlotsPerChunk - 1u - i;
+        lifetime.SlotOwners.assign(m_SlotsPerChunk, UINT32_MAX);
         s_FreeSlotCount += m_SlotsPerChunk;
         LogChunkStats(L"allocated chunk");
         return true;
     }
 
-    static bool EnsureFreeSlots(uint32_t requiredSlots)
+    static bool EnsureFreeSlots(uint32_t requiredSlots, bool allowAllocate = true)
     {
         while (s_FreeSlotCount < requiredSlots)
-            if (!AllocateChunk()) return false;
+            if (!allowAllocate || !AllocateChunk()) return false;
         return true;
     }
 
     // IO reserves capacity by count; never retire slots needed by pending uploads.
-    static void ReleaseEmptyChunks(Clock::time_point now)
+    static void ReleaseEmptyChunks(Clock::time_point now, Graphics::VideoMemoryPressure pressure)
     {
-        bool released = false; // Called once per frame; spread resource destruction across frames.
-        for (uint32_t index = 0; index < m_GeometryChunksGPU.size(); ++index)
+        // Spread retired resource destruction across frames (at most one per frame).
+        for (auto& lifetime : s_ChunkLifetimes)
         {
-            auto& lifetime = s_ChunkLifetimes[index];
-            if (lifetime.Fence)
+            if (lifetime.Fence && Graphics::g_CommandManager.IsFenceComplete(lifetime.Fence))
             {
-                if (!released && Graphics::g_CommandManager.IsFenceComplete(lifetime.Fence))
-                {
-                    lifetime.RetiredResource.Reset();
-                    released = true;
-                    lifetime.Fence = 0;
-                    s_AllocatedBytes -= Renderer::kChunkSizeInBytes;
-                    LogChunkStats(L"released chunk");
-                }
-                continue;
+                lifetime.RetiredResource.Reset();
+                lifetime.Fence = 0u;
+                s_AllocatedBytes -= Renderer::kChunkSizeInBytes;
+                LogChunkStats(L"released chunk");
+                break;
             }
-            if (!m_GeometryChunksGPU[index].GetResource()) continue;
-            const auto retireDelay = IsVramPressured() ? std::chrono::seconds(1) : std::chrono::seconds(5);
-            if (lifetime.FreeSlots.size() != m_SlotsPerChunk ||
-                now - lifetime.EmptySince < retireDelay ||
-                s_FreeSlotCount - m_SlotsPerChunk < m_PendingPageCount) continue;
+        }
+
+        const auto retireDelay = (pressure == Graphics::VideoMemoryPressure::OverBudget)
+            ? std::chrono::seconds(0)
+            : (pressure == Graphics::VideoMemoryPressure::Tight ? std::chrono::seconds(1) : std::chrono::seconds(5));
+
+        // Retire tail-most completely empty chunk first (at most one per frame).
+        for (size_t i = m_GeometryChunksGPU.size(); i-- > 0u;)
+        {
+            if (!IsChunkActive(static_cast<uint32_t>(i))) continue;
+            auto& lifetime = s_ChunkLifetimes[i];
+            if (!lifetime.IsCompletelyEmpty(m_SlotsPerChunk) ||
+                lifetime.PinnedCount > 0u ||
+                (retireDelay.count() > 0 && now - lifetime.EmptySince < retireDelay) ||
+                s_FreeSlotCount < static_cast<size_t>(m_SlotsPerChunk) + m_PendingPageCount) continue;
             s_FreeSlotCount -= m_SlotsPerChunk;
             lifetime.FreeSlots.clear();
+            lifetime.SlotOwners.clear();
+            lifetime.Draining = false;
             // All geometry consumers and address updates use the graphics queue.
             lifetime.Fence = Graphics::g_CommandManager.GetGraphicsQueue().IncrementFence();
-            lifetime.RetiredResource = m_GeometryChunksGPU[index].GetResource();
-            m_GeometryChunksGPU[index].Destroy();
+            lifetime.RetiredResource = m_GeometryChunksGPU[i].GetResource();
+            m_GeometryChunksGPU[i].Destroy();
+            break;
         }
     }
 
@@ -708,10 +768,12 @@ namespace GeometryStreaming
         m_PagesToLoad.assign(m_PendingSortScratch.begin(), m_PendingSortScratch.end());
     }
 
-    static bool TrySchedulePage(const Model& model, uint32_t pageIndex)
+    static bool TrySchedulePage(const Model& model, uint32_t pageIndex,
+        Graphics::VideoMemoryPressure pressure = Graphics::VideoMemoryPressure::Ample)
     {
         // Reserve capacity by count, including completed pages awaiting upload.
-        if (m_PendingPageCount >= kMaxPendingPages || !EnsureFreeSlots(m_PendingPageCount + 1))
+        const bool allowGrow = (pressure == Graphics::VideoMemoryPressure::Ample);
+        if (m_PendingPageCount >= kMaxPendingPages || !EnsureFreeSlots(m_PendingPageCount + 1, allowGrow))
             return false;
         s_IO.Enqueue(MakePageReadRequest(model, pageIndex));
         m_PageTableCPU[pageIndex].IsLoading = true;
@@ -722,12 +784,18 @@ namespace GeometryStreaming
     static void InstallPage(GraphicsContext& gfx, const Model& model,
         uint32_t pageIndex, const std::vector<uint8_t>& data, uint32_t frameIndex)
     {
-        const uint32_t chunkIndex = FindAllocationChunk();
+        uint32_t chunkIndex = FindAllocationChunk(/*excludeDraining=*/true);
+        if (chunkIndex == INVALID_CHUNK_INDEX)
+        {
+            ClearDrainingChunks();
+            chunkIndex = FindAllocationChunk(/*excludeDraining=*/false);
+        }
         assert(chunkIndex != INVALID_CHUNK_INDEX);
         auto& chunk = s_ChunkLifetimes[chunkIndex];
         const uint32_t slotIndex = chunk.FreeSlots.back();
         chunk.FreeSlots.pop_back();
         --s_FreeSlotCount;
+        chunk.SlotOwners[slotIndex] = pageIndex;
         const uint32_t offset = slotIndex * Renderer::kPageSizeInBytes;
         gfx.WriteBuffer(m_GeometryChunksGPU[chunkIndex], offset, data.data(), data.size());
         for (uint32_t id : model.GetPageGroups(pageIndex))
@@ -741,12 +809,65 @@ namespace GeometryStreaming
         }
         auto& residency = m_PageTableCPU[pageIndex];
         chunk.EmptySince = {};
-        chunk.LastUsedFrame = std::max(chunk.LastUsedFrame, uint64_t(frameIndex));
         residency.LastUsedFrame = frameIndex;
         residency.ChunkIndex = chunkIndex;
         residency.SlotIndex = slotIndex;
         residency.ResidentIndex = static_cast<uint32_t>(m_ResidentPages.size());
         m_ResidentPages.push_back(pageIndex);
+    }
+
+    static void RelocateDrainingPages(GraphicsContext& gfx, const Model& model,
+        uint32_t drainingChunk, Clock::time_point now)
+    {
+        if (drainingChunk == INVALID_CHUNK_INDEX)
+            return;
+
+        auto& srcLifetime = s_ChunkLifetimes[drainingChunk];
+        uint32_t relocated = 0u;
+        for (uint32_t srcSlot = 0u;
+             srcSlot < srcLifetime.SlotOwners.size() && relocated < kMaxRelocatedPagesPerFrame;
+             ++srcSlot)
+        {
+            const uint32_t pageIndex = srcLifetime.SlotOwners[srcSlot];
+            if (pageIndex == UINT32_MAX) continue;
+            auto& page = m_PageTableCPU[pageIndex];
+            assert(!page.IsPinned && page.ChunkIndex == drainingChunk && page.SlotIndex == srcSlot);
+
+            const uint32_t dstChunk = FindAllocationChunk(/*excludeDraining=*/true, /*excludeEmpty=*/true);
+            if (dstChunk == INVALID_CHUNK_INDEX)
+                break;
+
+            auto& dstLifetime = s_ChunkLifetimes[dstChunk];
+            const uint32_t dstSlot = dstLifetime.FreeSlots.back();
+            dstLifetime.FreeSlots.pop_back();
+            dstLifetime.SlotOwners[dstSlot] = pageIndex;
+            dstLifetime.EmptySince = {};
+
+            const uint32_t srcOffset = srcSlot * Renderer::kPageSizeInBytes;
+            const uint32_t dstOffset = dstSlot * Renderer::kPageSizeInBytes;
+            gfx.TransitionResource(m_GeometryChunksGPU[drainingChunk], D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gfx.CopyBufferRegion(m_GeometryChunksGPU[dstChunk], dstOffset,
+                m_GeometryChunksGPU[drainingChunk], srcOffset, Renderer::kPageSizeInBytes);
+
+            for (uint32_t id : model.GetPageGroups(pageIndex))
+            {
+                m_GroupDataLocations[id] = { dstLifetime.Descriptor, dstOffset + model.m_GroupMetadatas[id].OffsetInPage };
+                m_DirtyGroupIndices.push_back(id);
+            }
+
+            page.ChunkIndex = dstChunk;
+            page.SlotIndex = dstSlot;
+
+            srcLifetime.SlotOwners[srcSlot] = UINT32_MAX;
+            srcLifetime.FreeSlots.push_back(srcSlot); // Net s_FreeSlotCount change is 0.
+            ++relocated;
+        }
+
+        if (srcLifetime.IsCompletelyEmpty(m_SlotsPerChunk))
+        {
+            srcLifetime.EmptySince = now;
+            srcLifetime.Draining = false;
+        }
     }
 
 }
@@ -758,7 +879,29 @@ uint32_t GeometryStreaming::GetUploadVersion()
 
 float GeometryStreaming::GetAdaptiveLodScale()
 {
-    return s_AdaptiveLod ? s_AdaptiveLodScale : 1.0f;
+    return s_AdaptiveLod ? std::exp2(s_PressureBias.Bias) : 1.0f;
+}
+
+GeometryStreaming::StreamingStats GeometryStreaming::GetStats()
+{
+    StreamingStats stats{};
+    for (uint32_t index = 0u; index < s_ChunkLifetimes.size(); ++index)
+    {
+        if (IsChunkActive(index))
+        {
+            ++stats.ActiveChunks;
+            stats.CapacitySlots += m_SlotsPerChunk;
+            stats.ResidentSlots += s_ChunkLifetimes[index].LiveSlotCount(m_SlotsPerChunk);
+        }
+        else if (s_ChunkLifetimes[index].Fence != 0u)
+        {
+            ++stats.FreeingChunks;
+        }
+    }
+    stats.AllocatedBytes = s_AllocatedBytes;
+    stats.PendingIoPages = m_PendingPageCount;
+    stats.AdaptiveLodScale = GetAdaptiveLodScale();
+    return stats;
 }
 
 bool GeometryStreaming::Initialize(const Model& model)
@@ -799,8 +942,9 @@ bool GeometryStreaming::Initialize(const Model& model)
 	m_GeometryChunksGPU.clear();
     s_AllocatedBytes = 0;
     s_LastAllocationResult = S_OK;
-    s_SmoothedVramLoad = QueryVramLoad();
-    s_AdaptiveLodScale = 1.0f;
+    Graphics::VideoMemoryInfo initMemInfo{};
+    Graphics::QueryVideoMemoryInfo(initMemInfo);
+    s_PressureBias.Reset(initMemInfo);
 
 	uint32_t numNodes = static_cast<uint32_t>(nodes.size());
 	m_HierarchyNodesGPU.Create(L"Hierarchy Nodes GPU", numNodes, sizeof(Renderer::HierarchyNode), nodes.data());
@@ -886,6 +1030,7 @@ bool GeometryStreaming::PinRootPages(Model* model)
             }
             InstallPage(gfx, *model, page, bytes, 0);
             m_PageTableCPU[page].IsPinned = true;
+            ++s_ChunkLifetimes[m_PageTableCPU[page].ChunkIndex].PinnedCount;
         }
         for (auto& chunk : m_GeometryChunksGPU)
             if (chunk.GetResource()) gfx.TransitionResource(chunk, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -934,8 +1079,7 @@ void GeometryStreaming::Shutdown()
     s_ChunkLifetimes.clear();
     s_AllocatedBytes = 0;
     s_LastAllocationResult = S_OK;
-    s_SmoothedVramLoad = 0.0f;
-    s_AdaptiveLodScale = 1.0f;
+    s_PressureBias.Reset();
 	m_HierarchyNodesGPU.Destroy();
     m_GroupNodeIndicesGPU.Destroy();
 	for (auto& chunk : m_GeometryChunksGPU)
@@ -965,7 +1109,11 @@ void GeometryStreaming::Update(uint32_t frameIndex)
 	Model* sourceModel = ModelInstanceManager::GetSourceModel();
 	if (nullptr == sourceModel) return;
 
-    UpdateAdaptiveLod();
+    const Clock::time_point now = Clock::now();
+    Graphics::VideoMemoryInfo memInfo{};
+    const Graphics::VideoMemoryPressure pressure = Graphics::QueryVideoMemoryPressure(&memInfo);
+    s_PressureBias.Update(memInfo, pressure, static_cast<bool>(s_AdaptiveLod), Renderer::IsCullFrozen(),
+        6.0f, 0.028f, 0.05f, 0.007f);
 
 	// A frozen/absent main-view cull cannot refresh the pages referenced by
 	// its cached visible list. On resume, wait for feedback from a new cull.
@@ -1000,17 +1148,18 @@ void GeometryStreaming::Update(uint32_t frameIndex)
 
     if (!readySlots.empty())
     {
-        UpdatePageResidency(frameIndex, canEvict && hasEvictionFeedback);
+        UpdateDrainingChunk(pressure);
+        UpdatePageResidency(frameIndex, canEvict && hasEvictionFeedback, pressure, now);
         RebuildPendingPages();
     }
 
-    SyncMemoryAndAddressTable(frameIndex);
+    SyncMemoryAndAddressTable(frameIndex, pressure, now);
     while (!m_PagesToLoad.empty())
     {
-        if (!TrySchedulePage(*sourceModel, m_PagesToLoad.front())) break;
+        if (!TrySchedulePage(*sourceModel, m_PagesToLoad.front(), pressure)) break;
         m_PagesToLoad.pop_front();
     }
-    ReleaseEmptyChunks(Clock::now()); // Give new requests first use of idle capacity.
+    ReleaseEmptyChunks(now, pressure); // Give new requests first use of idle capacity.
 
 	if (m_FenceValues[readbackBufferIndex] == 0)
 	{
@@ -1033,13 +1182,16 @@ void GeometryStreaming::Update(uint32_t frameIndex)
 	}
 }
 
-void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex)
+void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex,
+    Graphics::VideoMemoryPressure pressure, Clock::time_point now)
 {
+    Model* sourceModel = ModelInstanceManager::GetSourceModel();
     LoadedPage page;
     bool hasPage = s_IO.TryPopCompleted(page);
-    if (!hasPage && m_DirtyGroupIndices.empty()) return;
+    const uint32_t drainingChunk = (sourceModel != nullptr) ? UpdateDrainingChunk(pressure) : INVALID_CHUNK_INDEX;
+    if (!hasPage && m_DirtyGroupIndices.empty() && drainingChunk == INVALID_CHUNK_INDEX)
+        return;
 
-    Model* sourceModel = ModelInstanceManager::GetSourceModel();
     // Slot reuse and address publication precede the next draw on the graphics queue.
     GraphicsContext& gfx = GraphicsContext::Begin(L"Streaming Residency Update");
     uint32_t uploadedPages = 0;
@@ -1060,6 +1212,11 @@ void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex)
         hasPage = s_IO.TryPopCompleted(page);
     }
     s_IO.RecycleBuffers(m_RecycledPageBuffers);
+    if (sourceModel != nullptr)
+    {
+        const uint32_t activeDrainingChunk = (uploadedPages > 0u) ? UpdateDrainingChunk(pressure) : drainingChunk;
+        RelocateDrainingPages(gfx, *sourceModel, activeDrainingChunk, now);
+    }
     assert(s_FreeSlotCount >= m_PendingPageCount);
 
 	UploadDirtyAddressTable(gfx);
@@ -1076,14 +1233,20 @@ void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex)
 
 namespace GeometryStreaming
 {
-    static bool CanEvict(const PageResidency& page, uint32_t frame)
+    static bool CanEvict(const PageResidency& page, uint32_t frame, Graphics::VideoMemoryPressure pressure)
     {
-        const uint32_t evictAge = std::max(32u,
-            TemporalEffects::GetFrameState().sequenceLength + kNumReadbackBuffers);
+        const uint32_t minSafeAge = TemporalEffects::GetFrameState().sequenceLength + kNumReadbackBuffers;
+        const bool inDrainingChunk = (page.ChunkIndex != INVALID_CHUNK_INDEX) &&
+            s_ChunkLifetimes[page.ChunkIndex].Draining;
+        uint32_t evictAge = std::max(32u, minSafeAge);
+        if (pressure == Graphics::VideoMemoryPressure::OverBudget)
+            evictAge = minSafeAge;
+        else if (pressure == Graphics::VideoMemoryPressure::Tight || inDrainingChunk)
+            evictAge = std::max(16u, minSafeAge);
         return !page.IsPinned && !page.IsLoading && frame >= page.LastUsedFrame && frame - page.LastUsedFrame > evictAge;
     }
 
-    static void EvictPage(uint32_t pageIndex, Renderer::GroupDataLocation* locations)
+    static void EvictPage(uint32_t pageIndex, Renderer::GroupDataLocation* locations, Clock::time_point now)
     {
         auto& page = m_PageTableCPU[pageIndex];
         for (uint32_t group : ModelInstanceManager::GetSourceModel()->GetPageGroups(pageIndex))
@@ -1092,9 +1255,14 @@ namespace GeometryStreaming
             m_DirtyGroupIndices.push_back(group);
         }
         auto& chunk = s_ChunkLifetimes[page.ChunkIndex];
+        chunk.SlotOwners[page.SlotIndex] = UINT32_MAX;
         chunk.FreeSlots.push_back(page.SlotIndex);
         ++s_FreeSlotCount;
-        if (chunk.FreeSlots.size() == m_SlotsPerChunk) chunk.EmptySince = Clock::now();
+        if (chunk.IsCompletelyEmpty(m_SlotsPerChunk))
+        {
+            chunk.EmptySince = now;
+            chunk.Draining = false;
+        }
         const uint32_t resIdx = page.ResidentIndex;
         assert(resIdx < m_ResidentPages.size());
         if (resIdx + 1 < m_ResidentPages.size())
@@ -1109,22 +1277,18 @@ namespace GeometryStreaming
         page.SlotIndex = 0;
     }
 
-    static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction)
+    static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction,
+        Graphics::VideoMemoryPressure pressure, Clock::time_point now)
     {
-        // Recompute after eviction so removed pages cannot keep a chunk artificially hot.
-        for (auto& chunk : s_ChunkLifetimes) chunk.LastUsedFrame = 0;
+        if (!allowEviction) return;
         for (size_t i = 0; i < m_ResidentPages.size(); )
         {
             const uint32_t pageIndex = m_ResidentPages[i];
             const auto& page = m_PageTableCPU[pageIndex];
-            if (allowEviction && CanEvict(page, currentFrame))
-                EvictPage(pageIndex, m_GroupDataLocations.data());
+            if (CanEvict(page, currentFrame, pressure))
+                EvictPage(pageIndex, m_GroupDataLocations.data(), now);
             else
-            {
-                auto& chunk = s_ChunkLifetimes[page.ChunkIndex];
-                chunk.LastUsedFrame = std::max(chunk.LastUsedFrame, page.LastUsedFrame);
                 ++i;
-            }
         }
     }
 }

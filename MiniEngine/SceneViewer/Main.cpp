@@ -49,6 +49,7 @@ namespace
 {
     constexpr uint32_t kSunStableShadowMapId = 1u;
     constexpr float kSunVsmFirstLevelExtent = 5.12f;
+    BoolVar s_DisplayStreamingStats("Display Streaming Stats", true);
 
     // Planckian locus (Kang et al. 2002) -> CIE XYZ -> Linear Rec.709, luminance-normalized.
     Vector3 ColorTemperatureToLinearRec709(float temperatureK)
@@ -615,7 +616,7 @@ void SceneViewer::RenderScene( void )
     mainView.SetViewport(viewport);
     const PixelSize outputSize = Display::GetFrameResolution().outputSize;
     mainView.SetLodResolution(outputSize.width, outputSize.height);
-    mainView.SetMaterialMipBias(Reconstruction::GetMaterialMipBias());
+    mainView.SetMaterialMipBias(Reconstruction::GetMaterialMipBias() + TextureStreaming::GetAdaptiveMipBias());
     mainView.SetScissor(scissor);
     mainView.SetHZBSize(Renderer::GetCurrentHZB());
     const auto& temporal = TemporalEffects::GetFrameState();
@@ -816,6 +817,66 @@ void SceneViewer::RenderScene( void )
 void SceneViewer::RenderUI( GraphicsContext& context )
 {
     Reconstruction::PresentDiagnostics(context, GetFrameColor());
+
+    if (s_DisplayStreamingStats && !m_ShowLoadingUI)
+    {
+        Graphics::VideoMemoryInfo memInfo{};
+        const Graphics::VideoMemoryPressure pressure = Graphics::QueryVideoMemoryPressure(&memInfo);
+        const auto vg = GeometryStreaming::GetStats();
+        const auto vt = TextureStreaming::GetStats();
+
+        const uint64_t usedMiB = memInfo.CurrentUsage >> 20;
+        const uint64_t budgetMiB = memInfo.Budget >> 20;
+        const uint32_t pct = (memInfo.Budget > 0u)
+            ? static_cast<uint32_t>((static_cast<double>(memInfo.CurrentUsage) * 100.0) / static_cast<double>(memInfo.Budget) + 0.5)
+            : 0u;
+
+        const char* pressureLabel = "Ample";
+        ImVec4 pressureColor(0.35f, 0.90f, 0.45f, 1.0f);
+        if (pressure == Graphics::VideoMemoryPressure::Tight)
+        {
+            pressureLabel = "Tight";
+            pressureColor = ImVec4(0.95f, 0.80f, 0.25f, 1.0f);
+        }
+        else if (pressure == Graphics::VideoMemoryPressure::OverBudget)
+        {
+            pressureLabel = "OverBudget";
+            pressureColor = ImVec4(0.95f, 0.30f, 0.30f, 1.0f);
+        }
+
+        const float frameRateBottom = 10.0f + ImGui::GetTextLineHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f + 6.0f;
+        const float minHudWidth = ImGui::CalcTextSize(
+            "VT   999999 / 999999 tiles (9999 heaps,  99999 MiB) | tail 9999 MiB | freeing 999 | io 9999 | bias +4.00").x
+            + ImGui::GetStyle().WindowPadding.x * 2.0f;
+        ImGui::SetNextWindowPos(ImVec2(10.0f, frameRateBottom), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(minHudWidth, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowBgAlpha(0.35f);
+        const ImGuiWindowFlags hudFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+        if (ImGui::Begin("Streaming Stats", nullptr, hudFlags))
+        {
+            ImGui::Text("VRAM %6llu / %6llu MiB (%3u%%) ", usedMiB, budgetMiB, pct);
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::TextColored(pressureColor, "[%s]", pressureLabel);
+
+            ImGui::Text("VG   %6u / %6u slots (%4u chunks, %5llu MiB) | freeing %3u | io %4u | LOD %5.2fx",
+                vg.ResidentSlots, vg.CapacitySlots, vg.ActiveChunks, vg.AllocatedBytes >> 20,
+                vg.FreeingChunks, vg.PendingIoPages, vg.AdaptiveLodScale);
+
+            if (vt.Initialized)
+            {
+                ImGui::Text("VT   %6u / %6u tiles (%4u heaps,  %5llu MiB) | tail %4llu MiB | freeing %3u | io %4u | bias +%4.2f",
+                    vt.ResidentTiles, vt.CapacityTiles, vt.ActiveHeaps, vt.PoolBytes >> 20,
+                    vt.TailBytes >> 20, vt.FreeingTiles, vt.PendingIoTiles, vt.AdaptiveMipBias);
+            }
+            else
+            {
+                ImGui::TextUnformatted("VT   inactive");
+            }
+        }
+        ImGui::End();
+    }
+
     if (!m_ShowLoadingUI)
         return;
 

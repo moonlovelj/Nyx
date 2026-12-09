@@ -70,6 +70,72 @@ namespace Graphics
         return true;
     }
 
+    VideoMemoryPressure EvaluateVideoMemoryPressure(const VideoMemoryInfo& info)
+    {
+        if (info.Budget == 0u)
+            return VideoMemoryPressure::Ample;
+        if (info.CurrentUsage > info.Budget)
+            return VideoMemoryPressure::OverBudget;
+        const uint64_t tenthBudget = info.Budget / 10u;
+        const uint64_t headroom = (tenthBudget > (256ull << 20)) ? tenthBudget : (256ull << 20);
+        if (headroom > info.Budget)
+            return VideoMemoryPressure::Tight;
+        return (info.CurrentUsage <= info.Budget - headroom)
+            ? VideoMemoryPressure::Ample
+            : VideoMemoryPressure::Tight;
+    }
+
+    VideoMemoryPressure QueryVideoMemoryPressure(VideoMemoryInfo* outInfo)
+    {
+        VideoMemoryInfo info{};
+        const bool ok = QueryVideoMemoryInfo(info);
+        if (outInfo != nullptr)
+            *outInfo = info;
+        return ok ? EvaluateVideoMemoryPressure(info) : VideoMemoryPressure::Ample;
+    }
+
+    static float ComputeVideoMemoryLoad(const VideoMemoryInfo& info)
+    {
+        return (info.Budget > 0u)
+            ? static_cast<float>(static_cast<double>(info.CurrentUsage) / static_cast<double>(info.Budget))
+            : 0.0f;
+    }
+
+    void VideoMemoryPressureBias::Reset(const VideoMemoryInfo& info)
+    {
+        SmoothedLoad = ComputeVideoMemoryLoad(info);
+        Bias = 0.0f;
+    }
+
+    float VideoMemoryPressureBias::Update(const VideoMemoryInfo& info, VideoMemoryPressure pressure,
+        bool enabled, bool frozen, float maxBias,
+        float tightStep, float overBudgetStep, float relaxStep)
+    {
+        const float load = ComputeVideoMemoryLoad(info);
+        if (!enabled)
+        {
+            SmoothedLoad = load;
+            Bias = 0.0f;
+            return Bias;
+        }
+        if (frozen)
+            return Bias;
+
+        SmoothedLoad += (load - SmoothedLoad) * 0.05f;
+        if (pressure == VideoMemoryPressure::OverBudget)
+            Bias += overBudgetStep;
+        else if (pressure == VideoMemoryPressure::Tight || SmoothedLoad > 0.85f)
+            Bias += tightStep;
+        else if (pressure == VideoMemoryPressure::Ample && SmoothedLoad < 0.70f)
+            Bias -= relaxStep;
+
+        if (Bias < 0.0f)
+            Bias = 0.0f;
+        else if (Bias > maxBias)
+            Bias = maxBias;
+        return Bias;
+    }
+
     CommandListManager g_CommandManager;
     ContextManager g_ContextManager;
 

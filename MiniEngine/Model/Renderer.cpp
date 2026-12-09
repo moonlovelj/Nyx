@@ -116,6 +116,7 @@ namespace
         constants["ViewProjMatrix"].Set(viewConstants.ViewProjMatrix);
         constants["ViewportWidth"].Set(viewConstants.ViewportWidth);
         constants["ViewportHeight"].Set(viewConstants.ViewportHeight);
+        constants["MaterialGradientScale"].Set(viewConstants.MaterialGradientScale);
         SetCommonResources(binder, frame);
         binder.Apply();
         return true;

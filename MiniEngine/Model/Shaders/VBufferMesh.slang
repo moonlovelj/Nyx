@@ -26,6 +26,7 @@ struct VBufferMeshConstants
     float4x4 ViewProjMatrix;
     uint ViewportWidth;
     uint ViewportHeight;
+    float MaterialGradientScale;
 };
 
 struct MeshVertexOutput
@@ -327,7 +328,8 @@ void pixelMain(MeshVertexOutput input, nointerpolation uint primID: TEXCOORD3)
         float sampledAlpha = 1.0f;
         if (TryFindMaterialTextureBinding(materialConstant, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
         {
-            sampledAlpha = SampleMaterialBinding(baseColorBinding, input.UV0, float4(1.0f, 1.0f, 1.0f, 1.0f)).a;
+            sampledAlpha = SampleMaterialBinding(
+                baseColorBinding, input.UV0, float4(1.0f, 1.0f, 1.0f, 1.0f), g_VBufferMesh.MaterialGradientScale).a;
         }
         float alpha = baseColorFactor.a * sampledAlpha;
         float cutoff = f16tof32(materialConstant.flags >> MAT_FLAG_ALPHA_REF_SHIFT);

@@ -21,6 +21,18 @@ namespace GeometryStreaming
 	void Update(uint32_t frameIndex); 
 	// Called when the main view records a fresh visibility cull.
 	void NotifyCullFrame();
+	struct StreamingStats
+	{
+		uint32_t ResidentSlots = 0;
+		uint32_t CapacitySlots = 0;
+		uint32_t ActiveChunks = 0;
+		uint64_t AllocatedBytes = 0;
+		uint32_t FreeingChunks = 0;
+		uint32_t PendingIoPages = 0;
+		float AdaptiveLodScale = 1.0f;
+	};
+
 	uint32_t GetUploadVersion();
 	float GetAdaptiveLodScale();
+	StreamingStats GetStats();
 }

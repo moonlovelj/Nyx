@@ -36,7 +36,7 @@ namespace TextureStreaming
         constexpr uint32_t kMaxTileRelocationsPerFrame = 32u; // 2 MiB GPU scratch buffer (32 * 64 KiB)
         constexpr auto kEmptyHeapRetireDelay = std::chrono::seconds(5);
 
-        enum class MemoryPressure : uint8_t { Ample, Tight, OverBudget };
+        using MemoryPressure = Graphics::VideoMemoryPressure;
 
         struct TileSlotRef
         {
@@ -77,19 +77,6 @@ namespace TextureStreaming
                 return IsActive() && FreeSlots.size() == tilesPerHeap && PendingDeferredCount == 0u;
             }
         };
-
-        MemoryPressure QueryMemoryPressure(uint64_t heapChunkBytes)
-        {
-            Graphics::VideoMemoryInfo mem = {};
-            if (!Graphics::QueryVideoMemoryInfo(mem) || mem.Budget == 0u)
-                return MemoryPressure::Ample;
-            if (mem.CurrentUsage > mem.Budget)
-                return MemoryPressure::OverBudget;
-            const uint64_t headroom = std::max<uint64_t>(256ull << 20, mem.Budget / 10u);
-            return (mem.CurrentUsage + heapChunkBytes + headroom <= mem.Budget)
-                ? MemoryPressure::Ample
-                : MemoryPressure::Tight;
-        }
 
         // Dynamic chunked physical page pool, background ReadTile + LZ4 I/O workers, time-sliced LRU
         // eviction with VRAM-pressure watermarks, fence-gated slot/heap reclamation, and SceneGeneration filtering.
@@ -208,6 +195,7 @@ namespace TextureStreaming
             uint64_t SceneGeneration = 0u;
             uint64_t FrameCounter = 0u;
             uint64_t TouchTick = 0u;
+            Graphics::VideoMemoryPressureBias PressureBias;
 
             ~TextureStreamer() { Shutdown(); }
 
@@ -606,6 +594,7 @@ namespace TextureStreaming
                 ResidentTiles.clear();
                 Container.reset();
                 AllocatedTiles = ResidentTailTiles = 0u;
+                PressureBias.Bias = 0.0f;
                 Collector.Reset();
                 Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
                 ReclaimDeferredSlots(now);
@@ -824,6 +813,9 @@ namespace TextureStreaming
                 PendingEvictedThisFrame.clear();
                 StagedRelocations.clear();
                 FrameCounter = TouchTick = 0u;
+                Graphics::VideoMemoryInfo initMemInfo{};
+                Graphics::QueryVideoMemoryInfo(initMemInfo);
+                PressureBias.Reset(initMemInfo);
                 Collector.Reset();
                 Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
 
@@ -880,6 +872,7 @@ namespace TextureStreaming
                 RelocateScratchBuffer.Destroy();
                 Heaps.clear();
                 ActiveHeapCount = TotalFreeSlots = AllocatedTiles = ResidentTailTiles = 0u;
+                PressureBias.Reset();
                 Device = nullptr;
                 Initialized = false;
             }
@@ -938,7 +931,8 @@ namespace TextureStreaming
                 Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
             }
 
-            bool Update(CommandContext& ctx, ID3D12CommandQueue* commandQueue)
+            bool Update(CommandContext& ctx, ID3D12CommandQueue* commandQueue,
+                bool enableAdaptiveMipBias = true, bool cullFrozen = false)
             {
                 if (!Initialized || commandQueue == nullptr)
                     return false;
@@ -949,8 +943,9 @@ namespace TextureStreaming
 
                 ReclaimDeferredSlots(now);
 
-                const uint64_t heapBytes = static_cast<uint64_t>(TilesPerHeap) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
-                const MemoryPressure pressure = QueryMemoryPressure(heapBytes);
+                Graphics::VideoMemoryInfo memInfo{};
+                const MemoryPressure pressure = Graphics::QueryVideoMemoryPressure(&memInfo);
+                PressureBias.Update(memInfo, pressure, enableAdaptiveMipBias, cullFrozen, 4.0f);
 
                 std::vector<FeedbackReadbackResult> polled;
                 if (Collector.PollCompletedFeedback(polled))
@@ -1357,30 +1352,13 @@ namespace TextureStreaming
         };
 
         BoolVar s_EnableVirtualTexturing("Renderer/Virtual Texturing/Enable", true);
+        BoolVar s_VtAdaptiveMipBias("Renderer/Virtual Texturing/Adaptive Mip Bias", true);
         IntVar s_VtMaxUploadsPerFrame("Renderer/Virtual Texturing/Max Uploads Per Frame", 32, 1, 256, 4);
         IntVar s_VtMaxFeedbackTexturesPerFrame("Renderer/Virtual Texturing/Max Feedback Textures Per Frame", 256, 0, 4096, 32);
 
         bool s_CheckedVtCommandLine = false;
         TextureStreamer s_Streamer;
         uint64_t s_NextSceneGeneration = 1u;
-
-        ReadOnlyVar s_VtStreamingInfo("Renderer/Virtual Texturing/Stats", []() -> std::string
-        {
-            if (!s_Streamer.Initialized)
-                return "inactive";
-            uint32_t inFlightIo = 0u;
-            {
-                std::lock_guard<std::mutex> lock(s_Streamer.IoMutex);
-                inFlightIo = static_cast<uint32_t>(s_Streamer.PendingReads.size() + s_Streamer.ActiveWorkerReads);
-            }
-            const uint32_t capTiles = s_Streamer.ActiveHeapCount * s_Streamer.TilesPerHeap;
-            const size_t deferred = s_Streamer.DeferredFreeSlots.size() + s_Streamer.PendingEvictedThisFrame.size();
-            return std::to_string(s_Streamer.AllocatedTiles) + "/" + std::to_string(capTiles) +
-                " tiles (" + std::to_string(s_Streamer.ActiveHeapCount) + " heaps, " +
-                std::to_string((capTiles * 64ull) >> 10) + " MiB) | tail " +
-                std::to_string((s_Streamer.ResidentTailTiles * 64ull) >> 10) + " MiB | deferred " +
-                std::to_string(deferred) + " | io " + std::to_string(inFlightIo);
-        });
 
         void EnsureVtCommandLineApplied()
         {
@@ -1451,7 +1429,8 @@ namespace TextureStreaming
         s_Streamer.SetTuning(
             static_cast<uint32_t>(std::max<int32_t>(0, s_VtMaxFeedbackTexturesPerFrame)),
             static_cast<uint32_t>(std::max<int32_t>(1, s_VtMaxUploadsPerFrame)));
-        return s_Streamer.Update(ctx, Graphics::g_CommandManager.GetGraphicsQueue().GetCommandQueue());
+        return s_Streamer.Update(ctx, Graphics::g_CommandManager.GetGraphicsQueue().GetCommandQueue(),
+            static_cast<bool>(s_VtAdaptiveMipBias), Renderer::IsCullFrozen());
     }
 
     bool BeginSceneFeedbackCapture(CommandContext& ctx)
@@ -1466,4 +1445,31 @@ namespace TextureStreaming
 
     void CommitSceneStreamingFrame(uint64_t fenceValue) { s_Streamer.CommitFrame(fenceValue); }
     uint32_t GetUploadVersion() { return s_Streamer.UploadVersion.load(std::memory_order_relaxed); }
+
+    float GetAdaptiveMipBias()
+    {
+        return (s_VtAdaptiveMipBias && s_Streamer.Initialized) ? s_Streamer.PressureBias.Bias : 0.0f;
+    }
+
+    StreamingStats GetStats()
+    {
+        StreamingStats stats{};
+        if (!s_Streamer.Initialized)
+            return stats;
+        stats.Initialized = true;
+        stats.ResidentTiles = s_Streamer.AllocatedTiles;
+        stats.ActiveHeaps = s_Streamer.ActiveHeapCount;
+        stats.CapacityTiles = s_Streamer.ActiveHeapCount * s_Streamer.TilesPerHeap;
+        stats.PoolBytes = static_cast<uint64_t>(stats.CapacityTiles) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+        stats.TailBytes = static_cast<uint64_t>(s_Streamer.ResidentTailTiles) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+        stats.FreeingTiles = static_cast<uint32_t>(s_Streamer.DeferredFreeSlots.size() + s_Streamer.PendingEvictedThisFrame.size());
+        stats.AdaptiveMipBias = GetAdaptiveMipBias();
+        {
+            std::lock_guard<std::mutex> lock(s_Streamer.IoMutex);
+            stats.PendingIoTiles = static_cast<uint32_t>(
+                s_Streamer.PendingReads.size() + s_Streamer.ActiveWorkerReads + s_Streamer.CompletedReads.size());
+        }
+        stats.PendingIoTiles += static_cast<uint32_t>(s_Streamer.ReadyQueue.size());
+        return stats;
+    }
 }

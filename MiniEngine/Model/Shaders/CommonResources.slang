@@ -521,7 +521,8 @@ float4 SampleMaterialBindingWithResidency(
     MaterialTextureBinding binding,
     float2 uv,
     float4 fallbackValue,
-    out bool outClampedToCoarserMip)
+    out bool outClampedToCoarserMip,
+    float gradientScale = 1.0f)
 {
     outClampedToCoarserMip = false;
     if (binding.TextureDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX ||
@@ -531,6 +532,8 @@ float4 SampleMaterialBindingWithResidency(
     }
 
     float2 transformedUv = ApplyMaterialUvTransform(binding, uv);
+    const float2 uvDx = ddx(transformedUv) * gradientScale;
+    const float2 uvDy = ddy(transformedUv) * gradientScale;
     Texture2D<float4> tex = GetNonUniformResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
     SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
 
@@ -540,22 +543,24 @@ float4 SampleMaterialBindingWithResidency(
         FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP> feedbackTex =
             GetNonUniformResourceDescriptorHandle<FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP>>(
                 binding.FeedbackDescriptorIndex);
-        feedbackTex.WriteSamplerFeedback(tex, samp, transformedUv);
+        feedbackTex.WriteSamplerFeedbackGrad(tex, samp, transformedUv, uvDx, uvDy);
 
-        const float2 uvDx = ddx(transformedUv);
-        const float2 uvDy = ddy(transformedUv);
         float unusedMinLodClamp = 0.0f;
         return SampleVirtualTextureGrad(
             binding, tex, samp, transformedUv, uvDx, uvDy, unusedMinLodClamp, outClampedToCoarserMip);
     }
 
-    return tex.Sample(samp, transformedUv);
+    return tex.SampleGrad(samp, transformedUv, uvDx, uvDy);
 }
 
-float4 SampleMaterialBinding(MaterialTextureBinding binding, float2 uv, float4 fallbackValue)
+float4 SampleMaterialBinding(
+    MaterialTextureBinding binding,
+    float2 uv,
+    float4 fallbackValue,
+    float gradientScale = 1.0f)
 {
     bool unusedClamped = false;
-    return SampleMaterialBindingWithResidency(binding, uv, fallbackValue, unusedClamped);
+    return SampleMaterialBindingWithResidency(binding, uv, fallbackValue, unusedClamped, gradientScale);
 }
 
 Joint LoadJoint(ByteAddressBuffer jointBuffer, uint index)

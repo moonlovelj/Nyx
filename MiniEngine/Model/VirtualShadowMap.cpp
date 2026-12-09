@@ -2642,6 +2642,7 @@ namespace Renderer::VirtualShadowMap
             binder.SetRootBufferSRV("g_VsmPhysicalPageViews", s_PhysicalPageViewsGpu);
             binder.SetRootBufferUAV("g_VsmStreamingIncompletePagesUAV", s_StreamingIncompletePagesGpu);
             binder["g_VsmRaster"]["PassIndex"].Set(passIndex);
+            binder["g_VsmRaster"]["MaterialGradientScale"].Set(std::exp2(TextureStreaming::GetAdaptiveMipBias()));
             binder.Apply();
 
             gfxContext.ExecuteIndirect(

@@ -21,6 +21,7 @@ RWByteAddressBuffer g_VsmStreamingIncompletePagesUAV;
 struct VsmRasterConstants
 {
     uint PassIndex;
+    float MaterialGradientScale;
 };
 
 ConstantBuffer<VsmRasterConstants> g_VsmRaster;
@@ -311,7 +312,8 @@ void pixelMain(VsmRasterVertex input)
             baseColorBinding,
             input.BaseColorUv,
             float4(1.0f, 1.0f, 1.0f, 1.0f),
-            sampledCoarserMip).a;
+            sampledCoarserMip,
+            g_VsmRaster.MaterialGradientScale).a;
     }
     if (sampledCoarserMip && input.PhysicalPageIndex < VSM_PHYSICAL_PAGE_CAPACITY)
     {
