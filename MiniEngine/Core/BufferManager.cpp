@@ -24,7 +24,6 @@ namespace Graphics
     DepthBuffer g_SceneDepthBuffer;
     ColorBuffer g_SceneColorBuffer;
     ColorBuffer g_ReconstructionOutput;
-    ColorBuffer g_SceneNormalBuffer;
     ColorBuffer g_GBufferA;
     ColorBuffer g_GBufferB;
     ColorBuffer g_GBufferC;
@@ -46,25 +45,6 @@ namespace Graphics
     ColorBuffer g_MinMaxDepth8;
     ColorBuffer g_MinMaxDepth16;
     ColorBuffer g_MinMaxDepth32;
-    ColorBuffer g_DepthDownsize1;
-    ColorBuffer g_DepthDownsize2;
-    ColorBuffer g_DepthDownsize3;
-    ColorBuffer g_DepthDownsize4;
-    ColorBuffer g_DepthTiled1;
-    ColorBuffer g_DepthTiled2;
-    ColorBuffer g_DepthTiled3;
-    ColorBuffer g_DepthTiled4;
-    ColorBuffer g_AOMerged1;
-    ColorBuffer g_AOMerged2;
-    ColorBuffer g_AOMerged3;
-    ColorBuffer g_AOMerged4;
-    ColorBuffer g_AOSmooth1;
-    ColorBuffer g_AOSmooth2;
-    ColorBuffer g_AOSmooth3;
-    ColorBuffer g_AOHighQuality1;
-    ColorBuffer g_AOHighQuality2;
-    ColorBuffer g_AOHighQuality3;
-    ColorBuffer g_AOHighQuality4;
 
     ColorBuffer g_DoFTileClass[2];
     ColorBuffer g_DoFPresortBuffer;
@@ -78,8 +58,6 @@ namespace Graphics
     ColorBuffer g_MotionPrepBuffer;
     ColorBuffer g_LumaBuffer;
     ColorBuffer g_TemporalColor[2];
-    ColorBuffer g_TemporalMinBound;
-    ColorBuffer g_TemporalMaxBound;
     ColorBuffer g_aBloomUAV1[2];	// 640x384 (1/3)
     ColorBuffer g_aBloomUAV2[2];	// 320x192 (1/6)  
     ColorBuffer g_aBloomUAV3[2];	// 160x96  (1/12)
@@ -89,9 +67,6 @@ namespace Graphics
     ByteAddressBuffer g_Histogram;
     ByteAddressBuffer g_FXAAWorkQueue;
     TypedBuffer g_FXAAColorQueue(DXGI_FORMAT_R11G11B10_FLOAT);
-
-    // For testing GenerateMipMaps()
-    ColorBuffer g_GenMipsBuffer;
 
     DXGI_FORMAT DefaultHdrColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
@@ -103,24 +78,19 @@ namespace Graphics
 void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 {
     const uint32_t bufferWidth1 = (bufferWidth + 1) / 2;
-    const uint32_t bufferWidth2 = (bufferWidth + 3) / 4;
     const uint32_t bufferWidth3 = (bufferWidth + 7) / 8;
     const uint32_t bufferWidth4 = (bufferWidth + 15) / 16;
     const uint32_t bufferWidth5 = (bufferWidth + 31) / 32;
-    const uint32_t bufferWidth6 = (bufferWidth + 63) / 64;
     const uint32_t bufferHeight1 = (bufferHeight + 1) / 2;
-    const uint32_t bufferHeight2 = (bufferHeight + 3) / 4;
     const uint32_t bufferHeight3 = (bufferHeight + 7) / 8;
     const uint32_t bufferHeight4 = (bufferHeight + 15) / 16;
     const uint32_t bufferHeight5 = (bufferHeight + 31) / 32;
-    const uint32_t bufferHeight6 = (bufferHeight + 63) / 64;
 
     EsramAllocator esram;
 
     esram.PushStack();
 
         g_SceneColorBuffer.Create( L"Main Color Buffer", bufferWidth, bufferHeight, 1, DefaultHdrColorFormat, esram );
-        g_SceneNormalBuffer.Create( L"Normals Buffer", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
         g_GBufferA.Create( L"GBufferA", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
         g_GBufferB.Create( L"GBufferB", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
         g_GBufferC.Create( L"GBufferC", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
@@ -157,28 +127,6 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 
                     g_SSAOFullScreen.Create( L"SSAO Full Res", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8_UNORM );
 
-                    esram.PushStack();    // Begin generating SSAO
-                        g_DepthDownsize1.Create( L"Depth Down-Sized 1", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R32_FLOAT, esram );
-                        g_DepthDownsize2.Create( L"Depth Down-Sized 2", bufferWidth2, bufferHeight2, 1, DXGI_FORMAT_R32_FLOAT, esram );
-                        g_DepthDownsize3.Create( L"Depth Down-Sized 3", bufferWidth3, bufferHeight3, 1, DXGI_FORMAT_R32_FLOAT, esram );
-                        g_DepthDownsize4.Create( L"Depth Down-Sized 4", bufferWidth4, bufferHeight4, 1, DXGI_FORMAT_R32_FLOAT, esram );
-                        g_DepthTiled1.CreateArray( L"Depth De-Interleaved 1", bufferWidth3, bufferHeight3, 16, DXGI_FORMAT_R16_FLOAT, esram );
-                        g_DepthTiled2.CreateArray( L"Depth De-Interleaved 2", bufferWidth4, bufferHeight4, 16, DXGI_FORMAT_R16_FLOAT, esram );
-                        g_DepthTiled3.CreateArray( L"Depth De-Interleaved 3", bufferWidth5, bufferHeight5, 16, DXGI_FORMAT_R16_FLOAT, esram );
-                        g_DepthTiled4.CreateArray( L"Depth De-Interleaved 4", bufferWidth6, bufferHeight6, 16, DXGI_FORMAT_R16_FLOAT, esram );
-                        g_AOMerged1.Create( L"AO Re-Interleaved 1", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOMerged2.Create( L"AO Re-Interleaved 2", bufferWidth2, bufferHeight2, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOMerged3.Create( L"AO Re-Interleaved 3", bufferWidth3, bufferHeight3, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOMerged4.Create( L"AO Re-Interleaved 4", bufferWidth4, bufferHeight4, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOSmooth1.Create( L"AO Smoothed 1", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOSmooth2.Create( L"AO Smoothed 2", bufferWidth2, bufferHeight2, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOSmooth3.Create( L"AO Smoothed 3", bufferWidth3, bufferHeight3, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOHighQuality1.Create( L"AO High Quality 1", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOHighQuality2.Create( L"AO High Quality 2", bufferWidth2, bufferHeight2, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOHighQuality3.Create( L"AO High Quality 3", bufferWidth3, bufferHeight3, 1, DXGI_FORMAT_R8_UNORM, esram );
-                        g_AOHighQuality4.Create( L"AO High Quality 4", bufferWidth4, bufferHeight4, 1, DXGI_FORMAT_R8_UNORM, esram );
-                    esram.PopStack();	// End generating SSAO
-
                 esram.PopStack();	// End Shading
 
                 esram.PushStack();	// Begin depth of field
@@ -200,9 +148,6 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
                 g_TemporalColor[1].Create( L"Temporal Color 1", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::ResolutionChanged);
 
-                g_TemporalMinBound.Create( L"Temporal Min Color", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R11G11B10_FLOAT);
-                g_TemporalMaxBound.Create( L"Temporal Max Color", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R11G11B10_FLOAT);
-
                 esram.PushStack();	// Begin motion blur
                     g_MotionPrepBuffer.Create( L"Motion Blur Prep", bufferWidth1, bufferHeight1, 1, HDR_MOTION_FORMAT, esram );
                 esram.PopStack();	// End motion blur
@@ -210,10 +155,6 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
             esram.PopStack();	// End opaque geometry
 
         esram.PopStack();	// End HDR image
-
-        esram.PushStack(); // GenerateMipMaps() test
-            g_GenMipsBuffer.Create(L"GenMips", bufferWidth, bufferHeight, 0, DXGI_FORMAT_R11G11B10_FLOAT, esram );
-        esram.PopStack();
 
     esram.PopStack(); // End final image
 
@@ -249,7 +190,6 @@ void Graphics::DestroyRenderingBuffers()
 	g_FurthestHZB[1].Destroy();
     g_SceneColorBuffer.Destroy();
     g_ReconstructionOutput.Destroy();
-    g_SceneNormalBuffer.Destroy();
     g_GBufferA.Destroy();
     g_GBufferB.Destroy();
     g_GBufferC.Destroy();
@@ -270,25 +210,6 @@ void Graphics::DestroyRenderingBuffers()
     g_MinMaxDepth8.Destroy();
     g_MinMaxDepth16.Destroy();
     g_MinMaxDepth32.Destroy();
-    g_DepthDownsize1.Destroy();
-    g_DepthDownsize2.Destroy();
-    g_DepthDownsize3.Destroy();
-    g_DepthDownsize4.Destroy();
-    g_DepthTiled1.Destroy();
-    g_DepthTiled2.Destroy();
-    g_DepthTiled3.Destroy();
-    g_DepthTiled4.Destroy();
-    g_AOMerged1.Destroy();
-    g_AOMerged2.Destroy();
-    g_AOMerged3.Destroy();
-    g_AOMerged4.Destroy();
-    g_AOSmooth1.Destroy();
-    g_AOSmooth2.Destroy();
-    g_AOSmooth3.Destroy();
-    g_AOHighQuality1.Destroy();
-    g_AOHighQuality2.Destroy();
-    g_AOHighQuality3.Destroy();
-    g_AOHighQuality4.Destroy();
 
     g_DoFTileClass[0].Destroy();
     g_DoFTileClass[1].Destroy();
@@ -306,8 +227,6 @@ void Graphics::DestroyRenderingBuffers()
     g_LumaBuffer.Destroy();
     g_TemporalColor[0].Destroy();
     g_TemporalColor[1].Destroy();
-    g_TemporalMinBound.Destroy();
-    g_TemporalMaxBound.Destroy();
     g_aBloomUAV1[0].Destroy();
     g_aBloomUAV1[1].Destroy();
     g_aBloomUAV2[0].Destroy();
@@ -322,6 +241,4 @@ void Graphics::DestroyRenderingBuffers()
     g_Histogram.Destroy();
     g_FXAAWorkQueue.Destroy();
     g_FXAAColorQueue.Destroy();
-
-    g_GenMipsBuffer.Destroy();
 }

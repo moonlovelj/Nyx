@@ -252,14 +252,6 @@
   </ItemGroup>
   <ItemGroup>
     <FxCompile Include="Shaders\AdaptExposureCS.hlsl" />
-    <FxCompile Include="Shaders\AoBlurUpsampleBlendOutCS.hlsl" />
-    <FxCompile Include="Shaders\AoBlurUpsampleCS.hlsl" />
-    <FxCompile Include="Shaders\AoBlurUpsamplePreMinBlendOutCS.hlsl" />
-    <FxCompile Include="Shaders\AoBlurUpsamplePreMinCS.hlsl" />
-    <FxCompile Include="Shaders\AoPrepareDepthBuffers1CS.hlsl" />
-    <FxCompile Include="Shaders\AoPrepareDepthBuffers2CS.hlsl" />
-    <FxCompile Include="Shaders\AoRender1CS.hlsl" />
-    <FxCompile Include="Shaders\AoRender2CS.hlsl" />
     <FxCompile Include="Shaders\XeGTAOPrefilterCS.hlsl" />
     <FxCompile Include="Shaders\XeGTAOMainCS.hlsl" />
     <FxCompile Include="Shaders\XeGTAODenoiseCS.hlsl" />
@@ -319,7 +311,6 @@
     <FxCompile Include="Shaders\DebugLuminanceHdrCS.hlsl" />
     <FxCompile Include="Shaders\DebugLuminanceLdr2CS.hlsl" />
     <FxCompile Include="Shaders\DebugLuminanceLdrCS.hlsl" />
-    <FxCompile Include="Shaders\DebugSSAOCS.hlsl" />
     <FxCompile Include="Shaders\DoFCombine2CS.hlsl" />
     <FxCompile Include="Shaders\DoFCombineCS.hlsl" />
     <FxCompile Include="Shaders\DoFCombineFast2CS.hlsl" />
@@ -481,8 +472,6 @@
     <FxCompile Include="Shaders\ToneMapHDRCS.hlsl" />
     <None Include="Math\Functions.inl" />
     <None Include="packages.config" />
-    <None Include="Shaders\AoBlurAndUpsampleCS.hlsli" />
-    <None Include="Shaders\AoRenderCS.hlsli" />
     <None Include="Shaders\BicubicFilterFunctions.hlsli" />
     <None Include="Shaders\BitonicSortCommon.hlsli" />
     <None Include="Shaders\ColorSpaceUtility.hlsli" />

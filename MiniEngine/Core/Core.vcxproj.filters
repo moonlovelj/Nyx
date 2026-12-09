@@ -4,30 +4,6 @@
     <FxCompile Include="Shaders\AdaptExposureCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\AoBlurUpsampleBlendOutCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoBlurUpsampleCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoBlurUpsamplePreMinBlendOutCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoBlurUpsamplePreMinCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoPrepareDepthBuffers1CS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoPrepareDepthBuffers2CS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoRender1CS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\AoRender2CS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
     <FxCompile Include="Shaders\ApplyBloom2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
@@ -134,9 +110,6 @@
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\DebugLuminanceLdrCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\DebugSSAOCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\DoFCombine2CS.hlsl">
@@ -672,12 +645,6 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="Math\Functions.inl" />
-    <None Include="Shaders\AoBlurAndUpsampleCS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="Shaders\AoRenderCS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
     <None Include="Shaders\BicubicFilterFunctions.hlsli">
       <Filter>Shaders</Filter>
     </None>

@@ -32,7 +32,6 @@ namespace Graphics
     extern ColorBuffer g_IBLDiffuseLDMap;   // R16G16B16A16_FLOAT
     extern ColorBuffer g_IBLSpecularLDMap;  // R16G16B16A16_FLOAT
     extern ColorBuffer g_IBLLut;            // R16G16B16A16_FLOAT
-    extern ColorBuffer g_SceneNormalBuffer; // R16G16B16A16_FLOAT
     extern ColorBuffer g_PostEffectsBuffer; // R32_UINT (to support Read-Modify-Write with a UAV)
     extern ColorBuffer g_OverlayBuffer;     // R8G8B8A8_UNORM
     extern ColorBuffer g_HorizontalBuffer;  // For separable (bicubic) upsampling
@@ -46,25 +45,6 @@ namespace Graphics
     extern ColorBuffer g_MinMaxDepth8;		// Min and max depth values of 8x8 tiles
     extern ColorBuffer g_MinMaxDepth16;		// Min and max depth values of 16x16 tiles
     extern ColorBuffer g_MinMaxDepth32;		// Min and max depth values of 16x16 tiles
-    extern ColorBuffer g_DepthDownsize1;
-    extern ColorBuffer g_DepthDownsize2;
-    extern ColorBuffer g_DepthDownsize3;
-    extern ColorBuffer g_DepthDownsize4;
-    extern ColorBuffer g_DepthTiled1;
-    extern ColorBuffer g_DepthTiled2;
-    extern ColorBuffer g_DepthTiled3;
-    extern ColorBuffer g_DepthTiled4;
-    extern ColorBuffer g_AOMerged1;
-    extern ColorBuffer g_AOMerged2;
-    extern ColorBuffer g_AOMerged3;
-    extern ColorBuffer g_AOMerged4;
-    extern ColorBuffer g_AOSmooth1;
-    extern ColorBuffer g_AOSmooth2;
-    extern ColorBuffer g_AOSmooth3;
-    extern ColorBuffer g_AOHighQuality1;
-    extern ColorBuffer g_AOHighQuality2;
-    extern ColorBuffer g_AOHighQuality3;
-    extern ColorBuffer g_AOHighQuality4;
 
     extern ColorBuffer g_DoFTileClass[2];
     extern ColorBuffer g_DoFPresortBuffer;
@@ -78,8 +58,6 @@ namespace Graphics
     extern ColorBuffer g_MotionPrepBuffer;		// R10G10B10A2
     extern ColorBuffer g_LumaBuffer;
     extern ColorBuffer g_TemporalColor[2];
-    extern ColorBuffer g_TemporalMinBound;
-    extern ColorBuffer g_TemporalMaxBound;
 
     extern ColorBuffer g_aBloomUAV1[2];		// 640x384 (1/3)
     extern ColorBuffer g_aBloomUAV2[2];		// 320x192 (1/6)  
