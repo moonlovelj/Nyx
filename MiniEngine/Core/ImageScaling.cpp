@@ -128,6 +128,7 @@ namespace ImageScaling
         }
         else
         {
+            EnsureHorizontalBuffer(dest.GetWidth(), source.GetHeight());
             Context.TransitionResource(g_HorizontalBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
             Context.SetRenderTarget(g_HorizontalBuffer.GetRTV());
             Context.SetViewportAndScissor(0, 0, dest.GetWidth(), source.GetHeight());
@@ -232,6 +233,7 @@ namespace ImageScaling
 
             Context.SetDynamicDescriptor(0, 0, source.GetSRV());
 
+            EnsureHorizontalBuffer(dest.GetWidth(), source.GetHeight());
             Context.TransitionResource(g_HorizontalBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
             Context.SetPipelineState(LanczosHorizontalPS);
             Context.SetRenderTarget(g_HorizontalBuffer.GetRTV());
@@ -264,7 +266,7 @@ void ImageScaling::Initialize(DXGI_FORMAT DestFormat )
 
     BicubicHorizontalUpsamplePS = BilinearUpsamplePS;
     BicubicHorizontalUpsamplePS.SetPixelShader(g_pBicubicHorizontalUpsamplePS, sizeof(g_pBicubicHorizontalUpsamplePS) );
-    BicubicHorizontalUpsamplePS.SetRenderTargetFormat(g_HorizontalBuffer.GetFormat(), DXGI_FORMAT_UNKNOWN);
+    BicubicHorizontalUpsamplePS.SetRenderTargetFormat(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN);
     BicubicHorizontalUpsamplePS.Finalize();
 
     BicubicVerticalUpsamplePS = BilinearUpsamplePS;

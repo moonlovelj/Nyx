@@ -149,6 +149,7 @@ void DepthOfField::Render( CommandContext& BaseContext, float /*NearClipDist*/, 
     {
         WARN_ONCE_IF(!g_bTypedUAVLoadSupport_R11G11B10_FLOAT, "Unable to perform final pass of DoF without support for R11G11B10F UAV loads");
         Enable = false;
+        return;
     }
 
     ComputeContext& Context = BaseContext.GetComputeContext();
@@ -158,6 +159,7 @@ void DepthOfField::Render( CommandContext& BaseContext, float /*NearClipDist*/, 
 
     uint32_t BufferWidth = (uint32_t)LinearDepth.GetWidth();
     uint32_t BufferHeight = (uint32_t)LinearDepth.GetHeight();
+    EnsureDoFBuffers(BufferWidth, BufferHeight);
     uint32_t TiledWidth = (uint32_t)g_DoFTileClass[0].GetWidth();
     uint32_t TiledHeight = (uint32_t)g_DoFTileClass[0].GetHeight();
 

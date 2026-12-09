@@ -73,4 +73,15 @@ namespace Graphics
     void CreatePostEffectsBuffers(uint32_t width, uint32_t height);
     void DestroyRenderingBuffers();
 
+    void EnsureTemporalBuffers(uint32_t width, uint32_t height);
+    void DestroyTemporalBuffers();
+    void EnsureDoFBuffers(uint32_t width, uint32_t height);
+    void DestroyDoFBuffers();
+    void EnsureMotionPrepBuffer(uint32_t width, uint32_t height);
+    void DestroyMotionPrepBuffer();
+    void EnsureMinMaxDepthBuffers(uint32_t width, uint32_t height);
+    void DestroyMinMaxDepthBuffers();
+    void EnsureHorizontalBuffer(uint32_t width, uint32_t height);
+    void DestroyHorizontalBuffer();
+
 } // namespace Graphics

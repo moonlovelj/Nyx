@@ -63,6 +63,7 @@ using namespace Graphics;
 namespace
 {
     FrameResolution s_FrameResolution = {};
+    PixelSize s_PostEffectsSize = {};
     PixelSize s_RequestedOutputSize = {1920, 1080};
     float s_FrameTime = 0.0f;
     uint64_t s_FrameIndex = 0;
@@ -252,11 +253,34 @@ const FrameResolution& Display::GetFrameResolution()
     return s_FrameResolution;
 }
 
+static void EnsurePreDisplayBuffer(uint32_t width, uint32_t height)
+{
+    if (g_PreDisplayBuffer.GetResource() != nullptr &&
+        g_PreDisplayBuffer.GetWidth() == width &&
+        g_PreDisplayBuffer.GetHeight() == height)
+        return;
+
+    if (g_PreDisplayBuffer.GetResource() != nullptr)
+    {
+        g_CommandManager.IdleGPU();
+        g_PreDisplayBuffer.Destroy();
+    }
+    g_PreDisplayBuffer.Create(L"PreDisplay Buffer", width, height, 1, SwapChainFormat);
+}
+
+static void DestroyPreDisplayBuffer()
+{
+    if (g_PreDisplayBuffer.GetResource() == nullptr)
+        return;
+    g_CommandManager.IdleGPU();
+    g_PreDisplayBuffer.Destroy();
+}
+
 static void ResizeSwapChain(uint32_t width, uint32_t height)
 {
     DEBUGPRINT("Changing display resolution to %ux%u", width, height);
 
-    g_PreDisplayBuffer.Create(L"PreDisplay Buffer", width, height, 1, SwapChainFormat);
+    g_PreDisplayBuffer.Destroy();
 
     for (uint32_t i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
         g_DisplayPlane[i].Destroy();
@@ -306,12 +330,13 @@ void Display::ApplyFrameResolution(PixelSize outputSize, PixelSize reconstructio
         g_ReconstructionOutput.Destroy();
 
     const PixelSize postSize = reconstruct ? outputSize : renderSize;
-    if (!g_PostEffectsBuffer.GetResource() || postSize != PixelSize{g_PostEffectsBuffer.GetWidth(), g_PostEffectsBuffer.GetHeight()})
+    if (!g_aBloomUAV1[0].GetResource() || postSize != s_PostEffectsSize)
+    {
         CreatePostEffectsBuffers(postSize.width, postSize.height);
+        s_PostEffectsSize = postSize;
+    }
 
-    if (!g_HorizontalBuffer.GetResource() || g_HorizontalBuffer.GetWidth() != outputSize.width ||
-        g_HorizontalBuffer.GetHeight() != renderSize.height)
-        g_HorizontalBuffer.Create(L"Bicubic Intermediate", outputSize.width, renderSize.height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    g_HorizontalBuffer.Destroy();
 
     s_FrameResolution = {renderSize, outputSize};
 }
@@ -430,8 +455,7 @@ void Display::Initialize(void)
 
     ApplyFrameResolution(s_RequestedOutputSize, {});
 
-    g_PreDisplayBuffer.Create(L"PreDisplay Buffer", g_DisplayWidth, g_DisplayHeight, 1, SwapChainFormat);
-    ImageScaling::Initialize(g_PreDisplayBuffer.GetFormat());
+    ImageScaling::Initialize(SwapChainFormat);
 }
 
 void Display::Shutdown( void )
@@ -440,6 +464,7 @@ void Display::Shutdown( void )
     s_SwapChain1->Release();
     s_SwapChain1 = nullptr;
     s_FrameResolution = {};
+    s_PostEffectsSize = {};
 
     for (UINT i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
         g_DisplayPlane[i].Destroy();
@@ -600,6 +625,19 @@ void Graphics::PreparePresentSDR(ColorBuffer& frameColor)
 
 void Display::Present(ColorBuffer& frameColor)
 {
+    const bool needsScaling = frameColor.GetWidth() != g_DisplayWidth || frameColor.GetHeight() != g_DisplayHeight;
+    if (DebugZoom != kDebugZoomOff)
+        EnsurePreDisplayBuffer(g_DisplayWidth, g_DisplayHeight);
+    else
+        DestroyPreDisplayBuffer();
+
+    const bool needsHorizontal = !g_bEnableHDROutput && needsScaling &&
+        (UpsampleFilter == kBicubic || UpsampleFilter == kLanczos);
+    if (needsHorizontal)
+        EnsureHorizontalBuffer(g_DisplayWidth, frameColor.GetHeight());
+    else
+        DestroyHorizontalBuffer();
+
     if (g_bEnableHDROutput)
         PreparePresentHDR(frameColor);
     else

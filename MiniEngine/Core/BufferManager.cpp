@@ -75,17 +75,155 @@ namespace Graphics
 #define HDR_MOTION_FORMAT DXGI_FORMAT_R16G16B16A16_FLOAT
 #define DSV_FORMAT DXGI_FORMAT_D32_FLOAT
 
+namespace
+{
+    bool MatchesBufferSize(const PixelBuffer& buffer, uint32_t width, uint32_t height)
+    {
+        return buffer.GetResource() != nullptr && buffer.GetWidth() == width && buffer.GetHeight() == height;
+    }
+
+    void ReleaseTemporalBuffers()
+    {
+        Graphics::g_TemporalColor[0].Destroy();
+        Graphics::g_TemporalColor[1].Destroy();
+    }
+
+    void ReleaseDoFBuffers()
+    {
+        Graphics::g_DoFTileClass[0].Destroy();
+        Graphics::g_DoFTileClass[1].Destroy();
+        Graphics::g_DoFPresortBuffer.Destroy();
+        Graphics::g_DoFPrefilter.Destroy();
+        Graphics::g_DoFBlurColor[0].Destroy();
+        Graphics::g_DoFBlurColor[1].Destroy();
+        Graphics::g_DoFBlurAlpha[0].Destroy();
+        Graphics::g_DoFBlurAlpha[1].Destroy();
+        Graphics::g_DoFWorkQueue.Destroy();
+        Graphics::g_DoFFastQueue.Destroy();
+        Graphics::g_DoFFixupQueue.Destroy();
+    }
+
+    void ReleaseMinMaxDepthBuffers()
+    {
+        Graphics::g_MinMaxDepth8.Destroy();
+        Graphics::g_MinMaxDepth16.Destroy();
+        Graphics::g_MinMaxDepth32.Destroy();
+    }
+}
+
+void Graphics::EnsureTemporalBuffers(uint32_t width, uint32_t height)
+{
+    if (MatchesBufferSize(g_TemporalColor[0], width, height) && MatchesBufferSize(g_TemporalColor[1], width, height))
+        return;
+
+    DestroyTemporalBuffers();
+    g_TemporalColor[0].Create(L"Temporal Color 0", width, height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    g_TemporalColor[1].Create(L"Temporal Color 1", width, height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::ResolutionChanged);
+}
+
+void Graphics::DestroyTemporalBuffers()
+{
+    if (!g_TemporalColor[0].GetResource() && !g_TemporalColor[1].GetResource())
+        return;
+    g_CommandManager.IdleGPU();
+    ReleaseTemporalBuffers();
+}
+
+void Graphics::EnsureDoFBuffers(uint32_t width, uint32_t height)
+{
+    const uint32_t w1 = (width + 1) / 2;
+    const uint32_t h1 = (height + 1) / 2;
+    const uint32_t w4 = (width + 15) / 16;
+    const uint32_t h4 = (height + 15) / 16;
+    if (MatchesBufferSize(g_DoFPresortBuffer, w1, h1) && MatchesBufferSize(g_DoFTileClass[0], w4, h4))
+        return;
+
+    DestroyDoFBuffers();
+    g_DoFTileClass[0].Create(L"DoF Tile Classification Buffer 0", w4, h4, 1, DXGI_FORMAT_R11G11B10_FLOAT);
+    g_DoFTileClass[1].Create(L"DoF Tile Classification Buffer 1", w4, h4, 1, DXGI_FORMAT_R11G11B10_FLOAT);
+    g_DoFPresortBuffer.Create(L"DoF Presort Buffer", w1, h1, 1, DXGI_FORMAT_R11G11B10_FLOAT);
+    g_DoFPrefilter.Create(L"DoF PreFilter Buffer", w1, h1, 1, DXGI_FORMAT_R11G11B10_FLOAT);
+    g_DoFBlurColor[0].Create(L"DoF Blur Color", w1, h1, 1, DXGI_FORMAT_R11G11B10_FLOAT);
+    g_DoFBlurColor[1].Create(L"DoF Blur Color", w1, h1, 1, DXGI_FORMAT_R11G11B10_FLOAT);
+    g_DoFBlurAlpha[0].Create(L"DoF FG Alpha", w1, h1, 1, DXGI_FORMAT_R8_UNORM);
+    g_DoFBlurAlpha[1].Create(L"DoF FG Alpha", w1, h1, 1, DXGI_FORMAT_R8_UNORM);
+    g_DoFWorkQueue.Create(L"DoF Work Queue", w4 * h4, 4);
+    g_DoFFastQueue.Create(L"DoF Fast Queue", w4 * h4, 4);
+    g_DoFFixupQueue.Create(L"DoF Fixup Queue", w4 * h4, 4);
+}
+
+void Graphics::DestroyDoFBuffers()
+{
+    if (!g_DoFPresortBuffer.GetResource() && !g_DoFTileClass[0].GetResource())
+        return;
+    g_CommandManager.IdleGPU();
+    ReleaseDoFBuffers();
+}
+
+void Graphics::EnsureMotionPrepBuffer(uint32_t width, uint32_t height)
+{
+    const uint32_t w1 = (width + 1) / 2;
+    const uint32_t h1 = (height + 1) / 2;
+    if (MatchesBufferSize(g_MotionPrepBuffer, w1, h1))
+        return;
+
+    DestroyMotionPrepBuffer();
+    g_MotionPrepBuffer.Create(L"Motion Blur Prep", w1, h1, 1, HDR_MOTION_FORMAT);
+}
+
+void Graphics::DestroyMotionPrepBuffer()
+{
+    if (!g_MotionPrepBuffer.GetResource())
+        return;
+    g_CommandManager.IdleGPU();
+    g_MotionPrepBuffer.Destroy();
+}
+
+void Graphics::EnsureMinMaxDepthBuffers(uint32_t width, uint32_t height)
+{
+    const uint32_t w3 = (width + 7) / 8;
+    const uint32_t h3 = (height + 7) / 8;
+    const uint32_t w4 = (width + 15) / 16;
+    const uint32_t h4 = (height + 15) / 16;
+    const uint32_t w5 = (width + 31) / 32;
+    const uint32_t h5 = (height + 31) / 32;
+    if (MatchesBufferSize(g_MinMaxDepth8, w3, h3))
+        return;
+
+    DestroyMinMaxDepthBuffers();
+    g_MinMaxDepth8.Create(L"MinMaxDepth 8x8", w3, h3, 1, DXGI_FORMAT_R32_UINT);
+    g_MinMaxDepth16.Create(L"MinMaxDepth 16x16", w4, h4, 1, DXGI_FORMAT_R32_UINT);
+    g_MinMaxDepth32.Create(L"MinMaxDepth 32x32", w5, h5, 1, DXGI_FORMAT_R32_UINT);
+}
+
+void Graphics::DestroyMinMaxDepthBuffers()
+{
+    if (!g_MinMaxDepth8.GetResource())
+        return;
+    g_CommandManager.IdleGPU();
+    ReleaseMinMaxDepthBuffers();
+}
+
+void Graphics::EnsureHorizontalBuffer(uint32_t width, uint32_t height)
+{
+    if (MatchesBufferSize(g_HorizontalBuffer, width, height))
+        return;
+
+    DestroyHorizontalBuffer();
+    g_HorizontalBuffer.Create(L"Bicubic Intermediate", width, height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+}
+
+void Graphics::DestroyHorizontalBuffer()
+{
+    if (!g_HorizontalBuffer.GetResource())
+        return;
+    g_CommandManager.IdleGPU();
+    g_HorizontalBuffer.Destroy();
+}
+
 void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 {
-    const uint32_t bufferWidth1 = (bufferWidth + 1) / 2;
-    const uint32_t bufferWidth3 = (bufferWidth + 7) / 8;
-    const uint32_t bufferWidth4 = (bufferWidth + 15) / 16;
-    const uint32_t bufferWidth5 = (bufferWidth + 31) / 32;
-    const uint32_t bufferHeight1 = (bufferHeight + 1) / 2;
-    const uint32_t bufferHeight3 = (bufferHeight + 7) / 8;
-    const uint32_t bufferHeight4 = (bufferHeight + 15) / 16;
-    const uint32_t bufferHeight5 = (bufferHeight + 31) / 32;
-
     EsramAllocator esram;
 
     esram.PushStack();
@@ -113,9 +251,6 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 
             g_LinearDepth[0].Create( L"Linear Depth 0", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_FLOAT );
             g_LinearDepth[1].Create( L"Linear Depth 1", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_FLOAT );
-            g_MinMaxDepth8.Create(L"MinMaxDepth 8x8", bufferWidth3, bufferHeight3, 1, DXGI_FORMAT_R32_UINT, esram );
-            g_MinMaxDepth16.Create(L"MinMaxDepth 16x16", bufferWidth4, bufferHeight4, 1, DXGI_FORMAT_R32_UINT, esram );
-            g_MinMaxDepth32.Create(L"MinMaxDepth 32x32", bufferWidth5, bufferHeight5, 1, DXGI_FORMAT_R32_UINT, esram );
 
             g_SceneDepthBuffer.Create( L"Scene Depth Buffer", bufferWidth, bufferHeight, DSV_FORMAT, esram );
 			g_FurthestHZB[0].Create(L"Furthest HZB 0", bufferWidth, bufferHeight, DXGI_FORMAT_R32_FLOAT, esram);
@@ -129,28 +264,12 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 
                 esram.PopStack();	// End Shading
 
-                esram.PushStack();	// Begin depth of field
-                    g_DoFTileClass[0].Create(L"DoF Tile Classification Buffer 0", bufferWidth4, bufferHeight4, 1, DXGI_FORMAT_R11G11B10_FLOAT);
-                    g_DoFTileClass[1].Create(L"DoF Tile Classification Buffer 1", bufferWidth4, bufferHeight4, 1, DXGI_FORMAT_R11G11B10_FLOAT);
-
-                    g_DoFPresortBuffer.Create(L"DoF Presort Buffer", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R11G11B10_FLOAT, esram );
-                    g_DoFPrefilter.Create(L"DoF PreFilter Buffer", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R11G11B10_FLOAT, esram );
-                    g_DoFBlurColor[0].Create(L"DoF Blur Color", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R11G11B10_FLOAT, esram );
-                    g_DoFBlurColor[1].Create(L"DoF Blur Color", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R11G11B10_FLOAT, esram );
-                    g_DoFBlurAlpha[0].Create(L"DoF FG Alpha", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R8_UNORM, esram );
-                    g_DoFBlurAlpha[1].Create(L"DoF FG Alpha", bufferWidth1, bufferHeight1, 1, DXGI_FORMAT_R8_UNORM, esram );
-                    g_DoFWorkQueue.Create(L"DoF Work Queue", bufferWidth4 * bufferHeight4, 4, esram );
-                    g_DoFFastQueue.Create(L"DoF Fast Queue", bufferWidth4 * bufferHeight4, 4, esram );
-                    g_DoFFixupQueue.Create(L"DoF Fixup Queue", bufferWidth4 * bufferHeight4, 4, esram );
-                esram.PopStack();	// End depth of field
-
-                g_TemporalColor[0].Create( L"Temporal Color 0", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                g_TemporalColor[1].Create( L"Temporal Color 1", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                // Drop resolution-dependent on-demand buffers; each active pass recreates them at the new size.
+                ReleaseTemporalBuffers();
+                ReleaseDoFBuffers();
+                g_MotionPrepBuffer.Destroy();
+                ReleaseMinMaxDepthBuffers();
                 TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::ResolutionChanged);
-
-                esram.PushStack();	// Begin motion blur
-                    g_MotionPrepBuffer.Create( L"Motion Blur Prep", bufferWidth1, bufferHeight1, 1, HDR_MOTION_FORMAT, esram );
-                esram.PopStack();	// End motion blur
 
             esram.PopStack();	// End opaque geometry
 
@@ -162,7 +281,10 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 
 void Graphics::CreatePostEffectsBuffers(uint32_t bufferWidth, uint32_t bufferHeight)
 {
-    g_PostEffectsBuffer.Create( L"Post Effects Buffer", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_UINT );
+    if (!g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT || !g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
+        g_PostEffectsBuffer.Create( L"Post Effects Buffer", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_UINT );
+    else
+        g_PostEffectsBuffer.Destroy();
     g_Histogram.Create( L"Histogram", 256, 4 );
 
     // Divisible by 128 so that after dividing by 16, we still have multiples of 8x8 tiles.  The bloom

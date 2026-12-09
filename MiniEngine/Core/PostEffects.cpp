@@ -796,7 +796,8 @@ void PostEffects::CopyBackPostBuffer( ComputeContext& Context, ColorBuffer& fram
 
 void PostEffects::Render(ColorBuffer& frameColor)
 {
-    ASSERT(frameColor.GetWidth() == g_PostEffectsBuffer.GetWidth() && frameColor.GetHeight() == g_PostEffectsBuffer.GetHeight());
+    ASSERT(g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT ||
+        (frameColor.GetWidth() == g_PostEffectsBuffer.GetWidth() && frameColor.GetHeight() == g_PostEffectsBuffer.GetHeight()));
     ComputeContext& Context = ComputeContext::Begin(L"Post Effects");
     PrepareExposure(Context);
 

@@ -148,14 +148,92 @@ namespace
     CBChangesPerView s_ChangesPerView;
 
     GpuResource TextureArray;
-    D3D12_CPU_DESCRIPTOR_HANDLE TextureArraySRV;
+    D3D12_CPU_DESCRIPTOR_HANDLE TextureArraySRV = { D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN };
     std::vector<std::wstring> TextureNameArray;
 
     std::vector<std::unique_ptr<ParticleEffect>> ParticleEffectsPool;
     std::vector<ParticleEffect*> ParticleEffectsActive;
 
-    static bool s_InitComplete = false; 
+    static bool s_InitComplete = false;
+    static bool s_GpuResourcesCreated = false;
+    uint32_t s_MaxDisplayWidth = 0;
+    uint32_t s_MaxDisplayHeight = 0;
     UINT TotalElapsedFrames;
+
+    void EnsureGpuResources()
+    {
+        if (s_GpuResourcesCreated || !s_InitComplete)
+            return;
+
+        __declspec(align(16)) UINT InitialDrawIndirectArgs[4] = { 4, 0, 0, 0 };
+        DrawIndirectArgs.Create(L"ParticleEffectManager::DrawIndirectArgs", 1, sizeof(D3D12_DRAW_ARGUMENTS), InitialDrawIndirectArgs);
+        __declspec(align(16)) UINT InitialDispatchIndirectArgs[6] = { 0, 1, 1, 0, 1, 1 };
+        FinalDispatchIndirectArgs.Create(L"ParticleEffectManager::FinalDispatchIndirectArgs", 1, sizeof(D3D12_DISPATCH_ARGUMENTS), InitialDispatchIndirectArgs);
+        SpriteVertexBuffer.Create(L"ParticleEffectManager::SpriteVertexBuffer", MAX_TOTAL_PARTICLES, sizeof(ParticleVertex));
+        VisibleParticleBuffer.Create(L"ParticleEffectManager::VisibleParticleBuffer", MAX_TOTAL_PARTICLES, sizeof(ParticleScreenData));
+        SpriteIndexBuffer.Create(L"ParticleEffectManager::SpriteIndexBuffer", MAX_TOTAL_PARTICLES, sizeof(UINT));
+        SortIndirectArgs.Create(L"ParticleEffectManager::SortIndirectArgs", 1, sizeof(D3D12_DISPATCH_ARGUMENTS));
+        TileDrawDispatchIndirectArgs.Create(L"ParticleEffectManager::DrawPackets_IArgs", 2, sizeof(D3D12_DISPATCH_ARGUMENTS), InitialDispatchIndirectArgs);
+
+        const uint32_t LargeBinsPerRow = DivideByMultiple(s_MaxDisplayWidth, 4 * BIN_SIZE_X);
+        const uint32_t LargeBinsPerCol = DivideByMultiple(s_MaxDisplayHeight, 4 * BIN_SIZE_Y);
+        const uint32_t BinsPerRow = LargeBinsPerRow * 4;
+        const uint32_t BinsPerCol = LargeBinsPerCol * 4;
+        const uint32_t MaxParticlesPerLargeBin = MAX_PARTICLES_PER_BIN * 16;
+        const uint32_t ParticleBinCapacity = LargeBinsPerRow * LargeBinsPerCol * MaxParticlesPerLargeBin;
+        const uint32_t TilesPerRow = DivideByMultiple(s_MaxDisplayWidth, TILE_SIZE);
+        const uint32_t TilesPerCol = DivideByMultiple(s_MaxDisplayHeight, TILE_SIZE);
+
+        // Padding is necessary to eliminate bounds checking when outputting data to bins or tiles.
+        const uint32_t PaddedTilesPerRow = AlignUp(TilesPerRow, TILES_PER_BIN_X * 4);
+        const uint32_t PaddedTilesPerCol = AlignUp(TilesPerCol, TILES_PER_BIN_Y * 4);
+
+        BinParticles[0].Create(L"ParticleEffectManager::BinParticles[0]", ParticleBinCapacity, sizeof(UINT));
+        BinParticles[1].Create(L"ParticleEffectManager::BinParticles[1]", ParticleBinCapacity, sizeof(UINT));
+        BinCounters[0].Create(L"ParticleEffectManager::LargeBinCounters", LargeBinsPerRow * LargeBinsPerCol, sizeof(UINT));
+        BinCounters[1].Create(L"ParticleEffectManager::BinCounters", BinsPerRow * BinsPerCol, sizeof(UINT));
+        TileCounters.Create(L"ParticleEffectManager::TileCounters", PaddedTilesPerRow * PaddedTilesPerCol, sizeof(UINT));
+        TileHitMasks.Create(L"ParticleEffectManager::TileHitMasks", PaddedTilesPerRow * PaddedTilesPerCol, MAX_PARTICLES_PER_BIN / 8);
+        TileDrawPackets.Create(L"ParticleEffectManager::DrawPackets", TilesPerRow * TilesPerCol, sizeof(UINT));
+        TileFastDrawPackets.Create(L"ParticleEffectManager::FastDrawPackets", TilesPerRow * TilesPerCol, sizeof(UINT));
+
+        D3D12_RESOURCE_DESC TexDesc = {};
+        TexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        TexDesc.Format = DXGI_FORMAT_BC3_UNORM_SRGB;
+        TexDesc.Width = 64;
+        TexDesc.Height = 64;
+        TexDesc.DepthOrArraySize = 16;
+        TexDesc.MipLevels = 4;
+        TexDesc.SampleDesc.Count = 1;
+        TexDesc.Alignment = 0x10000;
+
+        D3D12_HEAP_PROPERTIES HeapProps = {};
+        HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        HeapProps.CreationNodeMask = 1;
+        HeapProps.VisibleNodeMask = 1;
+
+        ID3D12Resource* tex = nullptr;
+        ASSERT_SUCCEEDED(g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE,
+            &TexDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&tex)));
+        tex->SetName(L"Particle TexArray");
+        TextureArray = GpuResource(tex, D3D12_RESOURCE_STATE_COPY_DEST);
+        tex->Release();
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
+        SRVDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        SRVDesc.Format = DXGI_FORMAT_BC3_UNORM_SRGB;
+        SRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        SRVDesc.Texture2DArray.MipLevels = 4;
+        SRVDesc.Texture2DArray.ArraySize = 16;
+
+        if (TextureArraySRV.ptr == D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
+            TextureArraySRV = AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g_Device->CreateShaderResourceView(TextureArray.GetResource(), &SRVDesc, TextureArraySRV);
+
+        s_GpuResourcesCreated = true;
+    }
 
     void SetFinalBuffers(ComputeContext& CompContext)
     {
@@ -175,6 +253,7 @@ namespace
     {	
         size_t ScreenWidth = ColorTarget.GetWidth();
         size_t ScreenHeight = ColorTarget.GetHeight();
+        EnsureMinMaxDepthBuffers((uint32_t)ScreenWidth, (uint32_t)ScreenHeight);
 
         ASSERT(ColorTarget.GetFormat() == DXGI_FORMAT_R32_UINT || g_bTypedUAVLoadSupport_R11G11B10_FLOAT,
             "Without typed UAV loads, tiled particles must render to a R32_UINT buffer");
@@ -453,81 +532,20 @@ void ParticleEffectManager::Initialize( uint32_t MaxDisplayWidth, uint32_t MaxDi
     s_NoTileRasterizationPSO[1].SetVertexShader(g_pParticleNoSortVS, sizeof(g_pParticleNoSortVS));
     s_NoTileRasterizationPSO[1].Finalize();
 
-    __declspec(align(16)) UINT InitialDrawIndirectArgs[4] = { 4, 0, 0, 0 };
-    DrawIndirectArgs.Create(L"ParticleEffectManager::DrawIndirectArgs", 1, sizeof(D3D12_DRAW_ARGUMENTS), InitialDrawIndirectArgs);
-    __declspec(align(16)) UINT InitialDispatchIndirectArgs[6] = { 0, 1, 1, 0, 1, 1 };
-    FinalDispatchIndirectArgs.Create(L"ParticleEffectManager::FinalDispatchIndirectArgs", 1, sizeof(D3D12_DISPATCH_ARGUMENTS), InitialDispatchIndirectArgs);
-    SpriteVertexBuffer.Create(L"ParticleEffectManager::SpriteVertexBuffer", MAX_TOTAL_PARTICLES, sizeof(ParticleVertex));
-    VisibleParticleBuffer.Create(L"ParticleEffectManager::VisibleParticleBuffer", MAX_TOTAL_PARTICLES, sizeof(ParticleScreenData));
-    SpriteIndexBuffer.Create(L"ParticleEffectManager::SpriteIndexBuffer", MAX_TOTAL_PARTICLES, sizeof(UINT));	
-    SortIndirectArgs.Create(L"ParticleEffectManager::SortIndirectArgs", 1, sizeof(D3D12_DISPATCH_ARGUMENTS));
-    TileDrawDispatchIndirectArgs.Create(L"ParticleEffectManager::DrawPackets_IArgs", 2, sizeof(D3D12_DISPATCH_ARGUMENTS), InitialDispatchIndirectArgs);
-
-    const uint32_t LargeBinsPerRow = DivideByMultiple(MaxDisplayWidth, 4 * BIN_SIZE_X);
-    const uint32_t LargeBinsPerCol = DivideByMultiple(MaxDisplayHeight, 4 * BIN_SIZE_Y);
-    const uint32_t BinsPerRow = LargeBinsPerRow * 4;
-    const uint32_t BinsPerCol = LargeBinsPerCol * 4;
-    const uint32_t MaxParticlesPerLargeBin = MAX_PARTICLES_PER_BIN * 16;
-    const uint32_t ParticleBinCapacity = LargeBinsPerRow * LargeBinsPerCol * MaxParticlesPerLargeBin;
-    const uint32_t TilesPerRow = DivideByMultiple(MaxDisplayWidth, TILE_SIZE);
-    const uint32_t TilesPerCol = DivideByMultiple(MaxDisplayHeight, TILE_SIZE);
-
-    // Padding is necessary to eliminate bounds checking when outputting data to bins or tiles.
-    const uint32_t PaddedTilesPerRow = AlignUp(TilesPerRow, TILES_PER_BIN_X * 4);
-    const uint32_t PaddedTilesPerCol = AlignUp(TilesPerCol, TILES_PER_BIN_Y * 4);
-
-    BinParticles[0].Create(L"ParticleEffectManager::BinParticles[0]", ParticleBinCapacity, sizeof(UINT));
-    BinParticles[1].Create(L"ParticleEffectManager::BinParticles[1]", ParticleBinCapacity, sizeof(UINT));
-    BinCounters[0].Create(L"ParticleEffectManager::LargeBinCounters", LargeBinsPerRow * LargeBinsPerCol, sizeof(UINT));
-    BinCounters[1].Create(L"ParticleEffectManager::BinCounters", BinsPerRow * BinsPerCol, sizeof(UINT));
-    TileCounters.Create(L"ParticleEffectManager::TileCounters", PaddedTilesPerRow * PaddedTilesPerCol, sizeof(UINT));
-    TileHitMasks.Create(L"ParticleEffectManager::TileHitMasks", PaddedTilesPerRow * PaddedTilesPerCol, MAX_PARTICLES_PER_BIN / 8);
-    TileDrawPackets.Create(L"ParticleEffectManager::DrawPackets", TilesPerRow * TilesPerCol, sizeof(UINT));
-    TileFastDrawPackets.Create(L"ParticleEffectManager::FastDrawPackets", TilesPerRow * TilesPerCol, sizeof(UINT));
-
-    D3D12_RESOURCE_DESC TexDesc = {};
-    TexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    TexDesc.Format = DXGI_FORMAT_BC3_UNORM_SRGB;
-    TexDesc.Width = 64;
-    TexDesc.Height = 64;
-    TexDesc.DepthOrArraySize = 16;
-    TexDesc.MipLevels = 4;
-    TexDesc.SampleDesc.Count = 1;
-    TexDesc.Alignment = 0x10000;
-
-    D3D12_HEAP_PROPERTIES HeapProps = {};
-    HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
-    ID3D12Resource* tex = nullptr;
-    ASSERT_SUCCEEDED( g_Device->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE,
-        &TexDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&tex)) );
-    tex->SetName(L"Particle TexArray");
-    TextureArray = GpuResource(tex, D3D12_RESOURCE_STATE_COPY_DEST);
-    tex->Release();
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
-    SRVDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    SRVDesc.Format = DXGI_FORMAT_BC3_UNORM_SRGB;
-    SRVDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-    SRVDesc.Texture2DArray.MipLevels = 4;
-    SRVDesc.Texture2DArray.ArraySize = 16;
-    
-    TextureArraySRV = AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    g_Device->CreateShaderResourceView(TextureArray.GetResource(), &SRVDesc, TextureArraySRV);
+    s_MaxDisplayWidth = MaxDisplayWidth;
+    s_MaxDisplayHeight = MaxDisplayHeight;
 
     if (s_ReproFrame > 0)
         s_RNG.SetSeed(1);
     
     TotalElapsedFrames = 0;
+    s_GpuResourcesCreated = false;
     s_InitComplete = true;
 }
 
 void ParticleEffectManager::RegisterTexture(uint32_t index, const Texture& texture)
 {
+    EnsureGpuResources();
     CommandContext::InitializeTextureArraySlice(TextureArray, index, (GpuResource&)texture);
 }
 
@@ -538,7 +556,6 @@ void ParticleEffectManager::Shutdown( void )
     SpriteVertexBuffer.Destroy();
     DrawIndirectArgs.Destroy();
     FinalDispatchIndirectArgs.Destroy();
-    SpriteVertexBuffer.Destroy();
     VisibleParticleBuffer.Destroy();
     SpriteIndexBuffer.Destroy();
     SortIndirectArgs.Destroy();
@@ -553,6 +570,9 @@ void ParticleEffectManager::Shutdown( void )
     TileDrawPackets.Destroy();
     TileFastDrawPackets.Destroy();
     TextureArray.Destroy();
+    TextureArraySRV.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+    s_GpuResourcesCreated = false;
+    s_InitComplete = false;
 }
 
 //Returns index into Active
@@ -560,6 +580,8 @@ EffectHandle ParticleEffectManager::InstantiateEffect( ParticleEffectProperties&
 {
     if (!s_InitComplete)
         return EFFECTS_ERROR;
+
+    EnsureGpuResources();
 
     static std::mutex s_InstantiateNewEffectMutex;
     s_InstantiateNewEffectMutex.lock();

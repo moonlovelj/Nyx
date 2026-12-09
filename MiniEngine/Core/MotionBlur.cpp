@@ -221,6 +221,7 @@ void MotionBlur::RenderCameraBlur( CommandContext& BaseContext, const Matrix4& r
 
     if (Enable)
     {
+        EnsureMotionPrepBuffer(Width, Height);
         Context.TransitionResource(g_VelocityBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Context.TransitionResource(g_MotionPrepBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Context.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -276,6 +277,7 @@ void MotionBlur::RenderObjectBlur( CommandContext& BaseContext, ColorBuffer& vel
 
     uint32_t Width = g_SceneColorBuffer.GetWidth();
     uint32_t Height = g_SceneColorBuffer.GetHeight();
+    EnsureMotionPrepBuffer(Width, Height);
 
     ComputeContext& Context = BaseContext.GetComputeContext();
 
