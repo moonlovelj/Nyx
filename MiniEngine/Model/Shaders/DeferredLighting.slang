@@ -27,6 +27,7 @@ struct DeferredLightingConstants
     uint IBLSpecularLDMapMipCount;
     uint VsmClipmapId;
     uint EnableSunVsmSampling;
+    uint EnableLocalLights;
     float ScreenRayLengthMultiplier;
     float IBLIntensity;
 };
@@ -245,7 +246,8 @@ void computeMain(
                     colorAccum.rgb += ShadeDirectionalLight(Surface, SunDirection, sunShadow * SunIntensity);
                 }
 
-                ShadeLights(colorAccum.rgb, Surface, DTid, posW);
+                if (g_DeferredLighting.EnableLocalLights != 0u)
+                    ShadeLights(colorAccum.rgb, Surface, DTid, posW);
 
                 // Apply baked AO and runtime SSAO strictly to indirect IBL lighting.
                 colorAccum.rgb += EvaluateIBLDiffuse(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;

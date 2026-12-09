@@ -742,7 +742,8 @@ void SceneViewer::RenderScene( void )
         {
             Renderer::UpdateGlobalDescriptors();
 
-            Lighting::FillLightGrid(gfxContext, m_Camera, mainView);
+            // Legacy local-light grid path disabled until Mega Lights replaces it.
+            // Lighting::FillLightGrid(gfxContext, m_Camera, mainView);
             
             ScopedTimer _outerprof(L"Main Render", gfxContext);
 

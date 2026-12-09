@@ -120,23 +120,28 @@ namespace Lighting
 
     ComputePSO m_DeferredLightingPSO(L"Deferred Lighting PSO");
     std::shared_ptr<Program> m_DeferredLightingProgram;
+    bool s_LocalLightResourcesInitialized = false;
 
+    bool EnsureLocalLightResources(void);
     void InitializeResources(void);
     void CreateRandomLights(const Vector3 minBound, const Vector3 maxBound);
     void FillLightGrid(GraphicsContext& gfxContext, const Camera& camera, const Renderer::RenderView& view);
     void Shutdown(void);
 }
 
-void Lighting::InitializeResources( void )
+bool Lighting::EnsureLocalLightResources(void)
 {
+    if (s_LocalLightResourcesInitialized)
+        return true;
+
     if (!InitializeFillLightGridProgram(m_FillLightGridCS_8, m_FillLightGridProgram_8, 8, "Lighting: FillLightGrid 8"))
-        return;
+        return false;
     if (!InitializeFillLightGridProgram(m_FillLightGridCS_16, m_FillLightGridProgram_16, 16, "Lighting: FillLightGrid 16"))
-        return;
+        return false;
     if (!InitializeFillLightGridProgram(m_FillLightGridCS_24, m_FillLightGridProgram_24, 24, "Lighting: FillLightGrid 24"))
-        return;
+        return false;
     if (!InitializeFillLightGridProgram(m_FillLightGridCS_32, m_FillLightGridProgram_32, 32, "Lighting: FillLightGrid 32"))
-        return;
+        return false;
 
     // Assumes max resolution of 3840x2160
     uint32_t lightGridCells = Math::DivideByMultiple(3840, kMinLightGridDim) * Math::DivideByMultiple(2160, kMinLightGridDim);
@@ -150,7 +155,21 @@ void Lighting::InitializeResources( void )
     m_LightShadowTempBuffer.Create(L"m_LightShadowTempBuffer", shadowDim, shadowDim);
 
     m_LightBuffer.Create(L"m_LightBuffer", MaxLights, sizeof(LightData));
-    
+
+    Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_BUFFER, m_LightBuffer.GetSRV());
+    Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_SHADOW_ARRAY, m_LightShadowArray.GetSRV());
+    Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_GRID, m_LightGrid.GetSRV());
+    Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_GRID_MASK, m_LightGridBitMask.GetSRV());
+
+    Renderer::SetBindlessResourceDescriptor(UAV_LIGHT_GRID, m_LightGrid.GetUAV());
+    Renderer::SetBindlessResourceDescriptor(UAV_LIGHT_GRID_MASK, m_LightGridBitMask.GetUAV());
+
+    s_LocalLightResourcesInitialized = true;
+    return true;
+}
+
+void Lighting::InitializeResources( void )
+{
     ProgramDesc deferredLightingDesc = ProgramUtils::MakeComputeDesc(
         Renderer::GetModelShaderPath("DeferredLighting.slang"),
         "computeMain",
@@ -183,20 +202,12 @@ void Lighting::InitializeResources( void )
 
     ProgramUtils::SetProgram(m_DeferredLightingPSO, *m_DeferredLightingProgram);
     m_DeferredLightingPSO.Finalize();
-    
-    {
-		Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_BUFFER, m_LightBuffer.GetSRV());
-		Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_SHADOW_ARRAY, m_LightShadowArray.GetSRV());
-		Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_GRID, m_LightGrid.GetSRV());
-		Renderer::SetBindlessResourceDescriptor(SRV_LIGHT_GRID_MASK, m_LightGridBitMask.GetSRV());
-
-		Renderer::SetBindlessResourceDescriptor(UAV_LIGHT_GRID, m_LightGrid.GetUAV());
-		Renderer::SetBindlessResourceDescriptor(UAV_LIGHT_GRID_MASK, m_LightGridBitMask.GetUAV());
-    }
 }
 
 void Lighting::CreateRandomLights( const Vector3 minBound, const Vector3 maxBound )
 {
+    if (!EnsureLocalLightResources())
+        return;
     Vector3 posScale = maxBound - minBound;
     Vector3 posBias = minBound;
 
@@ -352,10 +363,14 @@ void Lighting::Shutdown(void)
     m_LightGridBitMask.Destroy();
     m_LightShadowArray.Destroy();
     m_LightShadowTempBuffer.Destroy();
+    s_LocalLightResourcesInitialized = false;
 }
 
 void Lighting::FillLightGrid(GraphicsContext& gfxContext, const Camera& camera, const Renderer::RenderView& view)
 {
+    if (!s_LocalLightResourcesInitialized)
+        return;
+
     ScopedTimer _prof(L"FillLightGrid", gfxContext);
 
     ComputeContext& Context = gfxContext.GetComputeContext();
@@ -445,10 +460,13 @@ void Lighting::RenderDeferredLighting(
 
     Context.TransitionResource(g_SSAOFullScreen, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    Context.TransitionResource(m_LightBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Context.TransitionResource(m_LightGrid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Context.TransitionResource(m_LightGridBitMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Context.TransitionResource(m_LightShadowArray, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (s_LocalLightResourcesInitialized)
+    {
+        Context.TransitionResource(m_LightBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Context.TransitionResource(m_LightGrid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Context.TransitionResource(m_LightGridBitMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Context.TransitionResource(m_LightShadowArray, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 
     Context.TransitionResource(g_IBLDiffuseLDMap, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_IBLSpecularLDMap, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -473,6 +491,7 @@ void Lighting::RenderDeferredLighting(
     constants["IBLIntensity"].Set(static_cast<float>(IBLIntensity));
     constants["VsmClipmapId"].Set(frame.SunVsmClipmapId);
     constants["EnableSunVsmSampling"].Set(frame.EnableSunVsmSampling);
+    constants["EnableLocalLights"].Set(s_LocalLightResourcesInitialized ? 1u : 0u);
     constants["ScreenRayLengthMultiplier"].Set(projectionScaleY > 0.0f ? 1.0f / projectionScaleY : 0.0f);
     Renderer::VirtualShadowMap::BindSamplingResources(Context, binder);
     SetCommonResources(binder, frame);
