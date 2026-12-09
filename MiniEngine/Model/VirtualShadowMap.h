@@ -15,8 +15,8 @@ namespace Renderer
 
 namespace Renderer::VirtualShadowMap
 {
-    inline constexpr uint32_t kMaxShadowViews = 256;
-    inline constexpr uint32_t kMaxDirectionalClipmaps = 16;
+    inline constexpr uint32_t kMaxShadowViews = 32;
+    inline constexpr uint32_t kMaxDirectionalClipmaps = 2;
     inline constexpr uint32_t kMaxDirectionalClipmapLevels = 16;
     inline constexpr float kDirectionalClipmapSelectionRadiusScale = 0.25f;
 
@@ -41,6 +41,7 @@ namespace Renderer::VirtualShadowMap
         uint32_t RenderBacklog = 0;
         uint32_t StreamingPendingPages = 0;
         uint32_t StreamingRetryPages = 0;
+        float AdaptiveLodBias = 0.0f;
 
         bool Ready = false;
         bool PhysicalPoolExhausted = false;

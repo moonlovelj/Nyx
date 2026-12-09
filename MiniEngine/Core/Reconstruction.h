@@ -6,7 +6,7 @@
 struct ReconstructionSettings
 {
     TemporalEffects::Mode mode = TemporalEffects::Mode::DLSSQuality;
-    float materialMipBiasOffset = 0.0f;
+    float materialMipBiasOffset = 1.0f;
 };
 
 namespace Reconstruction

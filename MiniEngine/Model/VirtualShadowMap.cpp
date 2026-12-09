@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -102,6 +103,7 @@ namespace Renderer::VirtualShadowMap
         BoolVar s_PhysicalPoolExhausted("Renderer/VSM/Page Statistics/Physical Pool Exhausted", false);
         BoolVar s_RenderBudgetExceeded("Renderer/VSM/Page Statistics/Render Budget Exceeded", false);
         BoolVar s_PageCountersValid("Renderer/VSM/Page Statistics/Counters Valid", false);
+        NumVar s_AdaptiveLodBias("Renderer/VSM/Page Statistics/Adaptive LOD Bias", 0.0f);
 
         bool s_Initialized = false;
 
@@ -290,8 +292,12 @@ namespace Renderer::VirtualShadowMap
         constexpr size_t kCullQueueStateReadbackOffset =
             kRequestStatisticsReadbackOffset + kMaxShadowViews * VSM_REQUEST_STATISTICS_STRIDE;
         constexpr size_t kCullCountersReadbackOffset = kCullQueueStateReadbackOffset + sizeof(QueueState);
+        constexpr size_t kResidencyStatesReadbackOffset =
+            (kCullCountersReadbackOffset + VSM_CULL_COUNTERS_SIZE + alignof(VsmResidencyStateGpu) - 1u) &
+            ~(alignof(VsmResidencyStateGpu) - 1u);
         constexpr size_t kPageStatisticsReadbackSize =
-            kCullCountersReadbackOffset + VSM_CULL_COUNTERS_SIZE;
+            kResidencyStatesReadbackOffset + kMaxDirectionalClipmaps * sizeof(VsmResidencyStateGpu);
+        static_assert(kMaxDirectionalClipmaps <= 32u);
 
         struct PageStatisticsReadbackSlot
         {
@@ -300,6 +306,7 @@ namespace Renderer::VirtualShadowMap
             uint32_t ViewCount = 0;
             uint32_t RenderBudget = 0;
             uint32_t StreamingRetryBudget = 0;
+            uint32_t ResidencyStateMask = 0;
             uint32_t Generation = 0;
         };
 
@@ -397,6 +404,7 @@ namespace Renderer::VirtualShadowMap
             s_PhysicalPoolExhausted = statistics.PhysicalPoolExhausted;
             s_RenderBudgetExceeded = statistics.RenderBudgetExceeded;
             s_PageCountersValid = statistics.CountersValid;
+            s_AdaptiveLodBias = statistics.AdaptiveLodBias;
         }
 
         PageStatistics DecodePageStatistics(PageStatisticsReadbackSlot& slot)
@@ -461,6 +469,20 @@ namespace Renderer::VirtualShadowMap
                         VSM_REQUESTED_PAGE_COUNT_OFFSET);
             }
 
+            const uint8_t* byteData = reinterpret_cast<const uint8_t*>(data);
+            for (uint32_t stateIndex = 0u; stateIndex < kMaxDirectionalClipmaps; ++stateIndex)
+            {
+                if ((slot.ResidencyStateMask & (1u << stateIndex)) == 0u)
+                    continue;
+                VsmResidencyStateGpu residencyState{};
+                std::memcpy(
+                    &residencyState,
+                    byteData + kResidencyStatesReadbackOffset +
+                        static_cast<size_t>(stateIndex) * sizeof(VsmResidencyStateGpu),
+                    sizeof(residencyState));
+                statistics.AdaptiveLodBias = std::max(statistics.AdaptiveLodBias, residencyState.CurrentLodBias);
+            }
+
             slot.Buffer.Unmap();
 
             const uint32_t mappedPages = statistics.ReusedPages + statistics.NewPages;
@@ -509,6 +531,13 @@ namespace Renderer::VirtualShadowMap
             slot.ViewCount = static_cast<uint32_t>(s_Views.size());
             slot.RenderBudget = s_PageStatisticsRenderBudget;
             slot.StreamingRetryBudget = s_PageStatisticsStreamingRetryBudget;
+            uint32_t residencyStateMask = 0u;
+            for (const DirectionalVsmClipmapGpu& clipmap : s_DirectionalClipmapsGpuData)
+            {
+                if (clipmap.ResidencyStateIndex < kMaxDirectionalClipmaps)
+                    residencyStateMask |= (1u << clipmap.ResidencyStateIndex);
+            }
+            slot.ResidencyStateMask = residencyStateMask;
             slot.Generation = s_PageStatisticsGeneration;
 
             GraphicsContext& context = GraphicsContext::Begin(L"VSM Page Statistics Readback");
@@ -517,6 +546,7 @@ namespace Renderer::VirtualShadowMap
             context.TransitionResource(s_RequestStatisticsGpu, D3D12_RESOURCE_STATE_COPY_SOURCE);
             context.TransitionResource(s_CullResources.QueueStateGpu, D3D12_RESOURCE_STATE_COPY_SOURCE);
             context.TransitionResource(s_CullResources.CountersGpu, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            context.TransitionResource(s_ResidencyStatesGpu, D3D12_RESOURCE_STATE_COPY_SOURCE);
             context.CopyBufferRegion(
                 slot.Buffer,
                 kManagementStatisticsReadbackOffset,
@@ -547,6 +577,12 @@ namespace Renderer::VirtualShadowMap
                 s_CullResources.CountersGpu,
                 0,
                 VSM_CULL_COUNTERS_SIZE);
+            context.CopyBufferRegion(
+                slot.Buffer,
+                kResidencyStatesReadbackOffset,
+                s_ResidencyStatesGpu,
+                0,
+                kMaxDirectionalClipmaps * sizeof(VsmResidencyStateGpu));
             context.TransitionResource(s_PageManagementCountersGpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             context.TransitionResource(
                 s_PhysicalPageRenderCountersGpu,
@@ -554,6 +590,7 @@ namespace Renderer::VirtualShadowMap
             context.TransitionResource(s_RequestStatisticsGpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             context.TransitionResource(s_CullResources.QueueStateGpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             context.TransitionResource(s_CullResources.CountersGpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            context.TransitionResource(s_ResidencyStatesGpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             slot.FenceValue = context.Finish();
         }
 
@@ -1821,6 +1858,7 @@ namespace Renderer::VirtualShadowMap
 
         clearBuffer(s_ShadowViewsGpu);
         clearBuffer(s_DirectionalClipmapsGpu);
+        clearBuffer(s_ResidencyStatesGpu);
         clearBuffer(s_DirectionalAddressesGpu);
         clearBuffer(s_ProjectionsGpu);
         clearBuffer(s_PageRequestMaskGpu);
