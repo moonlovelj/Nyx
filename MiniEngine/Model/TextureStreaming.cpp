@@ -6,6 +6,7 @@
 #include "../Core/CommandListManager.h"
 #include "../Core/EngineTuning.h"
 #include "../Core/GraphicsCore.h"
+#include "../Core/TemporalEffects.h"
 #include "../Core/Util/CommandLineArg.h"
 
 #include <algorithm>
@@ -28,15 +29,50 @@ namespace TextureStreaming
     namespace
     {
         using Clock = std::chrono::steady_clock;
-
-        constexpr uint32_t kDefaultTilesPerHeap = 128u; // 8 MiB per heap chunk (128 * 64 KiB)
-        constexpr uint32_t kAmpleEvictAgeFrames = 120u;
-        constexpr uint32_t kTightEvictAgeFrames = 60u;
-        constexpr uint32_t kDrainingColdEvictAgeFrames = 15u;
-        constexpr uint32_t kMaxTileRelocationsPerFrame = 32u; // 2 MiB GPU scratch buffer (32 * 64 KiB)
-        constexpr auto kEmptyHeapRetireDelay = std::chrono::seconds(5);
-
         using MemoryPressure = Graphics::VideoMemoryPressure;
+
+        // Core pipeline constants (not derivable from runtime tuning vars)
+        constexpr uint32_t kDefaultTilesPerHeap = 128u;               // 8 MiB per heap chunk (128 * 64 KiB)
+        constexpr uint32_t kDefaultMaxUploadsPerFrame = 128u;         // 8 MiB/frame (matches 1-heap/frame growth cap)
+        constexpr uint32_t kDefaultMaxFeedbackTexturesPerFrame = 1024u;
+        constexpr uint32_t kMaxTileRelocationsPerFrame = 64u;         // 4 MiB GPU scratch buffer (64 * 64 KiB)
+        constexpr float    kMaxAdaptiveMipBias = 4.0f;
+        constexpr uint32_t kFailedTileRetryCooldownFrames = 30u;
+
+        // All VRAM-pressure-dependent streaming policies in one table
+        struct PressurePolicy
+        {
+            uint32_t ColdEvictAgeFrames;     // Frame age before proactive cold eviction
+            uint32_t MinUnusedCollections;   // Consecutive empty feedback cycles required
+            uint32_t ProactiveEvictBudget;   // Step A cold unmap budget per frame
+            uint32_t CompactionMarginHeaps;  // Spare headroom (in heaps) before draining
+            uint32_t EmptyHeapRetireSeconds; // Delay before retiring an empty heap
+            uint32_t MaxRetiresPerFrame;     // Max empty heaps retired / destroyed per frame
+            float    BiasDeltaPerFrame;      // Adaptive Mip Bias step (negative = relax, positive = raise)
+        };
+
+        constexpr PressurePolicy kPressurePolicies[3] = {
+            //                     Age  Unused  Proactive  MarginHeaps  RetireSec  MaxRetires  BiasDelta
+            /* Ample      */ {     60u,    2u,       256u,          4u,        3u,         1u,   -0.005f },
+            /* Tight      */ {     16u,    1u,       256u,          1u,        1u,         1u,    0.040f },
+            /* OverBudget */ {      0u,    1u,       512u,          0u,        0u,         4u,    0.100f },
+        };
+
+        constexpr const PressurePolicy& GetPressurePolicy(MemoryPressure pressure)
+        {
+            switch (pressure)
+            {
+            case MemoryPressure::Tight:      return kPressurePolicies[1];
+            case MemoryPressure::OverBudget: return kPressurePolicies[2];
+            case MemoryPressure::Ample:
+            default:                         return kPressurePolicies[0];
+            }
+        }
+
+        constexpr uint32_t ComputeMaxPendingIoReads(uint32_t maxUploadsPerFrame)
+        {
+            return std::clamp(maxUploadsPerFrame * 4u, 128u, 512u);
+        }
 
         struct TileSlotRef
         {
@@ -155,11 +191,10 @@ namespace TextureStreaming
             bool Initialized = false;
             ID3D12Device* Device = nullptr;
             uint32_t TilesPerHeap = kDefaultTilesPerHeap;
-            uint32_t MaxTileUploadsPerFrame = 32u;
-            uint32_t MaxTileEvictionsPerFrame = 32u;
-            uint32_t MaxPendingIoReads = 128u;
-            uint32_t MaxFeedbackTexturesPerFrame = 256u; // 0 = unlimited
-            uint32_t FailedTileRetryCooldownFrames = 30u;
+            uint32_t MaxTileUploadsPerFrame = kDefaultMaxUploadsPerFrame;
+            uint32_t MaxPendingIoReads = ComputeMaxPendingIoReads(kDefaultMaxUploadsPerFrame);
+            uint32_t MaxFeedbackTexturesPerFrame = kDefaultMaxFeedbackTexturesPerFrame; // 0 = unlimited
+            uint32_t FailedTileRetryCooldownFrames = kFailedTileRetryCooldownFrames;
 
             std::vector<HeapChunk> Heaps;
             uint32_t ActiveHeapCount = 0u;
@@ -335,13 +370,8 @@ namespace TextureStreaming
                 {
                     HeapChunk& h = Heaps[i];
                     if (!h.IsActive() || !h.Draining) continue;
-                    if (h.IsCompletelyEmpty(TilesPerHeap))
-                    {
-                        h.Draining = false;
-                        break;
-                    }
                     const uint32_t live = h.LiveTileCount(TilesPerHeap);
-                    if (live > CountRelocationTargetFreeSlots(i, /*includeDeferred=*/true))
+                    if (live == 0u || live > CountRelocationTargetFreeSlots(i, /*includeDeferred=*/true))
                     {
                         h.Draining = false;
                         break;
@@ -365,7 +395,7 @@ namespace TextureStreaming
                 if (candidate == UINT32_MAX || candidateLive >= TilesPerHeap)
                     return UINT16_MAX;
 
-                const uint32_t margin = (pressure == MemoryPressure::OverBudget) ? 0u : (TilesPerHeap * 4u);
+                const uint32_t margin = TilesPerHeap * GetPressurePolicy(pressure).CompactionMarginHeaps;
                 if (CountRelocationTargetFreeSlots(candidate, /*includeDeferred=*/false) < candidateLive + margin)
                     return UINT16_MAX;
 
@@ -413,28 +443,36 @@ namespace TextureStreaming
 
             void RetireEmptyHeaps(Clock::time_point now, MemoryPressure pressure)
             {
-                // Spread retired heap destruction across frames (at most one per frame).
+                const PressurePolicy& policy = GetPressurePolicy(pressure);
+                const uint32_t maxPerFrame = policy.MaxRetiresPerFrame;
+
+                // Spread retired heap destruction across frames (up to maxPerFrame per frame).
+                uint32_t destroyed = 0u;
                 for (HeapChunk& h : Heaps)
                 {
                     if (h.RetireFence != 0u && Graphics::g_CommandManager.IsFenceComplete(h.RetireFence))
                     {
                         h.RetiredHeap.Reset();
                         h.RetireFence = 0u;
-                        break;
+                        if (++destroyed >= maxPerFrame)
+                            break;
                     }
                 }
 
                 if (ActiveHeapCount <= 1u)
                     return;
 
-                // Retire tail-most completely empty heap first; keep at least 1 active heap.
-                for (size_t i = Heaps.size(); i-- > 0u;)
+                const auto retireDelay = std::chrono::seconds(policy.EmptyHeapRetireSeconds);
+
+                // Retire tail-most completely empty heaps first; keep at least 1 active heap.
+                uint32_t retired = 0u;
+                for (size_t i = Heaps.size(); i-- > 0u && ActiveHeapCount > 1u;)
                 {
                     HeapChunk& h = Heaps[i];
                     if (!h.IsCompletelyEmpty(TilesPerHeap))
                         continue;
-                    if (pressure != MemoryPressure::OverBudget &&
-                        (h.EmptySince == Clock::time_point{} || now - h.EmptySince < kEmptyHeapRetireDelay))
+                    if (retireDelay.count() > 0 &&
+                        (h.EmptySince == Clock::time_point{} || now - h.EmptySince < retireDelay))
                         continue;
 
                     TotalFreeSlots -= TilesPerHeap;
@@ -445,7 +483,8 @@ namespace TextureStreaming
                     h.Draining = false;
                     h.RetireFence = Graphics::g_CommandManager.GetGraphicsQueue().IncrementFence();
                     h.RetiredHeap = std::move(h.Heap);
-                    break;
+                    if (++retired >= maxPerFrame)
+                        break;
                 }
             }
 
@@ -800,10 +839,10 @@ namespace TextureStreaming
                 Device = device;
                 TilesPerHeap = tilesPerHeap;
                 MaxTileUploadsPerFrame = std::max(1u, maxUploads);
-                MaxTileEvictionsPerFrame = MaxTileUploadsPerFrame;
+                MaxPendingIoReads = ComputeMaxPendingIoReads(MaxTileUploadsPerFrame);
                 MaxFeedbackTexturesPerFrame = maxFeedbackTexturesPerFrame;
                 workerThreads = (workerThreads == 0u)
-                    ? std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 8u)
+                    ? std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 8u)
                     : std::clamp(workerThreads, 1u, 8u);
 
                 Heaps.clear();
@@ -927,7 +966,7 @@ namespace TextureStreaming
             {
                 MaxFeedbackTexturesPerFrame = maxFeedbackTexturesPerFrame;
                 MaxTileUploadsPerFrame = std::max(1u, maxUploads);
-                MaxTileEvictionsPerFrame = MaxTileUploadsPerFrame;
+                MaxPendingIoReads = ComputeMaxPendingIoReads(MaxTileUploadsPerFrame);
                 Collector.SetMaxTexturesPerCapture(MaxFeedbackTexturesPerFrame);
             }
 
@@ -945,7 +984,11 @@ namespace TextureStreaming
 
                 Graphics::VideoMemoryInfo memInfo{};
                 const MemoryPressure pressure = Graphics::QueryVideoMemoryPressure(&memInfo);
-                PressureBias.Update(memInfo, pressure, enableAdaptiveMipBias, cullFrozen, 4.0f);
+                const PressurePolicy& policy = GetPressurePolicy(pressure);
+                PressureBias.Update(memInfo, pressure, enableAdaptiveMipBias, cullFrozen, kMaxAdaptiveMipBias,
+                    GetPressurePolicy(MemoryPressure::Tight).BiasDeltaPerFrame,
+                    GetPressurePolicy(MemoryPressure::OverBudget).BiasDeltaPerFrame,
+                    -GetPressurePolicy(MemoryPressure::Ample).BiasDeltaPerFrame);
 
                 std::vector<FeedbackReadbackResult> polled;
                 if (Collector.PollCompletedFeedback(polled))
@@ -1009,9 +1052,18 @@ namespace TextureStreaming
                 UpdateDrainingHeap(pressure);
 
                 // A. Every frame (regardless of uploads), proactively evict cold pages according to VRAM watermark.
+                // Never evict pages still inside the active TAA/DLSS jitter + feedback rotation + readback window (even under OverBudget).
                 {
-                    const uint32_t proactiveBudget = (pressure == MemoryPressure::OverBudget)
-                        ? (MaxTileEvictionsPerFrame * 2u) : MaxTileEvictionsPerFrame;
+                    const uint32_t jitterPeriod = ::TemporalEffects::GetFrameState().sequenceLength;
+                    const uint32_t feedbackRotation =
+                        (MaxFeedbackTexturesPerFrame == 0u || Textures.size() <= MaxFeedbackTexturesPerFrame)
+                        ? 1u
+                        : static_cast<uint32_t>((Textures.size() + MaxFeedbackTexturesPerFrame - 1u) / MaxFeedbackTexturesPerFrame);
+                    const uint32_t minSafeAge = jitterPeriod + feedbackRotation + kFeedbackReadbackSlotCount * 2u;
+                    const uint32_t coldEvictAge = std::max(policy.ColdEvictAgeFrames, minSafeAge);
+                    const uint32_t proactiveBudget = std::max(MaxTileUploadsPerFrame, policy.ProactiveEvictBudget);
+                    const uint32_t drainingColdAge = std::max(
+                        GetPressurePolicy(MemoryPressure::Tight).ColdEvictAgeFrames, minSafeAge);
                     using ColdKey = std::tuple<bool, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t>;
                     std::vector<ColdKey> coldCandidates;
 
@@ -1023,10 +1075,8 @@ namespace TextureStreaming
                         const bool inDrainingHeap = Heaps[t.Slot.HeapIdx].Draining;
                         const uint64_t ageFrames = (FrameCounter > t.LastUsedFrame) ? (FrameCounter - t.LastUsedFrame) : 0u;
                         const bool eligible =
-                            (pressure == MemoryPressure::OverBudget) ||
-                            (pressure == MemoryPressure::Tight && ageFrames > kTightEvictAgeFrames) ||
-                            (inDrainingHeap && ageFrames > kDrainingColdEvictAgeFrames) ||
-                            (t.UnusedCollections >= 2u && ageFrames > kAmpleEvictAgeFrames);
+                            (t.UnusedCollections >= policy.MinUnusedCollections && ageFrames > coldEvictAge) ||
+                            (inDrainingHeap && ageFrames > drainingColdAge);
                         if (eligible)
                             coldCandidates.emplace_back(inDrainingHeap, t.UnusedCollections, ~t.Coord.MipLevel, ~t.LastTouchedTick, ref.TexIdx, ref.FlatIdx);
                     }
@@ -1093,6 +1143,8 @@ namespace TextureStreaming
                         tex.TileResidentFlags[r.FlatTileIdx] = 1u;
                         markMinMipDirty(r.ManagedTexIdx);
                         if (tile.UnusedCollections == 0u && hotWaiting > 0u) --hotWaiting;
+                        tile.LastUsedFrame = FrameCounter;
+                        tile.UnusedCollections = 0u;
                         uploads.push_back({ r.ManagedTexIdx, r.FlatTileIdx, slot, r.ValidBytes, std::move(r.StagingBuffer) });
                         continue;
                     }
@@ -1111,7 +1163,7 @@ namespace TextureStreaming
                     }
 
                     const size_t inFlightReclaim = DeferredFreeSlots.size() + PendingEvictedThisFrame.size();
-                    const bool canEvictMore = (demandEvictions < MaxTileEvictionsPerFrame && inFlightReclaim < hotWaiting);
+                    const bool canEvictMore = (demandEvictions < MaxTileUploadsPerFrame && inFlightReclaim < hotWaiting);
                     if (!canEvictMore && inFlightReclaim > 0u)
                     {
                         remaining.push_back(std::move(r));
@@ -1120,7 +1172,7 @@ namespace TextureStreaming
 
                     if (!demandVictimsBuilt)
                     {
-                        CollectEvictionVictims(MaxTileEvictionsPerFrame, demandVictims);
+                        CollectEvictionVictims(MaxTileUploadsPerFrame, demandVictims);
                         demandVictimsBuilt = true;
                     }
 
@@ -1167,7 +1219,6 @@ namespace TextureStreaming
                             continue;
                         ManagedTile& tile = Textures[sr.TexIdx].Tiles[sr.FlatIdx];
                         if (tile.State != TileState::Mapped ||
-                            tile.UnusedCollections > 0u ||
                             tile.Slot.HeapIdx != sr.SrcSlot.HeapIdx ||
                             tile.Slot.SlotIdx != sr.SrcSlot.SlotIdx ||
                             !Heaps[sr.SrcSlot.HeapIdx].Draining)
@@ -1200,7 +1251,8 @@ namespace TextureStreaming
                         const ResidentRef owner = dh.SlotOwners[slotIdx];
                         if (!owner.IsValid()) continue;
                         ManagedTile& tile = Textures[owner.TexIdx].Tiles[owner.FlatIdx];
-                        if (tile.State != TileState::Mapped || tile.UnusedCollections > 0u) continue;
+                        if (tile.State != TileState::Mapped) continue;
+                        if (tile.UnusedCollections > 0u && tile.LastUsedFrame != FrameCounter) continue;
                         if (!EnsureRelocateScratchBuffer()) break;
                         const uint32_t scratchSlot = static_cast<uint32_t>(relocateReads.size());
                         StagedRelocations.push_back({ owner.TexIdx, owner.FlatIdx, tile.Slot, scratchSlot });
@@ -1353,8 +1405,10 @@ namespace TextureStreaming
 
         BoolVar s_EnableVirtualTexturing("Renderer/Virtual Texturing/Enable", true);
         BoolVar s_VtAdaptiveMipBias("Renderer/Virtual Texturing/Adaptive Mip Bias", true);
-        IntVar s_VtMaxUploadsPerFrame("Renderer/Virtual Texturing/Max Uploads Per Frame", 32, 1, 256, 4);
-        IntVar s_VtMaxFeedbackTexturesPerFrame("Renderer/Virtual Texturing/Max Feedback Textures Per Frame", 256, 0, 4096, 32);
+        IntVar s_VtMaxUploadsPerFrame("Renderer/Virtual Texturing/Max Uploads Per Frame",
+            static_cast<int32_t>(kDefaultMaxUploadsPerFrame), 1, 256, 8);
+        IntVar s_VtMaxFeedbackTexturesPerFrame("Renderer/Virtual Texturing/Max Feedback Textures Per Frame",
+            static_cast<int32_t>(kDefaultMaxFeedbackTexturesPerFrame), 0, 4096, 64);
 
         bool s_CheckedVtCommandLine = false;
         TextureStreamer s_Streamer;
