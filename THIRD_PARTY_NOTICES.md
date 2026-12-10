@@ -32,7 +32,7 @@ notices are available under `Packages/` after NuGet restore.
 | [DirectXMath](https://github.com/microsoft/DirectXMath), supplied by the Windows SDK | [MIT](https://github.com/microsoft/DirectXMath/blob/main/LICENSE) |
 | [zlib](https://zlib.net/) | zlib license, retained in the package's `zlib.h` |
 | [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/) | 1.0.210209001: Microsoft Software License Terms; 1.0.240308001: MIT. See each package's `license.txt`. |
-| [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.616.1) | Microsoft terms for the runtime (`LICENSE.txt`); MIT for code covered by `LICENSE-CODE.txt` |
+| [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0) | Microsoft terms for the runtime (`LICENSE.txt`); MIT for code covered by `LICENSE-CODE.txt` |
 
 ## Adapted Rendering Code
 
