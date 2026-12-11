@@ -13,9 +13,12 @@
 
 #include "pch.h"
 #include "GraphicsCore.h"
+#include "GpuMemory.h"
 #include "GameCore.h"
 #include "BufferManager.h"
 #include "GpuTimeManager.h"
+#include "IBL.h"
+#include "TextureManager.h"
 #include "PostEffects.h"
 #include "SSAO.h"
 #include "XeGTAO.h"
@@ -56,17 +59,15 @@ namespace Graphics
     bool g_bVirtualTexturingSupported = false;
 
     ID3D12Device2* g_Device = nullptr;
-    static ComPtr<IDXGIAdapter3> s_MemoryAdapter;
     static uint64_t s_DedicatedVideoMemory = 0;
 
     bool QueryVideoMemoryInfo(VideoMemoryInfo& info)
     {
         info = {};
-        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
-        if (!s_MemoryAdapter || FAILED(s_MemoryAdapter->QueryVideoMemoryInfo(
-            0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)))
+        GpuMemory::BudgetStats budget{};
+        if (!GpuMemory::IsInitialized() || !GpuMemory::GetBudgetStats(budget))
             return false;
-        info = {s_DedicatedVideoMemory, memory.Budget, memory.CurrentUsage};
+        info = {s_DedicatedVideoMemory, budget.LocalBudgetBytes, budget.LocalUsageBytes};
         return true;
     }
 
@@ -419,9 +420,7 @@ void Graphics::Initialize(bool RequireDXRSupport)
     }
 #endif	
 
-    // Retain the adapter selected for the device, including the WARP fallback.
-    if (FAILED(pAdapter.As(&s_MemoryAdapter)))
-        Utility::Print("Video memory budget queries are unavailable.\n");
+    // Retain dedicated VRAM capacity of the selected adapter (including WARP fallback).
     DXGI_ADAPTER_DESC1 adapterDesc{};
     pAdapter->GetDesc1(&adapterDesc);
     s_DedicatedVideoMemory = adapterDesc.DedicatedVideoMemory;
@@ -529,6 +528,8 @@ void Graphics::Initialize(bool RequireDXRSupport)
     g_bUnalignedBlockTexturesSupported = QueryUnalignedBlockTexturesSupported(g_Device);
     Utility::Printf("D3D12 UnalignedBlockTexturesSupported: %s\n", g_bUnalignedBlockTexturesSupported ? "true" : "false");
 
+    GpuMemory::Initialize(g_Device, pAdapter.Get());
+
     g_CommandManager.Create(g_Device);
 
     // Common state was moved to GraphicsCommon.*
@@ -556,6 +557,8 @@ void Graphics::Shutdown( void )
     RootSignature::DestroyAll();
     DescriptorAllocator::DestroyAll();
 
+    IBL::Shutdown();
+    TextureManager::Shutdown();
     DestroyCommonState();
     DestroyRenderingBuffers();
     TemporalEffects::Shutdown();
@@ -565,6 +568,7 @@ void Graphics::Shutdown( void )
     // Legacy text/graph UI disabled in favor of ImGui.
     ParticleEffectManager::Shutdown();
     Display::Shutdown();
+    GpuMemory::Shutdown();
 
 #if defined(_GAMING_DESKTOP) && defined(_DEBUG)
     ID3D12DebugDevice* debugInterface;
@@ -575,7 +579,6 @@ void Graphics::Shutdown( void )
     }
 #endif
 
-    s_MemoryAdapter.Reset();
     s_DedicatedVideoMemory = 0;
     g_bUnalignedBlockTexturesSupported = false;
     g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;

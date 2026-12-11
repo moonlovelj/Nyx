@@ -5,6 +5,8 @@
 #include <optional>
 #include <string>
 
+namespace D3D12MA { class Allocation; }
+
 namespace Graphics
 {
     struct NyxVtLoadOptions
@@ -38,6 +40,7 @@ namespace Graphics
         uint32_t textureId,
         const NyxVtLoadOptions& options,
         ID3D12Resource** outTexture,
+        D3D12MA::Allocation** outAllocation,
         D3D12_CPU_DESCRIPTOR_HANDLE srvHandle,
         NyxVtLoadResult* outResult = nullptr,
         std::string* outError = nullptr);

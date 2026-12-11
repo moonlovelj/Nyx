@@ -17,6 +17,7 @@ under their own licenses.
 | [Slang](https://github.com/shader-slang/slang) | Apache-2.0 WITH LLVM-exception | [LICENSE](MiniEngine/ThirdParty/Slang/LICENSE) |
 | [NVIDIA DLSS / NGX SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16), optional | NVIDIA RTX SDKs License | [LICENSE.txt](MiniEngine/ThirdParty/DLSS/LICENSE.txt) |
 | [DXC](https://github.com/microsoft/DirectXShaderCompiler) | MIT, LLVM/NCSA, Microsoft terms | [MIT](MiniEngine/ThirdParty/DXC/LICENSE-MIT.txt), [LLVM](MiniEngine/ThirdParty/DXC/LICENSE-LLVM.txt), [Microsoft](MiniEngine/ThirdParty/DXC/LICENSE-MS.txt) |
+| [AMD D3D12 Memory Allocator (v3.3.1)](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) | MIT | [LICENSE.txt](MiniEngine/ThirdParty/D3D12MA/LICENSE.txt) |
 
 ## SDK and NuGet Dependencies
 

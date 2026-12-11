@@ -22,6 +22,7 @@
 #include "GraphicsCore.h"
 #include "Math/Random.h"
 #include "ParticleEffectManager.h"
+#include "GpuMemory.h"
 #include "ParticleEffect.h"
 #include "ParticleEffectProperties.h"
 #include <mutex>
@@ -205,21 +206,21 @@ namespace
         TexDesc.DepthOrArraySize = 16;
         TexDesc.MipLevels = 4;
         TexDesc.SampleDesc.Count = 1;
-        TexDesc.Alignment = 0x10000;
+        TexDesc.Alignment = 0;
 
-        D3D12_HEAP_PROPERTIES HeapProps = {};
-        HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-        HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        HeapProps.CreationNodeMask = 1;
-        HeapProps.VisibleNodeMask = 1;
-
+        D3D12MA::Allocation* texAlloc = nullptr;
         ID3D12Resource* tex = nullptr;
-        ASSERT_SUCCEEDED(g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE,
-            &TexDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&tex)));
-        tex->SetName(L"Particle TexArray");
-        TextureArray = GpuResource(tex, D3D12_RESOURCE_STATE_COPY_DEST);
-        tex->Release();
+        ASSERT_SUCCEEDED(GpuMemory::CreateTexture(
+            g_Device,
+            TexDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,
+            GpuMemoryPool::Default,
+            D3D12MA::ALLOCATION_FLAG_NONE,
+            &texAlloc,
+            &tex,
+            L"Particle TexArray"));
+        TextureArray.Attach(tex, texAlloc, D3D12_RESOURCE_STATE_COPY_DEST);
 
         D3D12_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
         SRVDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;

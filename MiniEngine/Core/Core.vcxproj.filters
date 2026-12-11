@@ -504,7 +504,9 @@
     <ClCompile Include="FileUtility.cpp" />
     <ClCompile Include="FXAA.cpp" />
     <ClCompile Include="GameCore.cpp" />
+    <ClCompile Include="..\ThirdParty\D3D12MA\src\D3D12MemAlloc.cpp" />
     <ClCompile Include="GpuBuffer.cpp" />
+    <ClCompile Include="GpuMemory.cpp" />
     <ClCompile Include="GpuTimeManager.cpp" />
     <ClCompile Include="GraphicsCommon.cpp" />
     <ClCompile Include="GraphicsCore.cpp" />
@@ -576,7 +578,9 @@
     <ClInclude Include="DepthOfField.h" />
     <ClInclude Include="DynamicDescriptorHeap.h" />
     <ClInclude Include="DescriptorHeap.h" />
+    <ClInclude Include="..\ThirdParty\D3D12MA\include\D3D12MemAlloc.h" />
     <ClInclude Include="GpuBuffer.h" />
+    <ClInclude Include="GpuMemory.h" />
     <ClInclude Include="EngineProfiling.h" />
     <ClInclude Include="EsramAllocator.h" />
     <ClInclude Include="FileUtility.h" />
@@ -750,6 +754,7 @@
     <None Include="Shaders\MonteCarlo.hlsli">
       <Filter>Shaders</Filter>
     </None>
+    <Natvis Include="..\ThirdParty\D3D12MA\src\D3D12MemAlloc.natvis" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Shaders">

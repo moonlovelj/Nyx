@@ -14,6 +14,7 @@
 
 #include "pch.h"
 #include "LinearAllocator.h"
+#include "GpuMemory.h"
 #include "GraphicsCore.h"
 #include "CommandListManager.h"
 #include <thread>
@@ -82,14 +83,24 @@ void LinearAllocatorPageManager::FreeLargePages( uint64_t FenceValue, const vect
     }
 }
 
+void LinearAllocatorPageManager::Destroy( void )
+{
+    lock_guard<mutex> LockGuard(m_Mutex);
+
+    while (!m_DeletionQueue.empty())
+    {
+        delete m_DeletionQueue.front().second;
+        m_DeletionQueue.pop();
+    }
+    while (!m_RetiredPages.empty())
+        m_RetiredPages.pop();
+    while (!m_AvailablePages.empty())
+        m_AvailablePages.pop();
+    m_PagePool.clear();
+}
+
 LinearAllocationPage* LinearAllocatorPageManager::CreateNewPage( size_t PageSize  )
 {
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
     D3D12_RESOURCE_DESC ResourceDesc;
     ResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     ResourceDesc.Alignment = 0;
@@ -101,30 +112,46 @@ LinearAllocationPage* LinearAllocatorPageManager::CreateNewPage( size_t PageSize
     ResourceDesc.SampleDesc.Quality = 0;
     ResourceDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
+    D3D12_HEAP_TYPE HeapType;
     D3D12_RESOURCE_STATES DefaultUsage;
 
     if (m_AllocationType == kGpuExclusive)
     {
-        HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        HeapType = D3D12_HEAP_TYPE_DEFAULT;
         ResourceDesc.Width = PageSize == 0 ? kGpuAllocatorPageSize : PageSize;
         ResourceDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         DefaultUsage = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
     else
     {
-        HeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+        HeapType = D3D12_HEAP_TYPE_UPLOAD;
         ResourceDesc.Width = PageSize == 0 ? kCpuAllocatorPageSize : PageSize;
         ResourceDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
         DefaultUsage = D3D12_RESOURCE_STATE_GENERIC_READ;
     }
 
-    ID3D12Resource* pBuffer;
-    ASSERT_SUCCEEDED( g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE,
-        &ResourceDesc, DefaultUsage, nullptr, MY_IID_PPV_ARGS(&pBuffer)) );
+    // One-off large pages (PageSize != 0, from AllocateLargePage) are always committed so
+    // temporary allocations > m_PageSize never interleave with permanent 2 MiB pages in shared
+    // 64 MiB UPLOAD blocks and are reclaimed immediately once their fence completes.
+    const D3D12MA::ALLOCATION_FLAGS allocFlags =
+        (PageSize != 0)
+        ? D3D12MA::ALLOCATION_FLAG_COMMITTED
+        : D3D12MA::ALLOCATION_FLAG_NONE;
 
-    pBuffer->SetName(L"LinearAllocator Page");
+    D3D12MA::Allocation* pAllocation = nullptr;
+    ID3D12Resource* pBuffer = nullptr;
+    ASSERT_SUCCEEDED(GpuMemory::CreateBuffer(
+        g_Device,
+        ResourceDesc,
+        DefaultUsage,
+        HeapType,
+        GpuMemoryPool::Default,
+        allocFlags,
+        &pAllocation,
+        &pBuffer,
+        L"LinearAllocator Page"));
 
-    return new LinearAllocationPage(pBuffer, DefaultUsage);
+    return new LinearAllocationPage(pBuffer, DefaultUsage, pAllocation, m_AllocationType == kCpuWritable);
 }
 
 void LinearAllocator::CleanupUsedPages( uint64_t FenceID )
@@ -150,7 +177,7 @@ DynAlloc LinearAllocator::AllocateLargePage(size_t SizeInBytes)
 
     DynAlloc ret(*OneOff, 0, SizeInBytes);
     ret.DataPtr = OneOff->m_CpuVirtualAddress;
-    ret.GpuAddress = OneOff->m_GpuVirtualAddress;
+    ret.GpuAddress = OneOff->GetGpuVirtualAddress();
 
     return ret;
 }
@@ -184,8 +211,10 @@ DynAlloc LinearAllocator::Allocate(size_t SizeInBytes, size_t Alignment)
     }
 
     DynAlloc ret(*m_CurPage, m_CurOffset, AlignedSize);
-    ret.DataPtr = (uint8_t*)m_CurPage->m_CpuVirtualAddress + m_CurOffset;
-    ret.GpuAddress = m_CurPage->m_GpuVirtualAddress + m_CurOffset;
+    ret.DataPtr = (m_CurPage->m_CpuVirtualAddress != nullptr)
+        ? ((uint8_t*)m_CurPage->m_CpuVirtualAddress + m_CurOffset)
+        : nullptr;
+    ret.GpuAddress = m_CurPage->GetGpuVirtualAddress() + m_CurOffset;
 
     m_CurOffset += AlignedSize;
 

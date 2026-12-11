@@ -90,16 +90,17 @@ namespace TextureStreaming
 
         struct HeapChunk
         {
-            Microsoft::WRL::ComPtr<ID3D12Heap> Heap;
+            Microsoft::WRL::ComPtr<D3D12MA::Allocation> Allocation;
             std::vector<uint16_t> FreeSlots;
             std::vector<ResidentRef> SlotOwners;
             uint32_t PendingDeferredCount = 0u;
             Clock::time_point EmptySince{};
             uint64_t RetireFence = 0u;
-            Microsoft::WRL::ComPtr<ID3D12Heap> RetiredHeap;
+            Microsoft::WRL::ComPtr<D3D12MA::Allocation> RetiredAllocation;
             bool Draining = false;
 
-            bool IsActive() const { return Heap != nullptr; }
+            ID3D12Heap* GetHeap() const { return Allocation != nullptr ? Allocation->GetHeap() : nullptr; }
+            bool IsActive() const { return Allocation != nullptr; }
             size_t EffectiveFreeSlotCount() const { return FreeSlots.size() + PendingDeferredCount; }
             uint32_t LiveTileCount(uint32_t tilesPerHeap) const
             {
@@ -265,8 +266,14 @@ namespace TextureStreaming
                 if (idx >= UINT16_MAX)
                     return UINT16_MAX;
 
-                Microsoft::WRL::ComPtr<ID3D12Heap> heap;
-                const HRESULT hr = Detail::CreateDefaultTextureTileHeap(Device, TilesPerHeap, heap);
+                const std::wstring heapName = L"VT Physical Page Pool Heap #" + std::to_wstring(idx);
+                Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
+                const HRESULT hr = Detail::CreateDefaultTextureTileHeap(
+                    Device,
+                    TilesPerHeap,
+                    ::GpuMemoryPool::VtPhysicalTilePool,
+                    allocation,
+                    heapName.c_str());
                 if (FAILED(hr))
                 {
                     if (hr != LastHeapAllocResult)
@@ -274,13 +281,17 @@ namespace TextureStreaming
                     LastHeapAllocResult = hr;
                     return UINT16_MAX;
                 }
+                ASSERT(allocation != nullptr && allocation->GetHeap() != nullptr && allocation->GetOffset() == 0u,
+                    "VtPhysicalTilePool (ALWAYS_COMMITTED) must allocate a dedicated ID3D12Heap at offset 0.");
                 LastHeapAllocResult = S_OK;
-                heap->SetName((L"VT Physical Page Pool Heap #" + std::to_wstring(idx)).c_str());
+#ifndef RELEASE
+                allocation->GetHeap()->SetName(heapName.c_str());
+#endif
 
                 if (idx == Heaps.size())
                     Heaps.emplace_back();
                 HeapChunk& chunk = Heaps[idx];
-                chunk.Heap = std::move(heap);
+                chunk.Allocation = std::move(allocation);
                 chunk.FreeSlots.resize(TilesPerHeap);
                 for (uint32_t i = 0u; i < TilesPerHeap; ++i)
                     chunk.FreeSlots[i] = static_cast<uint16_t>(TilesPerHeap - 1u - i);
@@ -345,16 +356,22 @@ namespace TextureStreaming
                 if (Device == nullptr)
                     return false;
 
-                const D3D12_HEAP_PROPERTIES heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
                 const D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(
                     static_cast<UINT64>(kMaxTileRelocationsPerFrame) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
+                Microsoft::WRL::ComPtr<D3D12MA::Allocation> alloc;
                 Microsoft::WRL::ComPtr<ID3D12Resource> buf;
-                if (FAILED(Device->CreateCommittedResource(
-                    &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                    D3D12_RESOURCE_STATE_COMMON, nullptr, MY_IID_PPV_ARGS(&buf))))
+                if (FAILED(::GpuMemory::CreateBuffer(
+                    Device,
+                    desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    ::GpuMemoryPool::Default,
+                    D3D12MA::ALLOCATION_FLAG_NONE,
+                    alloc.GetAddressOf(),
+                    buf.GetAddressOf(),
+                    L"VT Tile Relocation Scratch Buffer")))
                     return false;
-                buf->SetName(L"VT Tile Relocation Scratch Buffer");
-                RelocateScratchBuffer = GpuResource(buf.Get(), D3D12_RESOURCE_STATE_COMMON);
+                RelocateScratchBuffer.Attach(buf.Detach(), alloc.Detach(), D3D12_RESOURCE_STATE_COMMON);
                 return true;
             }
 
@@ -452,7 +469,7 @@ namespace TextureStreaming
                 {
                     if (h.RetireFence != 0u && Graphics::g_CommandManager.IsFenceComplete(h.RetireFence))
                     {
-                        h.RetiredHeap.Reset();
+                        h.RetiredAllocation.Reset();
                         h.RetireFence = 0u;
                         if (++destroyed >= maxPerFrame)
                             break;
@@ -482,7 +499,7 @@ namespace TextureStreaming
                     h.EmptySince = {};
                     h.Draining = false;
                     h.RetireFence = Graphics::g_CommandManager.GetGraphicsQueue().IncrementFence();
-                    h.RetiredHeap = std::move(h.Heap);
+                    h.RetiredAllocation = std::move(h.Allocation);
                     if (++retired >= maxPerFrame)
                         break;
                 }
@@ -883,7 +900,11 @@ namespace TextureStreaming
             void Shutdown()
             {
                 if (!Initialized && Workers.empty() && Heaps.empty())
+                {
+                    Collector.Shutdown();
+                    RelocateScratchBuffer.Destroy();
                     return;
+                }
 
                 ResetScene(SceneGeneration + 1u);
                 {
@@ -908,6 +929,7 @@ namespace TextureStreaming
                 DeferredFreeSlots.clear();
                 PendingEvictedThisFrame.clear();
                 StagedRelocations.clear();
+                Collector.Shutdown();
                 RelocateScratchBuffer.Destroy();
                 Heaps.clear();
                 ActiveHeapCount = TotalFreeSlots = AllocatedTiles = ResidentTailTiles = 0u;
@@ -1314,7 +1336,7 @@ namespace TextureStreaming
                     }
                     commandQueue->UpdateTileMappings(
                         Textures[ti].Texture->GetResource(), n, coords.data(), regions.data(),
-                        Heaps[hi].Heap.Get(), n, flags.data(), offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+                        Heaps[hi].GetHeap(), n, flags.data(), offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
                 }
 
                 // D. Command list copies: (1) CopyTiles write-in + tile & MinMip uploads, (2) CopyTiles read-out, (3) GENERIC_READ.
@@ -1466,6 +1488,24 @@ namespace TextureStreaming
         }
 
         s_Streamer.BeginScene(s_NextSceneGeneration++, model.m_VtContainer, sparseTextures);
+
+        ::GpuMemory::MemorySnapshot memSnap = {};
+        if (::GpuMemory::GetMemorySnapshot(memSnap))
+        {
+            Utility::Printf(
+                "TextureStreaming: %zu sparse tex | VtTails=%u blk/%.1f MiB (%u allocs/%.1f MiB) | VtPool=%u blk/%.1f MiB | Vg=%u blk/%.1f MiB\n",
+                sparseTextures.size(),
+                memSnap.VtResidentTails.BlockCount, memSnap.VtResidentTails.BlockBytes / (1024.0 * 1024.0),
+                memSnap.VtResidentTails.AllocationCount, memSnap.VtResidentTails.AllocationBytes / (1024.0 * 1024.0),
+                memSnap.VtPhysicalTilePool.BlockCount, memSnap.VtPhysicalTilePool.BlockBytes / (1024.0 * 1024.0),
+                memSnap.VgGeometryChunks.BlockCount, memSnap.VgGeometryChunks.BlockBytes / (1024.0 * 1024.0));
+            Utility::Printf(
+                "TextureStreaming: D3D12MA Static=%u blk/%.1f MiB (%u allocs/%.1f MiB) | RT=%u blk/%.1f MiB | Local Usage=%.1f / %.1f MiB\n",
+                memSnap.StaticDefault.BlockCount, memSnap.StaticDefault.BlockBytes / (1024.0 * 1024.0),
+                memSnap.StaticDefault.AllocationCount, memSnap.StaticDefault.AllocationBytes / (1024.0 * 1024.0),
+                memSnap.RenderTargets.BlockCount, memSnap.RenderTargets.BlockBytes / (1024.0 * 1024.0),
+                memSnap.Budget.LocalUsageBytes / (1024.0 * 1024.0), memSnap.Budget.LocalBudgetBytes / (1024.0 * 1024.0));
+        }
     }
 
     void EndSceneStreaming()

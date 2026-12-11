@@ -95,16 +95,36 @@ namespace TextureStreaming
         HRESULT CreateDefaultTextureTileHeap(
             ID3D12Device* device,
             uint32_t tileCount,
-            Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap)
+            GpuMemoryPool pool,
+            Microsoft::WRL::ComPtr<D3D12MA::Allocation>& outAllocation,
+            const wchar_t* debugName)
         {
-            D3D12_HEAP_DESC desc = {};
-            desc.SizeInBytes = static_cast<UINT64>(tileCount) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
-            desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-            desc.Properties.CreationNodeMask = 1;
-            desc.Properties.VisibleNodeMask = 1;
-            desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-            desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
-            return device->CreateHeap(&desc, MY_IID_PPV_ARGS(&outHeap));
+            outAllocation.Reset();
+            ASSERT(device != nullptr && tileCount > 0u);
+            if (device == nullptr || tileCount == 0u)
+                return E_INVALIDARG;
+
+            D3D12_RESOURCE_ALLOCATION_INFO allocInfo = {};
+            allocInfo.SizeInBytes = static_cast<UINT64>(tileCount) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+            allocInfo.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+            const HRESULT hr = GpuMemory::AllocateMemory(
+                device,
+                allocInfo,
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                pool,
+                D3D12MA::ALLOCATION_FLAG_NONE,
+                outAllocation.GetAddressOf(),
+                debugName);
+            if (FAILED(hr))
+                return hr;
+
+            ASSERT(outAllocation != nullptr && outAllocation->GetHeap() != nullptr,
+                "Tile heap allocation must expose a backing ID3D12Heap.");
+            ASSERT((outAllocation->GetOffset() % D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES) == 0u,
+                "Tile heap allocation offset must be 64 KiB tile-aligned.");
+            return S_OK;
         }
 
         bool BuildMipTileOffsets(
@@ -328,14 +348,8 @@ namespace TextureStreaming
     {
         GpuResource::Destroy();
         m_MinMipTexture.Destroy();
-        m_ResidentTailHeap.Reset();
-        m_FeedbackResource.Reset();
-        m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        for (uint32_t i = 0u; i < kFeedbackReadbackSlotCount; ++i)
-        {
-            m_FeedbackReadbackBuffers[i].Reset();
-            m_FeedbackReadbackStates[i] = D3D12_RESOURCE_STATE_COMMON;
-        }
+        m_FeedbackTexture.Destroy();
+        m_ResidentTailAllocation.Reset();
         m_SrvHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
         m_FeedbackClearUavCpu.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
         m_FeedbackUavShaderVisible = DescriptorHandle();
@@ -346,17 +360,9 @@ namespace TextureStreaming
         m_Tiling = {};
         m_SourceDesc = {};
         m_GpuFormat = DXGI_FORMAT_UNKNOWN;
-        m_GpuWidth = m_GpuHeight = m_GpuMipCount = m_StartMip = m_ResidentTailTileCount = 0u;
+        m_GpuWidth = m_GpuHeight = m_GpuMipCount = m_StartMip = m_ResidentTailHeapTileOffset = m_ResidentTailTileCount = 0u;
         m_IsSparse = false;
         m_FeedbackInitialized = false;
-    }
-
-    uint32_t SparseTexture::GetReadbackBufferCount() const
-    {
-        uint32_t count = 0u;
-        for (const auto& buf : m_FeedbackReadbackBuffers)
-            if (buf != nullptr) ++count;
-        return count;
     }
 
     bool SparseTexture::BindFeedbackDescriptor(
@@ -370,7 +376,7 @@ namespace TextureStreaming
         if (FAILED(device->QueryInterface(MY_IID_PPV_ARGS(&device8))))
             return false;
 
-        device8->CreateSamplerFeedbackUnorderedAccessView(GetResource(), m_FeedbackResource.Get(), shaderVisibleHandle);
+        device8->CreateSamplerFeedbackUnorderedAccessView(GetResource(), m_FeedbackTexture.GetResource(), shaderVisibleHandle);
         m_FeedbackUavShaderVisible = shaderVisibleHandle;
         m_FeedbackDescriptorIndex = descriptorIndex;
         m_FeedbackInitialized = false;
@@ -453,17 +459,18 @@ namespace TextureStreaming
         auto createResidentFallback = [&]() -> HRESULT
         {
             Graphics::NyxVtLoadOptions residentOpts = { options.FallbackMaxSize, options.ForceSRGB };
+            // Declare allocation before resource so early destruction releases resource first.
+            Microsoft::WRL::ComPtr<D3D12MA::Allocation> residentAllocation;
             Microsoft::WRL::ComPtr<ID3D12Resource> residentResource;
             Graphics::NyxVtLoadResult loadResult = {};
             const HRESULT hr = Graphics::CreateResidentTextureFromNyxVt(
                 device, container, textureId, residentOpts,
-                residentResource.GetAddressOf(), srvHandle, &loadResult, outError);
+                residentResource.GetAddressOf(), residentAllocation.GetAddressOf(),
+                srvHandle, &loadResult, outError);
             if (FAILED(hr))
                 return hr;
 
-            outTexture.m_pResource = std::move(residentResource);
-            outTexture.m_UsageState = D3D12_RESOURCE_STATE_GENERIC_READ;
-            outTexture.m_TransitioningState = static_cast<D3D12_RESOURCE_STATES>(-1);
+            outTexture.Attach(residentResource.Detach(), residentAllocation.Detach(), D3D12_RESOURCE_STATE_GENERIC_READ);
             outTexture.m_SrvHandle = srvHandle;
             outTexture.m_SourceDesc = desc;
             outTexture.m_GpuFormat = loadResult.GpuFormat;
@@ -478,6 +485,10 @@ namespace TextureStreaming
         Microsoft::WRL::ComPtr<ID3D12Device8> device8;
         if (!vtAllowed || FAILED(device->QueryInterface(MY_IID_PPV_ARGS(&device8))))
             return createResidentFallback();
+
+        // Declare backing tail allocation before reservedResource so early-return unwind destroys
+        // reservedResource before releasing the pooled tail range.
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> residentTailAllocation;
 
         D3D12_RESOURCE_DESC texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
             sourceFormat, desc.Width, desc.Height, 1u, static_cast<UINT16>(desc.MipCount),
@@ -513,7 +524,7 @@ namespace TextureStreaming
         if (decodedBytes == 0ull)
             return createResidentFallback();
 
-        const D3D12_HEAP_PROPERTIES defaultHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        const std::wstring debugName = container.GetFilePath() + L"#vt_sparse_tex" + std::to_wstring(textureId);
 
         D3D12_RESOURCE_DESC1 feedbackDesc = {};
         feedbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -525,30 +536,36 @@ namespace TextureStreaming
         feedbackDesc.SampleDesc.Count = 1;
         feedbackDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         feedbackDesc.SamplerFeedbackMipRegion = feedbackRegion;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> feedbackAllocation;
         Microsoft::WRL::ComPtr<ID3D12Resource> feedbackResource;
-        if (FAILED(device8->CreateCommittedResource2(
-            &defaultHeapProps, D3D12_HEAP_FLAG_NONE, &feedbackDesc,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, nullptr, MY_IID_PPV_ARGS(&feedbackResource))))
+        if (FAILED(GpuMemory::CreateResource2(
+            device,
+            feedbackDesc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            nullptr,
+            D3D12_HEAP_TYPE_DEFAULT,
+            GpuMemoryPool::Default,
+            D3D12MA::ALLOCATION_FLAG_NONE,
+            feedbackAllocation.GetAddressOf(),
+            feedbackResource.GetAddressOf(),
+            (debugName + L"_FeedbackMinMip").c_str())))
             return createResidentFallback();
 
         const D3D12_RESOURCE_DESC minMipDesc = CD3DX12_RESOURCE_DESC::Tex2D(
             DXGI_FORMAT_R8_UNORM, feedbackGrid.GridWidth, feedbackGrid.GridHeight, 1u, 1u);
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> minMipAllocation;
         Microsoft::WRL::ComPtr<ID3D12Resource> minMipResource;
-        if (FAILED(device->CreateCommittedResource(
-            &defaultHeapProps, D3D12_HEAP_FLAG_NONE, &minMipDesc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&minMipResource))))
+        if (FAILED(GpuMemory::CreateTexture(
+            device,
+            minMipDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,
+            GpuMemoryPool::Default,
+            D3D12MA::ALLOCATION_FLAG_NONE,
+            minMipAllocation.GetAddressOf(),
+            minMipResource.GetAddressOf(),
+            (debugName + L"_ResidencyMinMip").c_str())))
             return createResidentFallback();
-
-        const D3D12_HEAP_PROPERTIES readbackHeapProps = device->GetCustomHeapProperties(0u, D3D12_HEAP_TYPE_READBACK);
-        const D3D12_RESOURCE_DESC readbackBufDesc = CD3DX12_RESOURCE_DESC::Buffer(decodedBytes);
-        Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffers[kFeedbackReadbackSlotCount];
-        for (uint32_t slot = 0u; slot < kFeedbackReadbackSlotCount; ++slot)
-        {
-            if (FAILED(device->CreateCommittedResource(
-                &readbackHeapProps, D3D12_HEAP_FLAG_NONE, &readbackBufDesc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, MY_IID_PPV_ARGS(&readbackBuffers[slot]))))
-                return createResidentFallback();
-        }
 
         const uint32_t firstResidentMip = tiling.GetFirstResidentMip();
         const uint32_t residentTileCount = tiling.GetResidentTileCount();
@@ -558,13 +575,24 @@ namespace TextureStreaming
             return E_FAIL;
         }
 
-        Microsoft::WRL::ComPtr<ID3D12Heap> residentTailHeap;
-        hr = Detail::CreateDefaultTextureTileHeap(device, residentTileCount, residentTailHeap);
+        std::vector<uint8_t> tailBuffer;
+        if (desc.FirstTailMip < desc.MipCount && !container.ReadTail(textureId, tailBuffer, outError))
+            return E_FAIL;
+
+        hr = Detail::CreateDefaultTextureTileHeap(
+            device,
+            residentTileCount,
+            GpuMemoryPool::VtResidentTails,
+            residentTailAllocation,
+            (debugName + L"_ResidentTail").c_str());
         if (FAILED(hr))
         {
-            SetError(outError, "CreateHeap failed for sparse texture resident tail heap");
+            SetError(outError, "AllocateMemory failed for sparse texture resident tail");
             return hr;
         }
+
+        const uint32_t residentTailTileOffset = static_cast<uint32_t>(
+            residentTailAllocation->GetOffset() / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
 
         D3D12_TILED_RESOURCE_COORDINATE tailCoord = { 0u, 0u, 0u, tiling.HasPackedMipTail() ? tiling.PackedMipInfo.NumStandardMips : firstResidentMip };
         D3D12_TILE_REGION_SIZE tailRegion = {};
@@ -575,19 +603,18 @@ namespace TextureStreaming
             tailRegion = { residentTileCount, TRUE, sub.WidthInTiles, sub.HeightInTiles, sub.DepthInTiles };
         }
         const D3D12_TILE_RANGE_FLAGS rangeFlag = D3D12_TILE_RANGE_FLAG_NONE;
-        const UINT heapOffset = 0u;
+        const UINT heapOffset = residentTailTileOffset;
         commandQueue->UpdateTileMappings(
             reservedResource.Get(), 1u, &tailCoord, &tailRegion,
-            residentTailHeap.Get(), 1u, &rangeFlag, &heapOffset, &residentTileCount, D3D12_TILE_MAPPING_FLAG_NONE);
-
-        std::vector<uint8_t> tailBuffer;
-        if (desc.FirstTailMip < desc.MipCount && !container.ReadTail(textureId, tailBuffer, outError))
-            return E_FAIL;
+            residentTailAllocation->GetHeap(), 1u, &rangeFlag, &heapOffset, &residentTileCount, D3D12_TILE_MAPPING_FLAG_NONE);
 
         outTexture.m_pResource = std::move(reservedResource);
         outTexture.m_UsageState = D3D12_RESOURCE_STATE_COPY_DEST;
         outTexture.m_TransitioningState = static_cast<D3D12_RESOURCE_STATES>(-1);
-        outTexture.m_MinMipTexture = GpuResource(minMipResource.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        outTexture.m_MinMipTexture.Attach(
+            minMipResource.Detach(),
+            minMipAllocation.Detach(),
+            D3D12_RESOURCE_STATE_COPY_DEST);
 
         CommandContext& ctx = CommandContext::Begin(L"Upload NyxVt Sparse Resident Tail");
         std::vector<uint8_t> tileBuffer;
@@ -645,7 +672,7 @@ namespace TextureStreaming
             static_cast<size_t>(feedbackGrid.GridWidth) * feedbackGrid.GridHeight,
             static_cast<uint8_t>(std::min<uint32_t>(firstResidentMip, 255u)));
         Detail::StageAndCopyTextureRegion(
-            ctx, minMipResource.Get(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
+            ctx, outTexture.m_MinMipTexture.GetResource(), 0u, 0u, 0u, DXGI_FORMAT_R8_UNORM,
             feedbackGrid.GridWidth, feedbackGrid.GridHeight,
             initialMinMip.data(), feedbackGrid.GridWidth, feedbackGrid.GridHeight);
 
@@ -669,21 +696,16 @@ namespace TextureStreaming
         const D3D12_CPU_DESCRIPTOR_HANDLE clearUavCpu = Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         device8->CreateSamplerFeedbackUnorderedAccessView(outTexture.GetResource(), feedbackResource.Get(), clearUavCpu);
 
-        const std::wstring debugName = container.GetFilePath() + L"#vt_sparse_tex" + std::to_wstring(textureId);
+#ifndef RELEASE
         outTexture.GetResource()->SetName(debugName.c_str());
-        residentTailHeap->SetName((debugName + L"_ResidentTailHeap").c_str());
-        feedbackResource->SetName((debugName + L"_FeedbackMinMip").c_str());
-        minMipResource->SetName((debugName + L"_ResidencyMinMip").c_str());
-        for (uint32_t slot = 0u; slot < kFeedbackReadbackSlotCount; ++slot)
-        {
-            readbackBuffers[slot]->SetName((debugName + L"_FeedbackReadback_" + std::to_wstring(slot)).c_str());
-            outTexture.m_FeedbackReadbackBuffers[slot] = std::move(readbackBuffers[slot]);
-            outTexture.m_FeedbackReadbackStates[slot] = D3D12_RESOURCE_STATE_COMMON;
-        }
+#endif
 
-        outTexture.m_ResidentTailHeap = std::move(residentTailHeap);
-        outTexture.m_FeedbackResource = std::move(feedbackResource);
-        outTexture.m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        outTexture.m_ResidentTailAllocation = std::move(residentTailAllocation);
+        outTexture.m_ResidentTailHeapTileOffset = residentTailTileOffset;
+        outTexture.m_FeedbackTexture.Attach(
+            feedbackResource.Detach(),
+            feedbackAllocation.Detach(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         outTexture.m_SrvHandle = srvHandle;
         outTexture.m_FeedbackClearUavCpu = clearUavCpu;
         outTexture.m_FeedbackMipRegion = feedbackRegion;

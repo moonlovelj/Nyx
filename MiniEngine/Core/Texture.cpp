@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "Texture.h"
+#include "GpuMemory.h"
 #include "DDSTextureLoader.h"
 #include "FileUtility.h"
 #include "GraphicsCore.h"
@@ -55,17 +56,16 @@ void Texture::Create2D( size_t RowPitchBytes, size_t Width, size_t Height, DXGI_
     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
-    ASSERT_SUCCEEDED(g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE, &texDesc,
-        m_UsageState, nullptr, MY_IID_PPV_ARGS(m_pResource.ReleaseAndGetAddressOf())));
-
-    m_pResource->SetName(L"Texture");
+    ASSERT_SUCCEEDED(GpuMemory::CreateTexture(
+        g_Device,
+        texDesc,
+        m_UsageState,
+        nullptr,
+        GpuMemoryPool::Default,
+        D3D12MA::ALLOCATION_FLAG_NONE,
+        m_pAllocation.GetAddressOf(),
+        m_pResource.ReleaseAndGetAddressOf(),
+        L"Texture"));
 
     D3D12_SUBRESOURCE_DATA texResource;
     texResource.pData = InitialData;
@@ -101,17 +101,16 @@ void Texture::CreateCube( size_t RowPitchBytes, size_t Width, size_t Height, DXG
     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
-    ASSERT_SUCCEEDED(g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE, &texDesc,
-        m_UsageState, nullptr, MY_IID_PPV_ARGS(m_pResource.ReleaseAndGetAddressOf())));
-
-    m_pResource->SetName(L"Texture");
+    ASSERT_SUCCEEDED(GpuMemory::CreateTexture(
+        g_Device,
+        texDesc,
+        m_UsageState,
+        nullptr,
+        GpuMemoryPool::Default,
+        D3D12MA::ALLOCATION_FLAG_NONE,
+        m_pAllocation.GetAddressOf(),
+        m_pResource.ReleaseAndGetAddressOf(),
+        L"Texture"));
 
     D3D12_SUBRESOURCE_DATA texResource;
     texResource.pData = InitialData;
@@ -188,11 +187,23 @@ void Texture::CreateTGAFromMemory( const void* _filePtr, size_t, bool sRGB )
 
 bool Texture::CreateDDSFromMemory( const void* filePtr, size_t fileSize, bool sRGB )
 {
+    GpuResource::Destroy();
+
     if (m_hCpuDescriptorHandle.ptr == D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
         m_hCpuDescriptorHandle = AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     HRESULT hr = CreateDDSTextureFromMemory( Graphics::g_Device,
-        (const uint8_t*)filePtr, fileSize, 0, sRGB, &m_pResource, m_hCpuDescriptorHandle );
+        (const uint8_t*)filePtr, fileSize, 0, sRGB, m_pResource.GetAddressOf(), m_hCpuDescriptorHandle,
+        nullptr, m_pAllocation.GetAddressOf() );
+    if (SUCCEEDED(hr))
+    {
+        m_UsageState = D3D12_RESOURCE_STATE_GENERIC_READ;
+        m_TransitioningState = (D3D12_RESOURCE_STATES)-1;
+        const D3D12_RESOURCE_DESC desc = m_pResource->GetDesc();
+        m_Width = static_cast<uint32_t>(desc.Width);
+        m_Height = desc.Height;
+        m_Depth = desc.DepthOrArraySize;
+    }
 
     return SUCCEEDED(hr);
 }

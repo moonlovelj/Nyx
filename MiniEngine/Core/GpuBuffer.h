@@ -15,6 +15,7 @@
 
 #include "pch.h"
 #include "GpuResource.h"
+#include "GpuMemory.h"
 
 class CommandContext;
 class EsramAllocator;
@@ -26,14 +27,14 @@ public:
     virtual ~GpuBuffer() { Destroy(); }
 
     HRESULT TryCreate(const std::wstring& name, uint32_t NumElements, uint32_t ElementSize,
-        const void* initialData = nullptr);
+        const void* initialData = nullptr, GpuMemoryPool pool = GpuMemoryPool::Default);
 
     // Create a buffer.  If initial data is provided, it will be copied into the buffer using the default command context.
     void Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize,
-        const void* initialData = nullptr );
+        const void* initialData = nullptr, GpuMemoryPool pool = GpuMemoryPool::Default );
 
     void Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize,
-        const UploadBuffer& srcData, uint32_t srcOffset = 0 );
+        const UploadBuffer& srcData, uint32_t srcOffset = 0, GpuMemoryPool pool = GpuMemoryPool::Default );
 
     // Create a buffer in ESRAM.  On Windows, ESRAM is not used.
     void Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize,

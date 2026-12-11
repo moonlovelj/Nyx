@@ -185,8 +185,10 @@ void ManagedTexture::CreateFromMemory(ByteArray ba, eDefaultTexture fallback, bo
         m_hCpuDescriptorHandle = AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         if ( SUCCEEDED( CreateDDSTextureFromMemory( g_Device, (const uint8_t*)ba->data(), ba->size(),
-            maxSize, forceSRGB, m_pResource.GetAddressOf(), m_hCpuDescriptorHandle) ) )
+            maxSize, forceSRGB, m_pResource.GetAddressOf(), m_hCpuDescriptorHandle, nullptr, m_pAllocation.GetAddressOf(),
+            m_MapKey.c_str()) ) )
         {
+            ASSERT(m_pAllocation != nullptr);
             m_UsageState = D3D12_RESOURCE_STATE_GENERIC_READ;
             m_IsValid = true;
             D3D12_RESOURCE_DESC desc = GetResource()->GetDesc();
@@ -225,7 +227,8 @@ void ManagedTexture::CreateFromNyxVt(
 
         std::string loadError;
         if (SUCCEEDED(CreateResidentTextureFromNyxVt(
-            g_Device, *container, textureId, options, m_pResource.GetAddressOf(), m_hCpuDescriptorHandle, nullptr, &loadError)))
+            g_Device, *container, textureId, options, m_pResource.GetAddressOf(), m_pAllocation.GetAddressOf(),
+            m_hCpuDescriptorHandle, nullptr, &loadError)))
         {
             m_UsageState = D3D12_RESOURCE_STATE_GENERIC_READ;
             m_IsValid = true;

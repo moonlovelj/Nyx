@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "ReadbackBuffer.h"
+#include "GpuMemory.h"
 #include "GraphicsCore.h"
 
 using namespace Graphics;
@@ -25,14 +26,6 @@ void ReadbackBuffer::Create( const std::wstring& name, uint32_t NumElements, uin
     m_ElementSize = ElementSize;
     m_BufferSize = NumElements * ElementSize;
     m_UsageState = D3D12_RESOURCE_STATE_COPY_DEST;
-
-    // Create a readback buffer large enough to hold all texel data
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_READBACK;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
 
     // Readback buffers must be 1-dimensional, i.e. "buffer" not "texture2d"
     D3D12_RESOURCE_DESC ResourceDesc = {};
@@ -47,16 +40,18 @@ void ReadbackBuffer::Create( const std::wstring& name, uint32_t NumElements, uin
     ResourceDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ResourceDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    ASSERT_SUCCEEDED( g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE, &ResourceDesc,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&m_pResource)) );
+    ASSERT_SUCCEEDED(GpuMemory::CreateBuffer(
+        g_Device,
+        ResourceDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_HEAP_TYPE_READBACK,
+        GpuMemoryPool::Default,
+        D3D12MA::ALLOCATION_FLAG_NONE,
+        m_pAllocation.GetAddressOf(),
+        m_pResource.GetAddressOf(),
+        name.c_str()));
 
     m_GpuVirtualAddress = m_pResource->GetGPUVirtualAddress();
-
-#ifdef RELEASE
-    (name);
-#else
-    m_pResource->SetName(name.c_str());
-#endif
 }
 
 

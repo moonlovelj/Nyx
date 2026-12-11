@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "GpuTimeManager.h"
+#include "ReadbackBuffer.h"
 #include "GraphicsCore.h"
 #include "CommandContext.h"
 #include "CommandListManager.h"
@@ -20,7 +21,7 @@
 namespace
 {
     ID3D12QueryHeap* sm_QueryHeap = nullptr;
-    ID3D12Resource* sm_ReadBackBuffer = nullptr;
+    ReadbackBuffer sm_ReadBackBuffer;
     uint64_t* sm_TimeStampBuffer = nullptr;
     uint64_t sm_Fence = 0;
     uint32_t sm_MaxNumTimers = 0;
@@ -36,29 +37,7 @@ void GpuTimeManager::Initialize(uint32_t MaxNumTimers)
     Graphics::g_CommandManager.GetCommandQueue()->GetTimestampFrequency(&GpuFrequency);
     sm_GpuTickDelta = 1.0 / static_cast<double>(GpuFrequency);
 
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_READBACK;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
-    D3D12_RESOURCE_DESC BufferDesc;
-    BufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    BufferDesc.Alignment = 0;
-    BufferDesc.Width = sizeof(uint64_t) * MaxNumTimers * 2;
-    BufferDesc.Height = 1;
-    BufferDesc.DepthOrArraySize = 1;
-    BufferDesc.MipLevels = 1;
-    BufferDesc.Format = DXGI_FORMAT_UNKNOWN;
-    BufferDesc.SampleDesc.Count = 1;
-    BufferDesc.SampleDesc.Quality = 0;
-    BufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    BufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-    ASSERT_SUCCEEDED(Graphics::g_Device->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE, &BufferDesc,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&sm_ReadBackBuffer) ));
-    sm_ReadBackBuffer->SetName(L"GpuTimeStamp Buffer");
+    sm_ReadBackBuffer.Create(L"GpuTimeStamp Buffer", MaxNumTimers * 2, sizeof(uint64_t));
 
     D3D12_QUERY_HEAP_DESC QueryHeapDesc;
     QueryHeapDesc.Count = MaxNumTimers * 2;
@@ -75,17 +54,19 @@ void GpuTimeManager::Initialize(uint32_t MaxNumTimers)
         Context.InsertTimeStamp(sm_QueryHeap, i);
     // Keep unused slots outside the valid frame interval and initialize readback data.
     Context.InsertTimeStamp(sm_QueryHeap, 0);
-    Context.ResolveTimeStamps(sm_ReadBackBuffer, sm_QueryHeap, MaxNumTimers * 2);
+    Context.ResolveTimeStamps(sm_ReadBackBuffer.GetResource(), sm_QueryHeap, MaxNumTimers * 2);
     sm_Fence = Context.Finish();
 }
 
 void GpuTimeManager::Shutdown()
 {
-    if (sm_ReadBackBuffer != nullptr)
-        sm_ReadBackBuffer->Release();
+    sm_ReadBackBuffer.Destroy();
 
     if (sm_QueryHeap != nullptr)
+    {
         sm_QueryHeap->Release();
+        sm_QueryHeap = nullptr;
+    }
 }
 
 uint32_t GpuTimeManager::NewTimer(void)
@@ -110,7 +91,7 @@ void GpuTimeManager::BeginReadBack(void)
     D3D12_RANGE Range;
     Range.Begin = 0;
     Range.End = (sm_NumTimers * 2) * sizeof(uint64_t);
-    ASSERT_SUCCEEDED(sm_ReadBackBuffer->Map(0, &Range, reinterpret_cast<void**>(&sm_TimeStampBuffer)));
+    ASSERT_SUCCEEDED(sm_ReadBackBuffer.GetResource()->Map(0, &Range, reinterpret_cast<void**>(&sm_TimeStampBuffer)));
 
     sm_ValidTimeStart = sm_TimeStampBuffer[0];
     sm_ValidTimeEnd = sm_TimeStampBuffer[1];
@@ -125,14 +106,12 @@ void GpuTimeManager::BeginReadBack(void)
 
 void GpuTimeManager::EndReadBack(void)
 {
-    // Unmap with an empty range to indicate nothing was written by the CPU
-    D3D12_RANGE EmptyRange = {};
-    sm_ReadBackBuffer->Unmap(0, &EmptyRange);
+    sm_ReadBackBuffer.Unmap();
     sm_TimeStampBuffer = nullptr;
 
     CommandContext& Context = CommandContext::Begin();
     Context.InsertTimeStamp(sm_QueryHeap, 1);
-    Context.ResolveTimeStamps(sm_ReadBackBuffer, sm_QueryHeap, sm_NumTimers * 2);
+    Context.ResolveTimeStamps(sm_ReadBackBuffer.GetResource(), sm_QueryHeap, sm_NumTimers * 2);
     Context.InsertTimeStamp(sm_QueryHeap, 0);
     sm_Fence = Context.Finish();
 }

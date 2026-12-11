@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "Display.h"
+#include "GpuMemory.h"
 #include "GraphicsCore.h"
 #include "BufferManager.h"
 #include "ColorBuffer.h"
@@ -318,25 +319,40 @@ void Display::ApplyFrameResolution(PixelSize outputSize, PixelSize reconstructio
     g_DisplayWidth = outputSize.width;
     g_DisplayHeight = outputSize.height;
 
+    const PixelSize postSize = reconstruct ? outputSize : renderSize;
+    const bool postChanged = !g_aBloomUAV1[0].GetResource() || postSize != s_PostEffectsSize;
+    const bool recreateRecon = reconstruct && (outputChanged || !hadReconstruction);
+    const bool destroyRecon = (!reconstruct && hadReconstruction) || recreateRecon;
+
+    // Batch-destroy all resolution-dependent buffers before allocating replacements so
+    // D3D12MA can reclaim whole 64 MiB RenderTargets blocks without transient peak doubling.
+    g_HorizontalBuffer.Destroy();
+    if (renderChanged)
+        DestroySceneBuffers();
+    if (outputChanged)
+        g_OverlayBuffer.Destroy();
+    if (destroyRecon)
+        g_ReconstructionOutput.Destroy();
+    if (postChanged)
+        DestroyPostEffectsBuffers();
+
     if (renderChanged)
         CreateSceneBuffers(renderSize.width, renderSize.height);
 
     if (outputChanged)
         g_OverlayBuffer.Create(L"UI Overlay", outputSize.width, outputSize.height, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
 
-    if (reconstruct && (outputChanged || !hadReconstruction))
+    if (recreateRecon)
+    {
+        g_ReconstructionOutput.SetAllowRenderTarget(false);
         g_ReconstructionOutput.Create(L"Reconstruction Output", outputSize.width, outputSize.height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    else if (!reconstruct && hadReconstruction)
-        g_ReconstructionOutput.Destroy();
+    }
 
-    const PixelSize postSize = reconstruct ? outputSize : renderSize;
-    if (!g_aBloomUAV1[0].GetResource() || postSize != s_PostEffectsSize)
+    if (postChanged)
     {
         CreatePostEffectsBuffers(postSize.width, postSize.height);
         s_PostEffectsSize = postSize;
     }
-
-    g_HorizontalBuffer.Destroy();
 
     s_FrameResolution = {renderSize, outputSize};
 }
@@ -681,6 +697,7 @@ void Display::Present(ColorBuffer& frameColor)
     s_FrameStartTick = CurrentTick;
 
     ++s_FrameIndex;
+    GpuMemory::SetCurrentFrameIndex(static_cast<uint32_t>(s_FrameIndex));
 
 }
 

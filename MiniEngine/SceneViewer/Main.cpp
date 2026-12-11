@@ -26,6 +26,7 @@
 #include "TextureConvert.h"
 #include "ModelInstanceManager.h"
 #include "GeometryStreaming.h"
+#include "GpuMemory.h"
 #include "TextureStreaming.h"
 #include "imgui.h"
 #include <chrono>
@@ -50,6 +51,38 @@ namespace
     constexpr uint32_t kSunStableShadowMapId = 1u;
     constexpr float kSunVsmFirstLevelExtent = 5.12f;
     BoolVar s_DisplayStreamingStats("Display Streaming Stats", true);
+    std::string s_LastGpuMemDumpStatus = "None";
+
+    bool ExecuteGpuMemoryDump(const std::filesystem::path& outputPath)
+    {
+        std::error_code ec;
+        const std::filesystem::path absPath = std::filesystem::absolute(outputPath, ec);
+        const std::filesystem::path finalPath = ec ? outputPath : absPath;
+
+        if (!GpuMemory::DumpStatsJson(finalPath.wstring(), true))
+        {
+            s_LastGpuMemDumpStatus = "Failed: " + Utility::WideStringToUTF8(finalPath.filename().wstring());
+            Utility::Print((L"[GpuMemory] Failed to write D3D12MA stats JSON: " + finalPath.wstring() + L"\n").c_str());
+            return false;
+        }
+
+        const std::wstring pathStr = finalPath.wstring();
+        const std::filesystem::path pngPath = std::filesystem::path(finalPath).replace_extension(L".png");
+        s_LastGpuMemDumpStatus = "Saved: " + Utility::WideStringToUTF8(finalPath.filename().wstring());
+        Utility::Print((L"[GpuMemory] Dumped D3D12MA stats JSON: " + pathStr + L"\n").c_str());
+        Utility::Print((L"[GpuMemory] Visualize: python MiniEngine/Tools/GpuMemDumpVis/GpuMemDumpVis.py -o \"" +
+            pngPath.wstring() + L"\" \"" + pathStr + L"\"\n").c_str());
+        return true;
+    }
+
+    void TriggerGpuMemoryDump(void*)
+    {
+        const std::wstring filename = L"GpuMemDump_Frame" + std::to_wstring(Graphics::GetFrameCount()) + L".json";
+        ExecuteGpuMemoryDump(std::filesystem::path(filename));
+    }
+
+    CallbackTrigger s_DumpGpuMemoryJson("Graphics/GPU Memory/Dump D3D12MA Stats JSON", TriggerGpuMemoryDump, nullptr);
+    ReadOnlyVar s_LastGpuMemoryDump("Graphics/GPU Memory/Last Dump", []() { return s_LastGpuMemDumpStatus; });
 
     // Planckian locus (Kang et al. 2002) -> CIE XYZ -> Linear Rec.709, luminance-normalized.
     Vector3 ColorTemperatureToLinearRec709(float temperatureK)
@@ -139,6 +172,14 @@ private:
     int m_LoadDelayFrames = 0;
     bool m_PendingUseOrbit = false;
     std::wstring m_PendingModelPath;
+    std::wstring m_AutoDumpGpuMemPath;
+    uint32_t m_AutoDumpGpuMemDelayFrames = 0;
+
+    GpuMemory::MemorySnapshot m_CachedGpuMemSnapshot{};
+    Graphics::VideoMemoryInfo m_CachedVideoMemInfo{};
+    Graphics::VideoMemoryPressure m_CachedVideoMemPressure = Graphics::VideoMemoryPressure::Ample;
+    std::chrono::steady_clock::time_point m_LastGpuMemSnapshotTime{};
+    bool m_HasGpuMemSnapshot = false;
 };
 
 int wmain(int /*argc*/, wchar_t** /*argv*/)
@@ -389,6 +430,7 @@ void SceneViewer::ReloadModel(const std::wstring& filePath, bool useOrbit, uint3
         ModelInstanceManager::Cleanup();
 
     m_HasPreviousFrame = false;
+    m_HasGpuMemSnapshot = false;
     PostEffects::ResetExposureAdaptation();
     TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::SceneReloaded);
     auto model = Renderer::LoadModel(filePath, g_ForceRebuild);
@@ -487,6 +529,9 @@ void SceneViewer::Startup( void )
     if (CommandLineArgs::GetInteger(L"instances", instanceCount))
         instanceCount = std::clamp(instanceCount, 1u, 1000000u);
 
+    if (CommandLineArgs::GetString(L"dumpGpuMem", m_AutoDumpGpuMemPath) && !m_AutoDumpGpuMemPath.empty())
+        m_AutoDumpGpuMemDelayFrames = 10;
+
     if (CommandLineArgs::GetString(L"model", gltfFileName))
         ReloadModel(gltfFileName, false, instanceCount);
     else
@@ -505,9 +550,9 @@ void SceneViewer::Cleanup( void )
     g_GltfFiles.clear();
     g_SceneViewer = nullptr;
 
+    IBL::Shutdown();
     Renderer::Shutdown();
     Lighting::Shutdown();
-    IBL::Shutdown();
 }
 
 namespace Graphics
@@ -813,6 +858,19 @@ void SceneViewer::RenderScene( void )
     m_PreviousView = viewConstants;
     m_PrevCamera = m_Camera;
     m_HasPreviousFrame = true;
+
+    if (!m_AutoDumpGpuMemPath.empty())
+    {
+        if (m_AutoDumpGpuMemDelayFrames > 0)
+        {
+            --m_AutoDumpGpuMemDelayFrames;
+        }
+        else
+        {
+            ExecuteGpuMemoryDump(std::filesystem::path(m_AutoDumpGpuMemPath));
+            m_AutoDumpGpuMemPath.clear();
+        }
+    }
 }
 
 void SceneViewer::RenderUI( GraphicsContext& context )
@@ -821,8 +879,21 @@ void SceneViewer::RenderUI( GraphicsContext& context )
 
     if (s_DisplayStreamingStats && !m_ShowLoadingUI)
     {
-        Graphics::VideoMemoryInfo memInfo{};
-        const Graphics::VideoMemoryPressure pressure = Graphics::QueryVideoMemoryPressure(&memInfo);
+        const auto now = std::chrono::steady_clock::now();
+        if (!m_HasGpuMemSnapshot || (now - m_LastGpuMemSnapshotTime) >= std::chrono::milliseconds(250))
+        {
+            if (!m_HasGpuMemSnapshot)
+                Graphics::QueryVideoMemoryInfo(m_CachedVideoMemInfo);
+            GpuMemory::GetMemorySnapshot(m_CachedGpuMemSnapshot);
+            m_CachedVideoMemInfo.Budget = m_CachedGpuMemSnapshot.Budget.LocalBudgetBytes;
+            m_CachedVideoMemInfo.CurrentUsage = m_CachedGpuMemSnapshot.Budget.LocalUsageBytes;
+            m_CachedVideoMemPressure = Graphics::EvaluateVideoMemoryPressure(m_CachedVideoMemInfo);
+            m_LastGpuMemSnapshotTime = now;
+            m_HasGpuMemSnapshot = true;
+        }
+        const Graphics::VideoMemoryInfo& memInfo = m_CachedVideoMemInfo;
+        const Graphics::VideoMemoryPressure pressure = m_CachedVideoMemPressure;
+        const GpuMemory::MemorySnapshot& gpuMem = m_CachedGpuMemSnapshot;
         const auto vg = GeometryStreaming::GetStats();
         const auto vt = TextureStreaming::GetStats();
 
@@ -832,48 +903,314 @@ void SceneViewer::RenderUI( GraphicsContext& context )
             ? static_cast<uint32_t>((static_cast<double>(memInfo.CurrentUsage) * 100.0) / static_cast<double>(memInfo.Budget) + 0.5)
             : 0u;
 
-        const char* pressureLabel = "Ample";
+        const uint64_t dmaAllocMiB = gpuMem.Budget.LocalStats.AllocationBytes >> 20;
+        const uint64_t dmaBlockMiB = gpuMem.Budget.LocalStats.BlockBytes >> 20;
+        const double unusedPct = (gpuMem.Budget.LocalStats.BlockBytes > 0ull)
+            ? (static_cast<double>(gpuMem.Budget.LocalStats.BlockBytes - gpuMem.Budget.LocalStats.AllocationBytes) * 100.0 /
+               static_cast<double>(gpuMem.Budget.LocalStats.BlockBytes))
+            : 0.0;
+        const uint64_t extVramBytes = (gpuMem.Budget.LocalUsageBytes > gpuMem.Budget.LocalStats.BlockBytes)
+            ? (gpuMem.Budget.LocalUsageBytes - gpuMem.Budget.LocalStats.BlockBytes)
+            : 0ull;
+
+        const char* pressureBadge = "[Ample]";
         ImVec4 pressureColor(0.35f, 0.90f, 0.45f, 1.0f);
         if (pressure == Graphics::VideoMemoryPressure::Tight)
         {
-            pressureLabel = "Tight";
+            pressureBadge = "[Tight]";
             pressureColor = ImVec4(0.95f, 0.80f, 0.25f, 1.0f);
         }
         else if (pressure == Graphics::VideoMemoryPressure::OverBudget)
         {
-            pressureLabel = "OverBudget";
+            pressureBadge = "[OverBudget]";
             pressureColor = ImVec4(0.95f, 0.30f, 0.30f, 1.0f);
         }
 
-        const float frameRateBottom = 10.0f + ImGui::GetTextLineHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f + 6.0f;
-        const float minHudWidth = ImGui::CalcTextSize(
-            "VT   999999 / 999999 tiles (9999 heaps,  99999 MiB) | tail 9999 MiB | freeing 999 | io 9999 | bias +4.00").x
-            + ImGui::GetStyle().WindowPadding.x * 2.0f;
+        const ImVec4 mutedColor(0.65f, 0.69f, 0.75f, 1.0f);
+        const ImVec4 warnColor(0.95f, 0.80f, 0.25f, 1.0f);
+        const ImVec4 highOccColor(0.95f, 0.55f, 0.25f, 1.0f);
+        const ImVec4 alertColor(0.95f, 0.35f, 0.30f, 1.0f);
+        const ImVec4 activeIoColor(0.45f, 0.85f, 1.00f, 1.0f);
+
+        struct VramSegment
+        {
+            const char* Label;
+            uint64_t Bytes;
+            ImU32 Color;
+        };
+        constexpr size_t kSegmentCount = 6;
+        const VramSegment segments[kSegmentCount] =
+        {
+            { "VT",        gpuMem.VtPhysicalTilePool.BlockBytes, IM_COL32( 78, 154, 241, 235) },
+            { "VT Tail",   gpuMem.VtResidentTails.BlockBytes,    IM_COL32( 62, 198, 212, 235) },
+            { "VG",        gpuMem.VgGeometryChunks.BlockBytes,   IM_COL32( 86, 196, 120, 235) },
+            { "RT",        gpuMem.RenderTargets.BlockBytes,      IM_COL32(168, 122, 232, 235) },
+            { "General",   gpuMem.StaticDefault.BlockBytes,      IM_COL32(150, 160, 174, 225) },
+            { "Untracked", extVramBytes,                         IM_COL32(235, 148,  68, 235) },
+        };
+        uint64_t segmentTotalBytes = 0ull;
+        for (const VramSegment& seg : segments)
+            segmentTotalBytes += seg.Bytes;
+
+        const float lineHeight = ImGui::GetTextLineHeight();
+        const float swatchSize = std::max(7.0f, std::round(lineHeight * 0.55f));
+        const float dotRadius = std::max(3.0f, std::round(lineHeight * 0.24f));
+        const float colSystemWidth = std::max(
+            ImGui::CalcTextSize("System").x,
+            dotRadius * 2.0f + 5.0f + ImGui::CalcTextSize("VG").x) + 4.0f;
+        const float colMemWidth = std::max(ImGui::CalcTextSize("Mem").x, ImGui::CalcTextSize("99999 MiB").x);
+        const float colIoWidth = std::max(ImGui::CalcTextSize("IO").x, ImGui::CalcTextSize("9999").x) + 8.0f;
+        const float colAdaptiveWidth = std::max(ImGui::CalcTextSize("Adaptive").x, ImGui::CalcTextSize("Mip +4.00 (MAX)").x) + 4.0f;
+        const float colPoolUsageMinWidth = std::max(ImGui::CalcTextSize("Pool Usage").x, ImGui::CalcTextSize("99999 / 99999 (100%)").x);
+        constexpr float kCellPadX = 6.0f;
+
+        const float legendEstimateWidth =
+            ImGui::CalcTextSize("VT99999VTTail999VG9999RT9999General9999Untracked9999").x +
+            ImGui::CalcTextSize(" ").x +
+            static_cast<float>(kSegmentCount) * (swatchSize + 4.0f + 6.0f) +
+            static_cast<float>(kSegmentCount - 1) * 12.0f;
+        const float tableEstimateWidth =
+            colSystemWidth + colPoolUsageMinWidth + colMemWidth + colIoWidth + colAdaptiveWidth +
+            4.0f * (kCellPadX * 2.0f);
+        const float minHudWidth = std::max(legendEstimateWidth, tableEstimateWidth) + ImGui::GetStyle().WindowPadding.x * 2.0f;
+
+        const float frameRateBottom = 10.0f + lineHeight + ImGui::GetStyle().WindowPadding.y * 2.0f + 6.0f;
         ImGui::SetNextWindowPos(ImVec2(10.0f, frameRateBottom), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSizeConstraints(ImVec2(minHudWidth, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
-        ImGui::SetNextWindowBgAlpha(0.35f);
+        ImGui::SetNextWindowBgAlpha(0.45f);
         const ImGuiWindowFlags hudFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
         if (ImGui::Begin("Streaming Stats", nullptr, hudFlags))
         {
-            ImGui::Text("VRAM %6llu / %6llu MiB (%3u%%) ", usedMiB, budgetMiB, pct);
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::TextColored(pressureColor, "[%s]", pressureLabel);
+            // Row 1: Overall VRAM usage and pressure badge
+            ImGui::TextColored(mutedColor, "VRAM");
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::Text("%llu / %llu MiB (%u%%)", usedMiB, budgetMiB, pct);
+            const float badgeWidth = ImGui::CalcTextSize(pressureBadge).x;
+            ImGui::SameLine();
+            const float availAfterHeader = ImGui::GetContentRegionAvail().x;
+            if (availAfterHeader > badgeWidth)
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (availAfterHeader - badgeWidth));
+            ImGui::TextColored(pressureColor, "%s", pressureBadge);
 
-            ImGui::Text("VG   %6u / %6u slots (%4u chunks, %5llu MiB) | freeing %3u | io %4u | LOD %5.2fx",
-                vg.ResidentSlots, vg.CapacitySlots, vg.ActiveChunks, vg.AllocatedBytes >> 20,
-                vg.FreeingChunks, vg.PendingIoPages, vg.AdaptiveLodScale);
+            // Row 2: Stacked VRAM breakdown bar
+            const float barWidth = std::max(ImGui::GetContentRegionAvail().x, 120.0f);
+            const float barHeight = std::max(8.0f, std::round(lineHeight * 0.65f));
+            const ImVec2 barMin = ImGui::GetCursorScreenPos();
+            const ImVec2 barMax(barMin.x + barWidth, barMin.y + barHeight);
+            ImDrawList* hudDrawList = ImGui::GetWindowDrawList();
+            hudDrawList->AddRectFilled(barMin, barMax, IM_COL32(255, 255, 255, 26), 2.0f);
 
-            if (vt.Initialized)
+            const uint64_t barScaleBytes = std::max(memInfo.Budget, segmentTotalBytes);
+            if (barScaleBytes > 0ull)
             {
-                ImGui::Text("VT   %6u / %6u tiles (%4u heaps,  %5llu MiB) | tail %4llu MiB | freeing %3u | io %4u | bias +%4.2f",
-                    vt.ResidentTiles, vt.CapacityTiles, vt.ActiveHeaps, vt.PoolBytes >> 20,
-                    vt.TailBytes >> 20, vt.FreeingTiles, vt.PendingIoTiles, vt.AdaptiveMipBias);
+                float cursorX = barMin.x;
+                for (const VramSegment& seg : segments)
+                {
+                    if (seg.Bytes == 0ull)
+                        continue;
+                    const float segWidth = static_cast<float>(
+                        (static_cast<double>(seg.Bytes) / static_cast<double>(barScaleBytes)) * static_cast<double>(barWidth));
+                    const float nextX = std::min(barMax.x, cursorX + segWidth);
+                    if (nextX > cursorX + 0.5f)
+                    {
+                        hudDrawList->AddRectFilled(ImVec2(cursorX, barMin.y), ImVec2(nextX, barMax.y), seg.Color);
+                        cursorX = nextX;
+                    }
+                }
+                if (memInfo.Budget > 0ull && segmentTotalBytes > memInfo.Budget)
+                {
+                    const float budgetX = barMin.x + static_cast<float>(
+                        (static_cast<double>(memInfo.Budget) / static_cast<double>(barScaleBytes)) * static_cast<double>(barWidth));
+                    hudDrawList->AddLine(
+                        ImVec2(budgetX, barMin.y - 1.0f),
+                        ImVec2(budgetX, barMax.y + 1.0f),
+                        IM_COL32(255, 255, 255, 230), 2.0f);
+                }
             }
-            else
+            hudDrawList->AddRect(barMin, barMax, IM_COL32(255, 255, 255, 48), 2.0f);
+            ImGui::Dummy(ImVec2(barWidth, barHeight));
+            if (ImGui::BeginItemTooltip())
             {
-                ImGui::TextUnformatted("VT   inactive");
+                if (memInfo.DedicatedVideoMemory > 0ull)
+                    ImGui::Text("Dedicated GPU VRAM: %llu MiB (OS Budget: %llu MiB)", memInfo.DedicatedVideoMemory >> 20, budgetMiB);
+                ImGui::Text("D3D12MA Local: %llu / %llu MiB (unused %.1f%%, %u blks, %u allocs)",
+                    dmaAllocMiB, dmaBlockMiB, unusedPct,
+                    gpuMem.Budget.LocalStats.BlockCount, gpuMem.Budget.LocalStats.AllocationCount);
+                ImGui::Text("RT: %llu/%llu | VT Tail: %llu/%llu | General: %llu/%llu MiB",
+                    gpuMem.RenderTargets.AllocationBytes >> 20, gpuMem.RenderTargets.BlockBytes >> 20,
+                    gpuMem.VtResidentTails.AllocationBytes >> 20, gpuMem.VtResidentTails.BlockBytes >> 20,
+                    gpuMem.StaticDefault.AllocationBytes >> 20, gpuMem.StaticDefault.BlockBytes >> 20);
+                ImGui::Text("Staging (SysRAM): %llu / %llu MiB | Freeing: %u VT tiles, %u VG chunks",
+                    gpuMem.Staging.AllocationBytes >> 20, gpuMem.Staging.BlockBytes >> 20,
+                    vt.FreeingTiles, vg.FreeingChunks);
+                ImGui::EndTooltip();
             }
+
+            // Row 3: Compact color-matched legend (fixed order)
+            for (size_t i = 0; i < kSegmentCount; ++i)
+            {
+                if (i > 0)
+                    ImGui::SameLine(0.0f, 12.0f);
+                const VramSegment& seg = segments[i];
+                const uint64_t segMiB = seg.Bytes >> 20;
+                const ImVec2 swatchPos = ImGui::GetCursorScreenPos();
+                const float swatchY = swatchPos.y + (lineHeight - swatchSize) * 0.5f;
+                hudDrawList->AddRectFilled(
+                    ImVec2(swatchPos.x, swatchY),
+                    ImVec2(swatchPos.x + swatchSize, swatchY + swatchSize),
+                    seg.Color, 1.5f);
+                ImGui::Dummy(ImVec2(swatchSize, lineHeight));
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::TextColored(mutedColor, "%s", seg.Label);
+                ImGui::SameLine(0.0f, 6.0f);
+                if (segMiB == 0ull)
+                    ImGui::TextColored(mutedColor, "0");
+                else
+                    ImGui::Text("%llu", segMiB);
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // Rows 4-6: Streaming systems table
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(kCellPadX, 2.0f));
+            const ImGuiTableFlags tableFlags =
+                ImGuiTableFlags_SizingFixedFit |
+                ImGuiTableFlags_NoBordersInBody |
+                ImGuiTableFlags_NoPadOuterX;
+            if (ImGui::BeginTable("##StreamingSystems", 5, tableFlags, ImVec2(barWidth, 0.0f)))
+            {
+                ImGui::TableSetupColumn("System",     ImGuiTableColumnFlags_WidthFixed, colSystemWidth);
+                ImGui::TableSetupColumn("Pool Usage", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Mem",        ImGuiTableColumnFlags_WidthFixed, colMemWidth);
+                ImGui::TableSetupColumn("IO",         ImGuiTableColumnFlags_WidthFixed, colIoWidth);
+                ImGui::TableSetupColumn("Adaptive",   ImGuiTableColumnFlags_WidthFixed, colAdaptiveWidth);
+
+                const ImVec4 textColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+                auto drawRightAligned = [](const ImVec4& color, const char* text)
+                {
+                    const float textWidth = ImGui::CalcTextSize(text).x;
+                    const float avail = ImGui::GetContentRegionAvail().x;
+                    if (avail > textWidth)
+                        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - textWidth));
+                    ImGui::TextColored(color, "%s", text);
+                };
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextColored(mutedColor, "System");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextColored(mutedColor, "Pool Usage");
+                ImGui::TableSetColumnIndex(2);
+                drawRightAligned(mutedColor, "Mem");
+                ImGui::TableSetColumnIndex(3);
+                drawRightAligned(mutedColor, "IO");
+                ImGui::TableSetColumnIndex(4);
+                drawRightAligned(mutedColor, "Adaptive");
+
+                auto drawSystemDot = [&](ImU32 color, const char* name)
+                {
+                    const ImVec2 dotPos = ImGui::GetCursorScreenPos();
+                    hudDrawList->AddCircleFilled(
+                        ImVec2(dotPos.x + dotRadius, dotPos.y + lineHeight * 0.5f),
+                        dotRadius, color);
+                    ImGui::Dummy(ImVec2(dotRadius * 2.0f, lineHeight));
+                    ImGui::SameLine(0.0f, 5.0f);
+                    ImGui::TextUnformatted(name);
+                };
+
+                auto occupancyColor = [&](uint32_t occPct) -> const ImVec4&
+                {
+                    if (occPct >= 98u)
+                        return highOccColor;
+                    if (occPct >= 90u)
+                        return warnColor;
+                    return textColor;
+                };
+
+                char cellBuf[64];
+
+                // VT Row
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                drawSystemDot(segments[0].Color, "VT");
+                if (vt.Initialized)
+                {
+                    const uint32_t vtOccPct = (vt.CapacityTiles > 0u)
+                        ? static_cast<uint32_t>((static_cast<double>(vt.ResidentTiles) * 100.0) / static_cast<double>(vt.CapacityTiles) + 0.5)
+                        : 0u;
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextColored(occupancyColor(vtOccPct), "%u / %u (%u%%)", vt.ResidentTiles, vt.CapacityTiles, vtOccPct);
+
+                    ImGui::TableSetColumnIndex(2);
+                    snprintf(cellBuf, sizeof(cellBuf), "%llu MiB", vt.PoolBytes >> 20);
+                    drawRightAligned(textColor, cellBuf);
+
+                    ImGui::TableSetColumnIndex(3);
+                    snprintf(cellBuf, sizeof(cellBuf), "%u", vt.PendingIoTiles);
+                    drawRightAligned(vt.PendingIoTiles > 0u ? activeIoColor : mutedColor, cellBuf);
+
+                    ImGui::TableSetColumnIndex(4);
+                    if (vt.AdaptiveMipBias >= 3.99f)
+                    {
+                        snprintf(cellBuf, sizeof(cellBuf), "Mip +%.2f (MAX)", vt.AdaptiveMipBias);
+                        drawRightAligned(alertColor, cellBuf);
+                    }
+                    else if (vt.AdaptiveMipBias > 0.005f)
+                    {
+                        snprintf(cellBuf, sizeof(cellBuf), "Mip +%.2f", vt.AdaptiveMipBias);
+                        drawRightAligned(warnColor, cellBuf);
+                    }
+                    else
+                    {
+                        drawRightAligned(mutedColor, "Mip +0.00");
+                    }
+                }
+                else
+                {
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextColored(mutedColor, "inactive");
+                }
+
+                // VG Row
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                drawSystemDot(segments[2].Color, "VG");
+                const uint32_t vgOccPct = (vg.CapacitySlots > 0u)
+                    ? static_cast<uint32_t>((static_cast<double>(vg.ResidentSlots) * 100.0) / static_cast<double>(vg.CapacitySlots) + 0.5)
+                    : 0u;
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextColored(occupancyColor(vgOccPct), "%u / %u (%u%%)", vg.ResidentSlots, vg.CapacitySlots, vgOccPct);
+
+                ImGui::TableSetColumnIndex(2);
+                snprintf(cellBuf, sizeof(cellBuf), "%llu MiB", vg.AllocatedBytes >> 20);
+                drawRightAligned(textColor, cellBuf);
+
+                ImGui::TableSetColumnIndex(3);
+                snprintf(cellBuf, sizeof(cellBuf), "%u", vg.PendingIoPages);
+                drawRightAligned(vg.PendingIoPages > 0u ? activeIoColor : mutedColor, cellBuf);
+
+                ImGui::TableSetColumnIndex(4);
+                if (vg.AdaptiveLodScale >= 63.9f)
+                {
+                    snprintf(cellBuf, sizeof(cellBuf), "LOD %.1fx (MAX)", vg.AdaptiveLodScale);
+                    drawRightAligned(alertColor, cellBuf);
+                }
+                else if (vg.AdaptiveLodScale > 1.005f)
+                {
+                    snprintf(cellBuf, sizeof(cellBuf), "LOD %.2fx", vg.AdaptiveLodScale);
+                    drawRightAligned(warnColor, cellBuf);
+                }
+                else
+                {
+                    drawRightAligned(mutedColor, "LOD 1.00x");
+                }
+
+                ImGui::EndTable();
+            }
+            ImGui::PopStyleVar();
         }
         ImGui::End();
     }

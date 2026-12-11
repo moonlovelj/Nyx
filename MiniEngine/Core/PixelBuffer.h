@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "GpuMemory.h"
 #include "GpuResource.h"
 
 class EsramAllocator;
@@ -32,6 +33,10 @@ public:
     {
         (RotationAmount);
     }
+
+    // Selects the D3D12MA pool used by subsequent Create* calls (defaults to RenderTargets).
+    void SetMemoryPool( GpuMemoryPool Pool ) { m_MemoryPool = Pool; }
+    GpuMemoryPool GetMemoryPool( void ) const { return m_MemoryPool; }
 
     // Write the raw pixel buffer contents to a file
     // Note that data is preceded by a 16-byte header:  { DXGI_FORMAT, Pitch (in pixels), Width (in pixels), Height }
@@ -61,4 +66,5 @@ protected:
     uint32_t m_ArraySize;
     DXGI_FORMAT m_Format;
     uint32_t m_BankRotation;
+    GpuMemoryPool m_MemoryPool = GpuMemoryPool::RenderTargets;
 };

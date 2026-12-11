@@ -390,8 +390,29 @@ void GraphicsContext::SetScissor( const D3D12_RECT& rect )
     m_CommandList->RSSetScissorRects( 1, &rect );
 }
 
+void CommandContext::PerformInitialDiscardIfNeeded(GpuResource& Resource)
+{
+    if (!Resource.m_NeedsInitialDiscard)
+        return;
+
+    ASSERT(m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT,
+        "Deferred initial RT/DS DiscardResource requires a DIRECT command list.");
+    const D3D12_RESOURCE_STATES DiscardState = Resource.m_InitialDiscardState;
+    Resource.m_NeedsInitialDiscard = false;
+    Resource.m_InitialDiscardState = D3D12_RESOURCE_STATE_COMMON;
+
+    if (Resource.m_UsageState != DiscardState)
+        TransitionResource(Resource, DiscardState, true);
+    else
+        FlushResourceBarriers();
+
+    m_CommandList->DiscardResource(Resource.GetResource(), nullptr);
+}
+
 void CommandContext::TransitionResource(GpuResource& Resource, D3D12_RESOURCE_STATES NewState, bool FlushImmediate)
 {
+    PerformInitialDiscardIfNeeded(Resource);
+
     D3D12_RESOURCE_STATES OldState = Resource.m_UsageState;
 
     if (m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
@@ -432,6 +453,13 @@ void CommandContext::TransitionResource(GpuResource& Resource, D3D12_RESOURCE_ST
 void CommandContext::TransitionSubresource(GpuResource& Resource, uint32_t Subresource,
     D3D12_RESOURCE_STATES OldState, D3D12_RESOURCE_STATES NewState, bool FlushImmediate)
 {
+    if (Resource.m_NeedsInitialDiscard)
+    {
+        PerformInitialDiscardIfNeeded(Resource);
+        if (Resource.m_UsageState != OldState)
+            TransitionResource(Resource, OldState, true);
+    }
+
     if (m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
     {
         ASSERT((OldState & VALID_COMPUTE_QUEUE_RESOURCE_STATES) == OldState);
@@ -458,12 +486,13 @@ void CommandContext::TransitionSubresource(GpuResource& Resource, uint32_t Subre
 
 void CommandContext::SetTrackedResourceState(GpuResource& Resource, D3D12_RESOURCE_STATES State)
 {
-    Resource.m_UsageState = State;
-    Resource.m_TransitioningState = (D3D12_RESOURCE_STATES)-1;
+    Resource.SetUsageState(State);
 }
 
 void CommandContext::BeginResourceTransition(GpuResource& Resource, D3D12_RESOURCE_STATES NewState, bool FlushImmediate)
 {
+    PerformInitialDiscardIfNeeded(Resource);
+
     // If it's already transitioning, finish that transition
     if (Resource.m_TransitioningState != (D3D12_RESOURCE_STATES)-1)
         TransitionResource(Resource, Resource.m_TransitioningState);
@@ -540,6 +569,9 @@ void CommandContext::InitializeTexture( GpuResource& Dest, UINT NumSubresources,
     CommandContext& InitContext = CommandContext::Begin();
 
     // copy data to the intermediate upload heap and then schedule a copy from the upload heap to the default texture
+    Dest.m_NeedsInitialDiscard = false;
+    Dest.m_InitialDiscardState = D3D12_RESOURCE_STATE_COMMON;
+    InitContext.TransitionResource(Dest, D3D12_RESOURCE_STATE_COPY_DEST, true);
     DynAlloc mem = InitContext.ReserveUploadMemory(uploadBufferSize);
     UpdateSubresources(InitContext.m_CommandList, Dest.GetResource(), mem.Buffer.GetResource(), 0, 0, NumSubresources, SubData);
     InitContext.TransitionResource(Dest, D3D12_RESOURCE_STATE_GENERIC_READ);

@@ -69,7 +69,9 @@ namespace Graphics
     extern TypedBuffer g_FXAAColorQueue;
 
     void CreateSceneBuffers(uint32_t width, uint32_t height);
+    void DestroySceneBuffers();
     void CreatePostEffectsBuffers(uint32_t width, uint32_t height);
+    void DestroyPostEffectsBuffers();
     void DestroyRenderingBuffers();
 
     void EnsureTemporalBuffers(uint32_t width, uint32_t height);

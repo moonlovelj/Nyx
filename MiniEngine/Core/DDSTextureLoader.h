@@ -27,6 +27,8 @@
 #include <stdint.h>
 #pragma warning(pop)
 
+namespace D3D12MA { class Allocation; }
+
 enum DDS_ALPHA_MODE
 {
     DDS_ALPHA_MODE_UNKNOWN       = 0,
@@ -41,18 +43,21 @@ HRESULT __cdecl CreateDDSTextureFromMemory( _In_ ID3D12Device* d3dDevice,
                                                 _In_ size_t ddsDataSize,
                                                 _In_ size_t maxsize,
                                                 _In_ bool forceSRGB,
-                                                _Outptr_opt_ ID3D12Resource** texture,
+                                                _Outptr_ ID3D12Resource** texture,
                                                 _In_ D3D12_CPU_DESCRIPTOR_HANDLE textureView,
-                                                _Out_opt_ DDS_ALPHA_MODE* alphaMode = nullptr
+                                                _Out_opt_ DDS_ALPHA_MODE* alphaMode,
+                                                _Outptr_ D3D12MA::Allocation** allocation,
+                                                _In_opt_z_ const wchar_t* debugName = nullptr
                                             );
 
 HRESULT __cdecl CreateDDSTextureFromFile( _In_ ID3D12Device* d3dDevice,
                                             _In_z_ const wchar_t* szFileName,
                                             _In_ size_t maxsize,
                                             _In_ bool forceSRGB,
-                                            _Outptr_opt_ ID3D12Resource** texture,
+                                            _Outptr_ ID3D12Resource** texture,
                                             _In_ D3D12_CPU_DESCRIPTOR_HANDLE textureView,
-                                            _Out_opt_ DDS_ALPHA_MODE* alphaMode = nullptr
+                                            _Out_opt_ DDS_ALPHA_MODE* alphaMode,
+                                            _Outptr_ D3D12MA::Allocation** allocation
                                             );
 
 size_t BitsPerPixel(_In_ DXGI_FORMAT fmt);

@@ -168,6 +168,7 @@ public:
 protected:
 
     void BindDescriptorHeaps( void );
+    void PerformInitialDiscardIfNeeded( GpuResource& Resource );
 
     CommandListManager* m_OwningManager;
     ID3D12GraphicsCommandList* m_CommandList;

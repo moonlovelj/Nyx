@@ -36,7 +36,7 @@ namespace GeometryStreaming
         uint32_t PinnedCount = 0u;
         Clock::time_point EmptySince{};
         uint64_t Fence = 0u;
-        Microsoft::WRL::ComPtr<ID3D12Resource> RetiredResource;
+        GpuAllocatedResource RetiredChunk;
         bool Draining = false;
 
         uint32_t LiveSlotCount(uint32_t slotsPerChunk) const
@@ -286,7 +286,7 @@ namespace GeometryStreaming
             s_ChunkLifetimes.back().Descriptor = descriptor;
         }
         auto& chunk = m_GeometryChunksGPU[index];
-        const HRESULT result = chunk.TryCreate(L"Geometry Chunk", Renderer::kChunkSizeInBytes / 4, 4);
+        const HRESULT result = chunk.TryCreate(L"Geometry Chunk", Renderer::kChunkSizeInBytes / 4, 4, nullptr, GpuMemoryPool::VgGeometryChunks);
         if (FAILED(result))
         {
             if (result != s_LastAllocationResult)
@@ -332,7 +332,7 @@ namespace GeometryStreaming
         {
             if (lifetime.Fence && Graphics::g_CommandManager.IsFenceComplete(lifetime.Fence))
             {
-                lifetime.RetiredResource.Reset();
+                lifetime.RetiredChunk.Reset();
                 lifetime.Fence = 0u;
                 s_AllocatedBytes -= Renderer::kChunkSizeInBytes;
                 LogChunkStats(L"released chunk");
@@ -359,7 +359,7 @@ namespace GeometryStreaming
             lifetime.Draining = false;
             // All geometry consumers and address updates use the graphics queue.
             lifetime.Fence = Graphics::g_CommandManager.GetGraphicsQueue().IncrementFence();
-            lifetime.RetiredResource = m_GeometryChunksGPU[i].GetResource();
+            m_GeometryChunksGPU[i].DetachForDeferredRelease(lifetime.RetiredChunk);
             m_GeometryChunksGPU[i].Destroy();
             break;
         }
@@ -1074,6 +1074,7 @@ void GeometryStreaming::Shutdown()
     for (auto& lifetime : s_ChunkLifetimes)
     {
         if (lifetime.Fence) Graphics::g_CommandManager.WaitForFence(lifetime.Fence);
+        lifetime.RetiredChunk.Reset();
         Renderer::FreeGeometryDescriptor(lifetime.Descriptor);
     }
     s_ChunkLifetimes.clear();

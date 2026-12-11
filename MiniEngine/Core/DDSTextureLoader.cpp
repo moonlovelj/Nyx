@@ -23,6 +23,7 @@
 #include "DDSTextureLoader.h"
 
 #include "dds.h"
+#include "GpuMemory.h"
 #include "GpuResource.h"
 #include "GraphicsCore.h"
 #include "CommandContext.h"
@@ -794,11 +795,19 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
                                    _In_ DXGI_FORMAT format,
                                    _In_ bool forceSRGB,
                                    _In_ bool isCubeMap,
-                                   _Outptr_opt_ ID3D12Resource** texture,
-                                   _In_ D3D12_CPU_DESCRIPTOR_HANDLE textureView )
+                                   _Outptr_ ID3D12Resource** texture,
+                                   _In_ D3D12_CPU_DESCRIPTOR_HANDLE textureView,
+                                   _Outptr_ D3D12MA::Allocation** allocation,
+                                   _In_opt_z_ const wchar_t* debugName )
 {
-    if ( !d3dDevice )
+    ASSERT(d3dDevice != nullptr && texture != nullptr && allocation != nullptr);
+    if ( !d3dDevice || !texture || !allocation )
         return E_POINTER;
+
+    *texture = nullptr;
+    *allocation = nullptr;
+
+    const wchar_t* resourceName = (debugName != nullptr && debugName[0] != L'\0') ? debugName : L"DDSTextureLoader";
 
     HRESULT hr = E_FAIL;
 
@@ -806,13 +815,6 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
     {
         format = MakeSRGB( format );
     }
-
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
 
     D3D12_RESOURCE_DESC ResourceDesc;
     ResourceDesc.Alignment = 0;
@@ -832,9 +834,18 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
             {
                 ResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
 
+                D3D12MA::Allocation* alloc = nullptr;
                 ID3D12Resource* tex = nullptr;
-                hr = d3dDevice->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE, &ResourceDesc,
-                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&tex));
+                hr = GpuMemory::CreateTexture(
+                    d3dDevice,
+                    ResourceDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    nullptr,
+                    GpuMemoryPool::Default,
+                    D3D12MA::ALLOCATION_FLAG_NONE,
+                    &alloc,
+                    &tex,
+                    resourceName);
 
                 if (SUCCEEDED( hr ) && tex != nullptr)
                 {
@@ -856,15 +867,8 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
 
                     d3dDevice->CreateShaderResourceView( tex, &SRVDesc, textureView );
 
-                    if (texture != nullptr)
-                    {
-                        *texture = tex;
-                    }
-                    else
-                    {
-                        tex->SetName(L"DDS Texture (1D)");
-                        tex->Release();
-                    }
+                    *texture = tex;
+                    *allocation = alloc;
                 }
             }
            break;
@@ -873,9 +877,18 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
             {
                 ResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 
+                D3D12MA::Allocation* alloc = nullptr;
                 ID3D12Resource* tex = nullptr;
-                hr = d3dDevice->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE, &ResourceDesc,
-                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&tex));
+                hr = GpuMemory::CreateTexture(
+                    d3dDevice,
+                    ResourceDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    nullptr,
+                    GpuMemoryPool::Default,
+                    D3D12MA::ALLOCATION_FLAG_NONE,
+                    &alloc,
+                    &tex,
+                    resourceName);
 
                 if (SUCCEEDED( hr ) && tex != 0)
                 {
@@ -914,15 +927,8 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
 
                     d3dDevice->CreateShaderResourceView( tex, &SRVDesc, textureView );
 
-                    if (texture != nullptr)
-                    {
-                        *texture = tex;
-                    }
-                    else
-                    {
-                        tex->SetName(L"DDS Texture (2D)");
-                        tex->Release();
-                    }
+                    *texture = tex;
+                    *allocation = alloc;
                 }
             }
             break;
@@ -932,9 +938,18 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
                 ResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
                 ResourceDesc.DepthOrArraySize = static_cast<UINT16>( depth );
 
+                D3D12MA::Allocation* alloc = nullptr;
                 ID3D12Resource* tex = nullptr;
-                hr = d3dDevice->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE, &ResourceDesc,
-                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, MY_IID_PPV_ARGS(&tex));
+                hr = GpuMemory::CreateTexture(
+                    d3dDevice,
+                    ResourceDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    nullptr,
+                    GpuMemoryPool::Default,
+                    D3D12MA::ALLOCATION_FLAG_NONE,
+                    &alloc,
+                    &tex,
+                    resourceName);
 
                 if (SUCCEEDED( hr ) && tex != nullptr)
                 {
@@ -948,15 +963,8 @@ static HRESULT CreateD3DResources( _In_ ID3D12Device* d3dDevice,
 
                     d3dDevice->CreateShaderResourceView( tex, &SRVDesc, textureView );
 
-                    if (texture != nullptr)
-                    {
-                        *texture = tex;
-                    }
-                    else
-                    {
-                        tex->SetName(L"DDS Texture (3D)");
-                        tex->Release();
-                    }
+                    *texture = tex;
+                    *allocation = alloc;
                 }
             }
            break;
@@ -972,8 +980,10 @@ static HRESULT CreateTextureFromDDS( _In_ ID3D12Device* d3dDevice,
                                      _In_ size_t bitSize,
                                      _In_ size_t maxsize,
                                      _In_ bool forceSRGB,
-                                     _Outptr_opt_ ID3D12Resource** texture,
-                                     _In_ D3D12_CPU_DESCRIPTOR_HANDLE textureView )
+                                     _Outptr_ ID3D12Resource** texture,
+                                     _In_ D3D12_CPU_DESCRIPTOR_HANDLE textureView,
+                                     _Outptr_ D3D12MA::Allocation** allocation,
+                                     _In_opt_z_ const wchar_t* debugName )
 {
     HRESULT hr = S_OK;
 
@@ -1162,7 +1172,7 @@ static HRESULT CreateTextureFromDDS( _In_ ID3D12Device* d3dDevice,
         {
             hr = CreateD3DResources( d3dDevice, resDim, twidth, theight, tdepth, mipCount - skipMip, arraySize,
                                      format, forceSRGB,
-                                     isCubeMap, texture, textureView );
+                                     isCubeMap, texture, textureView, allocation, debugName );
 
             if ( FAILED(hr) && !maxsize && (mipCount > 1) )
             {
@@ -1177,7 +1187,7 @@ static HRESULT CreateTextureFromDDS( _In_ ID3D12Device* d3dDevice,
                 {
                     hr = CreateD3DResources( d3dDevice, resDim, twidth, theight, tdepth, mipCount - skipMip, arraySize,
                                              format, forceSRGB,
-                                             isCubeMap, texture, textureView );
+                                             isCubeMap, texture, textureView, allocation, debugName );
                 }
             }
         }
@@ -1232,11 +1242,18 @@ HRESULT CreateDDSTextureFromMemory(
     bool forceSRGB,
     ID3D12Resource** texture,
     D3D12_CPU_DESCRIPTOR_HANDLE textureView,
-    DDS_ALPHA_MODE* alphaMode )
+    DDS_ALPHA_MODE* alphaMode,
+    D3D12MA::Allocation** allocation,
+    const wchar_t* debugName )
 {
     if ( texture )
     {
         *texture = nullptr;
+    }
+
+    if ( allocation )
+    {
+        *allocation = nullptr;
     }
 
     if ( alphaMode )
@@ -1244,7 +1261,8 @@ HRESULT CreateDDSTextureFromMemory(
         *alphaMode = DDS_ALPHA_MODE_UNKNOWN;
     }
 
-    if (!d3dDevice || !ddsData)
+    ASSERT(texture != nullptr && allocation != nullptr);
+    if (!d3dDevice || !ddsData || !texture || !allocation)
     {
         return E_INVALIDARG;
     }
@@ -1285,17 +1303,9 @@ HRESULT CreateDDSTextureFromMemory(
 
     HRESULT hr = CreateTextureFromDDS( d3dDevice,
                                        header, ddsData + offset, ddsDataSize - offset, maxsize,
-                                       forceSRGB, texture, textureView );
-    if ( SUCCEEDED(hr) )
-    {
-        if (texture != nullptr && *texture != nullptr)
-        {
-            (*texture)->SetName(L"DDSTextureLoader");
-        }
-
-        if ( alphaMode )
-            *alphaMode = GetAlphaMode( header );
-    }
+                                       forceSRGB, texture, textureView, allocation, debugName );
+    if ( SUCCEEDED(hr) && alphaMode )
+        *alphaMode = GetAlphaMode( header );
 
     return hr;
 }
@@ -1309,11 +1319,17 @@ HRESULT CreateDDSTextureFromFile(
     bool forceSRGB,
     ID3D12Resource** texture,
     D3D12_CPU_DESCRIPTOR_HANDLE textureView,
-    DDS_ALPHA_MODE* alphaMode )
+    DDS_ALPHA_MODE* alphaMode,
+    D3D12MA::Allocation** allocation )
 {
     if ( texture )
     {
         *texture = nullptr;
+    }
+
+    if ( allocation )
+    {
+        *allocation = nullptr;
     }
 
     if ( alphaMode )
@@ -1321,7 +1337,8 @@ HRESULT CreateDDSTextureFromFile(
         *alphaMode = DDS_ALPHA_MODE_UNKNOWN;
     }
 
-    if (!d3dDevice || !fileName)
+    ASSERT(texture != nullptr && allocation != nullptr);
+    if (!d3dDevice || !fileName || !texture || !allocation)
     {
         return E_INVALIDARG;
     }
@@ -1339,13 +1356,10 @@ HRESULT CreateDDSTextureFromFile(
 
     hr = CreateTextureFromDDS( d3dDevice,
                                header, bitData, bitSize, maxsize,
-                               forceSRGB, texture, textureView );
+                               forceSRGB, texture, textureView, allocation, fileName );
 
     if ( alphaMode )
         *alphaMode = GetAlphaMode( header );
-
-    if (SUCCEEDED(hr))
-        (*texture)->SetName(fileName);
 
     return hr;
 }

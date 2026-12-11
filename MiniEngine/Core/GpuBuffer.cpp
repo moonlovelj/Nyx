@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "GpuBuffer.h"
+#include "GpuMemory.h"
 #include "GraphicsCore.h"
 #include "EsramAllocator.h"
 #include "CommandContext.h"
@@ -21,12 +22,12 @@
 
 using namespace Graphics;
 
-void GpuBuffer::Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize, const void* initialData )
+void GpuBuffer::Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize, const void* initialData, GpuMemoryPool pool )
 {
-    ASSERT_SUCCEEDED(TryCreate(name, NumElements, ElementSize, initialData));
+    ASSERT_SUCCEEDED(TryCreate(name, NumElements, ElementSize, initialData, pool));
 }
 
-HRESULT GpuBuffer::TryCreate(const std::wstring& name, uint32_t NumElements, uint32_t ElementSize, const void* initialData)
+HRESULT GpuBuffer::TryCreate(const std::wstring& name, uint32_t NumElements, uint32_t ElementSize, const void* initialData, GpuMemoryPool pool)
 {
     Destroy();
 
@@ -38,15 +39,16 @@ HRESULT GpuBuffer::TryCreate(const std::wstring& name, uint32_t NumElements, uin
 
     m_UsageState = D3D12_RESOURCE_STATE_COMMON;
 
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
-    const HRESULT result = g_Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE,
-        &ResourceDesc, m_UsageState, nullptr, MY_IID_PPV_ARGS(&m_pResource));
+    const HRESULT result = GpuMemory::CreateBuffer(
+        g_Device,
+        ResourceDesc,
+        m_UsageState,
+        D3D12_HEAP_TYPE_DEFAULT,
+        pool,
+        D3D12MA::ALLOCATION_FLAG_NONE,
+        m_pAllocation.GetAddressOf(),
+        m_pResource.GetAddressOf(),
+        name.c_str());
     if (FAILED(result)) return result;
 
     m_GpuVirtualAddress = m_pResource->GetGPUVirtualAddress();
@@ -54,17 +56,11 @@ HRESULT GpuBuffer::TryCreate(const std::wstring& name, uint32_t NumElements, uin
     if (initialData)
         CommandContext::InitializeBuffer(*this, initialData, m_BufferSize);
 
-#ifdef RELEASE
-    (name);
-#else
-    m_pResource->SetName(name.c_str());
-#endif
-
     CreateDerivedViews();
     return S_OK;
 }
 
-void GpuBuffer::Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize, const UploadBuffer& srcData, uint32_t srcOffset )
+void GpuBuffer::Create( const std::wstring& name, uint32_t NumElements, uint32_t ElementSize, const UploadBuffer& srcData, uint32_t srcOffset, GpuMemoryPool pool )
 {
     Destroy();
 
@@ -76,26 +72,20 @@ void GpuBuffer::Create( const std::wstring& name, uint32_t NumElements, uint32_t
 
     m_UsageState = D3D12_RESOURCE_STATE_COMMON;
 
-    D3D12_HEAP_PROPERTIES HeapProps;
-    HeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    HeapProps.CreationNodeMask = 1;
-    HeapProps.VisibleNodeMask = 1;
-
-    ASSERT_SUCCEEDED( 
-        g_Device->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE,
-            &ResourceDesc, m_UsageState, nullptr, MY_IID_PPV_ARGS(&m_pResource)) );
+    ASSERT_SUCCEEDED(GpuMemory::CreateBuffer(
+        g_Device,
+        ResourceDesc,
+        m_UsageState,
+        D3D12_HEAP_TYPE_DEFAULT,
+        pool,
+        D3D12MA::ALLOCATION_FLAG_NONE,
+        m_pAllocation.GetAddressOf(),
+        m_pResource.GetAddressOf(),
+        name.c_str()));
 
     m_GpuVirtualAddress = m_pResource->GetGPUVirtualAddress();
 
     CommandContext::InitializeBuffer(*this, srcData, srcOffset);
-
-#ifdef RELEASE
-    (name);
-#else
-    m_pResource->SetName(name.c_str());
-#endif
 
     CreateDerivedViews();
 }
@@ -104,6 +94,8 @@ void GpuBuffer::Create( const std::wstring& name, uint32_t NumElements, uint32_t
 void GpuBuffer::CreatePlaced(const std::wstring& name, ID3D12Heap* pBackingHeap, uint32_t HeapOffset, uint32_t NumElements, uint32_t ElementSize,
     const void* initialData)
 {
+    Destroy();
+
     m_ElementCount = NumElements;
     m_ElementSize = ElementSize;
     m_BufferSize = NumElements * ElementSize;

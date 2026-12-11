@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "HierarchicalDepthBuffer.h"
+#include "GpuMemory.h"
 #include "GraphicsCommon.h"
 #include "CommandContext.h"
 #include "EsramAllocator.h"
@@ -14,20 +15,19 @@ void HierarchicalDepthBuffer::CreateTextureResourceInternal(ID3D12Device* Device
 
 	(void)VidMemPtr;
 
-	{
-		CD3DX12_HEAP_PROPERTIES HeapProps(D3D12_HEAP_TYPE_DEFAULT);
-		ASSERT_SUCCEEDED(Device->CreateCommittedResource(&HeapProps, D3D12_HEAP_FLAG_NONE,
-			&ResourceDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, MY_IID_PPV_ARGS(&m_pResource)));
-	}
+	ASSERT_SUCCEEDED(GpuMemory::CreateTexture(
+		Device,
+		ResourceDesc,
+		D3D12_RESOURCE_STATE_COMMON,
+		nullptr,
+		GpuMemoryPool::RenderTargets,
+		D3D12MA::ALLOCATION_FLAG_NONE,
+		m_pAllocation.GetAddressOf(),
+		m_pResource.GetAddressOf(),
+		Name.c_str()));
 
 	m_UsageState = D3D12_RESOURCE_STATE_COMMON;
 	m_GpuVirtualAddress = D3D12_GPU_VIRTUAL_ADDRESS_NULL;
-
-#ifndef RELEASE
-	m_pResource->SetName(Name.c_str());
-#else
-	(Name);
-#endif
 }
 
 void HierarchicalDepthBuffer::CreateDerivedViews(ID3D12Device* Device, DXGI_FORMAT Format, uint32_t NumMips)

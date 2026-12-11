@@ -46,12 +46,20 @@ struct DynAlloc
 class LinearAllocationPage : public GpuResource
 {
 public:
-    LinearAllocationPage(ID3D12Resource* pResource, D3D12_RESOURCE_STATES Usage) : GpuResource()
+    LinearAllocationPage(ID3D12Resource* pResource, D3D12_RESOURCE_STATES Usage, D3D12MA::Allocation* pAllocation, bool CpuWritable)
+        : GpuResource()
+        , m_CpuVirtualAddress(nullptr)
+        , m_CpuWritable(CpuWritable)
     {
+        ASSERT(pResource != nullptr && pAllocation != nullptr);
         m_pResource.Attach(pResource);
+        m_pAllocation.Attach(pAllocation);
         m_UsageState = Usage;
         m_GpuVirtualAddress = m_pResource->GetGPUVirtualAddress();
-        m_pResource->Map(0, nullptr, &m_CpuVirtualAddress);
+        if (m_CpuWritable)
+        {
+            ASSERT_SUCCEEDED(m_pResource->Map(0, nullptr, &m_CpuVirtualAddress));
+        }
     }
 
     ~LinearAllocationPage()
@@ -61,9 +69,9 @@ public:
 
     void Map(void)
     {
-        if (m_CpuVirtualAddress == nullptr)
+        if (m_CpuWritable && m_CpuVirtualAddress == nullptr)
         {
-            m_pResource->Map(0, nullptr, &m_CpuVirtualAddress);
+            ASSERT_SUCCEEDED(m_pResource->Map(0, nullptr, &m_CpuVirtualAddress));
         }
     }
 
@@ -77,7 +85,7 @@ public:
     }
 
     void* m_CpuVirtualAddress;
-    D3D12_GPU_VIRTUAL_ADDRESS m_GpuVirtualAddress;
+    bool m_CpuWritable;
 };
 
 enum LinearAllocatorType
@@ -111,7 +119,7 @@ public:
     // "large" pages.
     void FreeLargePages( uint64_t FenceID, const std::vector<LinearAllocationPage*>& Pages );
 
-    void Destroy( void ) { m_PagePool.clear(); }
+    void Destroy( void );
 
 private:
 

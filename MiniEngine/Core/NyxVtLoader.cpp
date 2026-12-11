@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "NyxVtLoader.h"
 #include "CommandContext.h"
+#include "GpuMemory.h"
 #include "GpuResource.h"
 #include "GraphicsCore.h"
 #include "DirectXTex.h"
@@ -164,18 +165,22 @@ namespace Graphics
         uint32_t textureId,
         const NyxVtLoadOptions& options,
         ID3D12Resource** outTexture,
+        D3D12MA::Allocation** outAllocation,
         D3D12_CPU_DESCRIPTOR_HANDLE srvHandle,
         NyxVtLoadResult* outResult,
         std::string* outError)
     {
+        ASSERT(outTexture != nullptr && outAllocation != nullptr);
         if (outTexture != nullptr)
             *outTexture = nullptr;
+        if (outAllocation != nullptr)
+            *outAllocation = nullptr;
         if (outResult != nullptr)
             *outResult = {};
 
-        if (device == nullptr || !container.IsOpen())
+        if (device == nullptr || outTexture == nullptr || outAllocation == nullptr || !container.IsOpen())
         {
-            SetError(outError, "Invalid device or closed .nyxvt container");
+            SetError(outError, "Invalid device, null outputs, or closed .nyxvt container");
             return E_INVALIDARG;
         }
 
@@ -216,24 +221,24 @@ namespace Graphics
         texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-        D3D12_HEAP_PROPERTIES heapProps = {};
-        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-        heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        heapProps.CreationNodeMask = 1;
-        heapProps.VisibleNodeMask = 1;
+        const std::wstring debugName = container.GetFilePath() + L"#tex" + std::to_wstring(textureId);
 
+        // Declare allocation before resource so early error returns destroy resource before allocation.
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        HRESULT hr = device->CreateCommittedResource(
-            &heapProps,
-            D3D12_HEAP_FLAG_NONE,
-            &texDesc,
+        HRESULT hr = GpuMemory::CreateTexture(
+            device,
+            texDesc,
             D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr,
-            MY_IID_PPV_ARGS(&resource));
+            GpuMemoryPool::Default,
+            D3D12MA::ALLOCATION_FLAG_NONE,
+            allocation.GetAddressOf(),
+            resource.GetAddressOf(),
+            debugName.c_str());
         if (FAILED(hr))
         {
-            SetError(outError, "CreateCommittedResource failed for .nyxvt resident texture");
+            SetError(outError, "GpuMemory::CreateTexture failed for .nyxvt resident texture");
             return hr;
         }
 
@@ -408,9 +413,6 @@ namespace Graphics
         srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
         device->CreateShaderResourceView(resource.Get(), &srvDesc, srvHandle);
 
-        const std::wstring debugName = container.GetFilePath() + L"#tex" + std::to_wstring(textureId);
-        resource->SetName(debugName.c_str());
-
         if (outResult != nullptr)
         {
             outResult->StartMip = startMip;
@@ -421,8 +423,8 @@ namespace Graphics
             outResult->UsedUnalignedBlockFallback = decodeUnalignedFallback;
         }
 
-        if (outTexture != nullptr)
-            *outTexture = resource.Detach();
+        *outTexture = resource.Detach();
+        *outAllocation = allocation.Detach();
 
         return S_OK;
     }

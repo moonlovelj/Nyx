@@ -138,6 +138,14 @@ void Graphics::EnsureDoFBuffers(uint32_t width, uint32_t height)
         return;
 
     DestroyDoFBuffers();
+    g_DoFTileClass[0].SetAllowRenderTarget(false);
+    g_DoFTileClass[1].SetAllowRenderTarget(false);
+    g_DoFPresortBuffer.SetAllowRenderTarget(false);
+    g_DoFPrefilter.SetAllowRenderTarget(false);
+    g_DoFBlurColor[0].SetAllowRenderTarget(false);
+    g_DoFBlurColor[1].SetAllowRenderTarget(false);
+    g_DoFBlurAlpha[0].SetAllowRenderTarget(false);
+    g_DoFBlurAlpha[1].SetAllowRenderTarget(false);
     g_DoFTileClass[0].Create(L"DoF Tile Classification Buffer 0", w4, h4, 1, DXGI_FORMAT_R11G11B10_FLOAT);
     g_DoFTileClass[1].Create(L"DoF Tile Classification Buffer 1", w4, h4, 1, DXGI_FORMAT_R11G11B10_FLOAT);
     g_DoFPresortBuffer.Create(L"DoF Presort Buffer", w1, h1, 1, DXGI_FORMAT_R11G11B10_FLOAT);
@@ -167,6 +175,7 @@ void Graphics::EnsureMotionPrepBuffer(uint32_t width, uint32_t height)
         return;
 
     DestroyMotionPrepBuffer();
+    g_MotionPrepBuffer.SetAllowRenderTarget(false);
     g_MotionPrepBuffer.Create(L"Motion Blur Prep", w1, h1, 1, HDR_MOTION_FORMAT);
 }
 
@@ -190,6 +199,9 @@ void Graphics::EnsureMinMaxDepthBuffers(uint32_t width, uint32_t height)
         return;
 
     DestroyMinMaxDepthBuffers();
+    g_MinMaxDepth8.SetAllowRenderTarget(false);
+    g_MinMaxDepth16.SetAllowRenderTarget(false);
+    g_MinMaxDepth32.SetAllowRenderTarget(false);
     g_MinMaxDepth8.Create(L"MinMaxDepth 8x8", w3, h3, 1, DXGI_FORMAT_R32_UINT);
     g_MinMaxDepth16.Create(L"MinMaxDepth 16x16", w4, h4, 1, DXGI_FORMAT_R32_UINT);
     g_MinMaxDepth32.Create(L"MinMaxDepth 32x32", w5, h5, 1, DXGI_FORMAT_R32_UINT);
@@ -220,8 +232,48 @@ void Graphics::DestroyHorizontalBuffer()
     g_HorizontalBuffer.Destroy();
 }
 
+void Graphics::DestroySceneBuffers()
+{
+    g_SceneColorBuffer.Destroy();
+    g_GBufferA.Destroy();
+    g_GBufferB.Destroy();
+    g_GBufferC.Destroy();
+    g_ReconstructionVelocity.Destroy();
+    g_VelocityBuffer.Destroy();
+    g_VisibilityBuffer.Destroy();
+    g_LinearDepth[0].Destroy();
+    g_LinearDepth[1].Destroy();
+    g_SceneDepthBuffer.Destroy();
+    g_FurthestHZB[0].Destroy();
+    g_FurthestHZB[1].Destroy();
+    g_SSAOFullScreen.Destroy();
+    ReleaseTemporalBuffers();
+    ReleaseDoFBuffers();
+    g_MotionPrepBuffer.Destroy();
+    ReleaseMinMaxDepthBuffers();
+}
+
+void Graphics::DestroyPostEffectsBuffers()
+{
+    g_PostEffectsBuffer.Destroy();
+    g_Histogram.Destroy();
+    g_LumaLR.Destroy();
+    for (int i = 0; i < 2; ++i)
+    {
+        g_aBloomUAV1[i].Destroy();
+        g_aBloomUAV2[i].Destroy();
+        g_aBloomUAV3[i].Destroy();
+        g_aBloomUAV4[i].Destroy();
+        g_aBloomUAV5[i].Destroy();
+    }
+}
+
 void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 {
+    // Batch-destroy all resolution-dependent scene buffers first so D3D12MA can reclaim
+    // whole 64 MiB RenderTargets blocks cleanly before allocating the new resolution.
+    DestroySceneBuffers();
+
     EsramAllocator esram;
 
     esram.PushStack();
@@ -230,22 +282,40 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
         g_GBufferA.Create( L"GBufferA", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16_UNORM, esram );
         g_GBufferB.Create( L"GBufferB", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, esram );
         g_GBufferC.Create( L"GBufferC", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8G8B8A8_UNORM, esram );
-        // IBL textures are independent of the render resolution. Preserve their
-        // precomputed contents and shader-visible descriptors when scene buffers resize.
+        // IBL textures are independent of render resolution and allocated in GpuMemoryPool::Default
+        // so they never pin 64 MiB blocks in the RenderTargets pool across window/DLSS resizes.
         if (g_IBLCubeMap.GetResource() == nullptr)
+        {
+            g_IBLCubeMap.SetMemoryPool(GpuMemoryPool::Default);
+            g_IBLCubeMap.SetAllowRenderTarget(false);
             g_IBLCubeMap.CreateCube(L"IBLCubeMap", IBL::g_IBLCubeMapSize, IBL::g_IBLCubeMapSize, 0, DXGI_FORMAT_R16G16B16A16_FLOAT, esram);
+        }
         if (g_IBLDiffuseLDMap.GetResource() == nullptr)
+        {
+            g_IBLDiffuseLDMap.SetMemoryPool(GpuMemoryPool::Default);
+            g_IBLDiffuseLDMap.SetAllowRenderTarget(false);
             g_IBLDiffuseLDMap.CreateCube( L"IBLDiffuseLDMap", IBL::g_IBLDiffuseLDMapSize, IBL::g_IBLDiffuseLDMapSize, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, esram );
+        }
         if (g_IBLSpecularLDMap.GetResource() == nullptr)
+        {
+            g_IBLSpecularLDMap.SetMemoryPool(GpuMemoryPool::Default);
+            g_IBLSpecularLDMap.SetAllowRenderTarget(false);
             g_IBLSpecularLDMap.CreateCube(L"IBLSpecularLDMap", IBL::g_IBLSpecularLDMapSize, IBL::g_IBLSpecularLDMapSize, IBL::g_IBLSpecularLDMapMipCount, DXGI_FORMAT_R16G16B16A16_FLOAT, esram);
+        }
         if (g_IBLLut.GetResource() == nullptr)
+        {
+            g_IBLLut.SetMemoryPool(GpuMemoryPool::Default);
+            g_IBLLut.SetAllowRenderTarget(false);
             g_IBLLut.Create(L"IBL Lut", IBL::g_IBLLutSize, IBL::g_IBLLutSize, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        }
         g_ReconstructionVelocity.Create(L"Reconstruction Velocity", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16_FLOAT);
         g_VelocityBuffer.Create( L"Motion Vectors", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_UINT );
 		g_VisibilityBuffer.Create(L"Visibility Buffer", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32G32_UINT, esram);
 
         esram.PushStack();	// Render HDR image
 
+            g_LinearDepth[0].SetAllowRenderTarget(false);
+            g_LinearDepth[1].SetAllowRenderTarget(false);
             g_LinearDepth[0].Create( L"Linear Depth 0", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_FLOAT );
             g_LinearDepth[1].Create( L"Linear Depth 1", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_FLOAT );
 
@@ -261,11 +331,6 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 
                 esram.PopStack();	// End Shading
 
-                // Drop resolution-dependent on-demand buffers; each active pass recreates them at the new size.
-                ReleaseTemporalBuffers();
-                ReleaseDoFBuffers();
-                g_MotionPrepBuffer.Destroy();
-                ReleaseMinMaxDepthBuffers();
                 TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::ResolutionChanged);
 
             esram.PopStack();	// End opaque geometry
@@ -278,10 +343,11 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
 
 void Graphics::CreatePostEffectsBuffers(uint32_t bufferWidth, uint32_t bufferHeight)
 {
+    DestroyPostEffectsBuffers();
+
+    g_PostEffectsBuffer.SetAllowRenderTarget(false);
     if (!g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT || !g_bTypedUAVLoadSupport_R11G11B10_FLOAT)
         g_PostEffectsBuffer.Create( L"Post Effects Buffer", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R32_UINT );
-    else
-        g_PostEffectsBuffer.Destroy();
     g_Histogram.Create( L"Histogram", 256, 4 );
 
     // Divisible by 128 so that after dividing by 16, we still have multiples of 8x8 tiles.  The bloom
@@ -289,7 +355,16 @@ void Graphics::CreatePostEffectsBuffers(uint32_t bufferWidth, uint32_t bufferHei
     const uint32_t kBloomWidth = bufferWidth > 2560 ? 1280 : 640;
     const uint32_t kBloomHeight = bufferHeight > 1440 ? 768 : 384;
 
+    g_LumaLR.SetAllowRenderTarget(false);
     g_LumaLR.Create( L"Luma Buffer", kBloomWidth, kBloomHeight, 1, DXGI_FORMAT_R8_UINT );
+    for (int i = 0; i < 2; ++i)
+    {
+        g_aBloomUAV1[i].SetAllowRenderTarget(false);
+        g_aBloomUAV2[i].SetAllowRenderTarget(false);
+        g_aBloomUAV3[i].SetAllowRenderTarget(false);
+        g_aBloomUAV4[i].SetAllowRenderTarget(false);
+        g_aBloomUAV5[i].SetAllowRenderTarget(false);
+    }
     g_aBloomUAV1[0].Create( L"Bloom Buffer 1a", kBloomWidth,    kBloomHeight,    1, DefaultHdrColorFormat );
     g_aBloomUAV1[1].Create( L"Bloom Buffer 1b", kBloomWidth,    kBloomHeight,    1, DefaultHdrColorFormat);
     g_aBloomUAV2[0].Create( L"Bloom Buffer 2a", kBloomWidth/2,  kBloomHeight/2,  1, DefaultHdrColorFormat );

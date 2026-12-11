@@ -68,11 +68,12 @@ public:
 
     // Get pre-created CPU-visible descriptor handles
     const D3D12_CPU_DESCRIPTOR_HANDLE& GetSRV(void) const { return m_SRVHandle; }
-    const D3D12_CPU_DESCRIPTOR_HANDLE& GetRTV(void) const { return m_RTVHandle; }
+    const D3D12_CPU_DESCRIPTOR_HANDLE& GetRTV(void) const { ASSERT(m_AllowRenderTarget && m_RTVHandle.ptr != D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN); return m_RTVHandle; }
     const D3D12_CPU_DESCRIPTOR_HANDLE& GetUAV(void) const { return m_UAVHandle[0]; }
     const D3D12_CPU_DESCRIPTOR_HANDLE& GetUAV(uint32_t MipLevel) const { return m_UAVHandle[MipLevel]; }
 
     void SetClearColor( Color ClearColor ) { m_ClearColor = ClearColor; }
+    void SetAllowRenderTarget( bool Allow ) { m_AllowRenderTarget = Allow; }
 
     void SetMsaaMode( uint32_t NumColorSamples, uint32_t NumCoverageSamples )
     {
@@ -94,10 +95,14 @@ protected:
     {
         D3D12_RESOURCE_FLAGS Flags = D3D12_RESOURCE_FLAG_NONE;
 
-        if (Flags == D3D12_RESOURCE_FLAG_NONE && m_FragmentCount == 1)
+        if (m_FragmentCount == 1)
             Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | Flags;
+        ASSERT(m_AllowRenderTarget || m_FragmentCount == 1);
+        if (m_AllowRenderTarget)
+            Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        return Flags;
     }
 
     // Compute the number of texture levels needed to reduce to 1x1.  This uses
@@ -123,4 +128,5 @@ protected:
     uint32_t m_FragmentCount;
     uint32_t m_SampleCount;
     bool m_IsCubeMap;
+    bool m_AllowRenderTarget = true;
 };

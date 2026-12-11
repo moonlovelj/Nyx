@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "PixelBuffer.h"
+#include "GpuMemory.h"
 #include "EsramAllocator.h"
 #include "GraphicsCore.h"
 #include "BufferManager.h"
@@ -314,6 +315,7 @@ void PixelBuffer::AssociateWithResource( ID3D12Device* Device, const std::wstrin
     (Device); // Unused until we support multiple adapters
 
     ASSERT(Resource != nullptr);
+    Destroy();
     D3D12_RESOURCE_DESC ResourceDesc = Resource->GetDesc();
 
     m_pResource.Attach(Resource);
@@ -360,21 +362,36 @@ void PixelBuffer::CreateTextureResource( ID3D12Device* Device, const std::wstrin
     Destroy();
 
     (void)VidMemPtr;
-    
-    {
-        CD3DX12_HEAP_PROPERTIES HeapProps(D3D12_HEAP_TYPE_DEFAULT);
-        ASSERT_SUCCEEDED( Device->CreateCommittedResource( &HeapProps, D3D12_HEAP_FLAG_NONE,
-            &ResourceDesc, D3D12_RESOURCE_STATE_COMMON, &ClearValue, MY_IID_PPV_ARGS(&m_pResource) ));
-    }
+
+    const bool isRT = (ResourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+    const bool isDS = (ResourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+
+    ASSERT_SUCCEEDED(GpuMemory::CreateTexture(
+        Device,
+        ResourceDesc,
+        D3D12_RESOURCE_STATE_COMMON,
+        (isRT || isDS) ? &ClearValue : nullptr,
+        m_MemoryPool,
+        D3D12MA::ALLOCATION_FLAG_NONE,
+        m_pAllocation.GetAddressOf(),
+        m_pResource.GetAddressOf(),
+        Name.c_str()));
 
     m_UsageState = D3D12_RESOURCE_STATE_COMMON;
     m_GpuVirtualAddress = D3D12_GPU_VIRTUAL_ADDRESS_NULL;
 
-#ifndef RELEASE
-    m_pResource->SetName(Name.c_str());
-#else
-    (Name);
-#endif
+    // D3D12 requires placed or CREATE_NOT_ZEROED RT/DS textures to be initialized via
+    // DiscardResource/Clear/Copy before UAV/CopySource/SRV access (error #1422).
+    // Defer the DiscardResource to the resource's first command-list transition so
+    // creating buffers never submits extra command lists or stalls the CPU on Finish(true).
+    ASSERT(m_pAllocation != nullptr);
+    if (isRT || isDS)
+    {
+        m_NeedsInitialDiscard = true;
+        m_InitialDiscardState = isRT
+            ? D3D12_RESOURCE_STATE_RENDER_TARGET
+            : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    }
 }
 
 void PixelBuffer::CreateTextureResource( ID3D12Device* Device, const std::wstring& Name,

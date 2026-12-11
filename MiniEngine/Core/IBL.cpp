@@ -64,10 +64,9 @@ void IBL::ChangeIBL(TextureRef IBLHDRI)
 
 void IBL::Shutdown( void )
 {
-    if (m_IBLHDRI.IsValid())
-    {
-        m_IBLHDRI = nullptr;
-    }
+    m_IBLHDRI = nullptr;
+    m_bIsPrecomputed = false;
+    m_bInited = false;
 }
 
 void IBL::Precompute(GraphicsContext& gfxContext)

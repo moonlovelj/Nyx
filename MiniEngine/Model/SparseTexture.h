@@ -2,6 +2,7 @@
 
 #include "../Core/pch.h"
 #include "../Core/DescriptorHeap.h"
+#include "../Core/GpuMemory.h"
 #include "../Core/GpuResource.h"
 #include "../Core/NyxVtContainer.h"
 #include "MaterialBindingShared.h"
@@ -64,9 +65,9 @@ namespace TextureStreaming
         bool SamplerAddressingCompatible = true;
     };
 
-    // Single virtual texture resource (sparse Reserved Resource with separate resident tail heap,
-    // MIN_MIP_OPAQUE sampler feedback map, R8_UNORM MinMip residency map & readback ring buffers;
-    // or an ordinary resident Committed Resource on fallback).
+    // Single virtual texture resource (sparse Reserved Resource with pooled D3D12MA resident tail,
+    // MIN_MIP_OPAQUE sampler feedback map, and R8_UNORM MinMip residency map;
+    // or an ordinary resident texture on fallback).
     class SparseTexture : public GpuResource
     {
     public:
@@ -84,21 +85,30 @@ namespace TextureStreaming
 
         bool IsValid() const { return m_pResource != nullptr; }
         bool IsSparse() const { return m_IsSparse; }
-        bool HasFeedback() const { return m_IsSparse && m_FeedbackResource != nullptr; }
+        bool HasFeedback() const { return m_IsSparse && m_FeedbackTexture.GetResource() != nullptr; }
         bool HasMinMip() const { return m_IsSparse && m_MinMipTexture.GetResource() != nullptr; }
 
-        ID3D12Heap* GetResidentTailHeap() const { return m_ResidentTailHeap.Get(); }
+        ID3D12Heap* GetResidentTailHeap() const
+        {
+            return m_ResidentTailAllocation != nullptr ? m_ResidentTailAllocation->GetHeap() : nullptr;
+        }
+        D3D12MA::Allocation* GetResidentTailAllocation() const { return m_ResidentTailAllocation.Get(); }
+        uint32_t GetResidentTailHeapTileOffset() const { return m_ResidentTailHeapTileOffset; }
         uint32_t GetResidentTailTileCount() const { return m_ResidentTailTileCount; }
         D3D12_CPU_DESCRIPTOR_HANDLE GetSRV() const { return m_SrvHandle; }
 
-        ID3D12Resource* GetFeedbackResource() const { return m_FeedbackResource.Get(); }
+        ID3D12Resource* GetFeedbackResource() { return m_FeedbackTexture.GetResource(); }
+        const ID3D12Resource* GetFeedbackResource() const { return m_FeedbackTexture.GetResource(); }
+        D3D12MA::Allocation* GetFeedbackAllocation() { return m_FeedbackTexture.GetAllocation(); }
+        const D3D12MA::Allocation* GetFeedbackAllocation() const { return m_FeedbackTexture.GetAllocation(); }
+        GpuResource& GetFeedbackTexture() { return m_FeedbackTexture; }
+        const GpuResource& GetFeedbackTexture() const { return m_FeedbackTexture; }
         GpuResource& GetMinMipTexture() { return m_MinMipTexture; }
         const GpuResource& GetMinMipTexture() const { return m_MinMipTexture; }
         const D3D12_MIP_REGION& GetFeedbackMipRegion() const { return m_FeedbackMipRegion; }
         const FeedbackGridDesc& GetFeedbackGrid() const { return m_FeedbackGrid; }
         uint32_t GetFeedbackDescriptorIndex() const { return m_FeedbackDescriptorIndex; }
         uint32_t GetMinMipDescriptorIndex() const { return m_MinMipDescriptorIndex; }
-        uint32_t GetReadbackBufferCount() const;
 
         bool BindFeedbackDescriptor(
             ID3D12Device* device,
@@ -130,16 +140,9 @@ namespace TextureStreaming
             SparseTexture& outTexture,
             std::string* outError);
 
-        Microsoft::WRL::ComPtr<ID3D12Heap> m_ResidentTailHeap;
-        Microsoft::WRL::ComPtr<ID3D12Resource> m_FeedbackResource;
-        D3D12_RESOURCE_STATES m_FeedbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_ResidentTailAllocation;
+        GpuResource m_FeedbackTexture;
         GpuResource m_MinMipTexture;
-        Microsoft::WRL::ComPtr<ID3D12Resource> m_FeedbackReadbackBuffers[kFeedbackReadbackSlotCount];
-        D3D12_RESOURCE_STATES m_FeedbackReadbackStates[kFeedbackReadbackSlotCount] = {
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COMMON
-        };
 
         D3D12_CPU_DESCRIPTOR_HANDLE m_SrvHandle = {};
         D3D12_CPU_DESCRIPTOR_HANDLE m_FeedbackClearUavCpu = {};
@@ -156,6 +159,7 @@ namespace TextureStreaming
         uint32_t m_GpuHeight = 0;
         uint32_t m_GpuMipCount = 0;
         uint32_t m_StartMip = 0;
+        uint32_t m_ResidentTailHeapTileOffset = 0;
         uint32_t m_ResidentTailTileCount = 0;
         bool m_IsSparse = false;
         bool m_FeedbackInitialized = false;
@@ -236,7 +240,9 @@ namespace TextureStreaming
         HRESULT CreateDefaultTextureTileHeap(
             ID3D12Device* device,
             uint32_t tileCount,
-            Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap);
+            GpuMemoryPool pool,
+            Microsoft::WRL::ComPtr<D3D12MA::Allocation>& outAllocation,
+            const wchar_t* debugName = nullptr);
 
         bool BuildMipTileOffsets(
             const TextureTilingLayout& tiling,
