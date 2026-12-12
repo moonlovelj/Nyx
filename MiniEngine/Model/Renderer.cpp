@@ -399,7 +399,7 @@ void Renderer::Initialize(void)
     m_SceneHZBDescriptors.SRVs = m_BindlessResources + SRV_SCENE_HZB0 * descriptorSize;
 
     // Maybe only need 2 for wrap vs. clamp?  Currently we allocate 1 for 1 with textures
-    s_SamplerHeap.Create(L"Scene Sampler Descriptors", D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048);
+    s_SamplerHeap.Create(L"Scene Sampler Descriptors", D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 255);
 
     Lighting::InitializeResources();
     if (!VirtualShadowMap::Initialize())
