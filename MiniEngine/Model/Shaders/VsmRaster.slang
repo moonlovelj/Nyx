@@ -160,30 +160,6 @@ void amplificationMain(
     DispatchMesh(countbits(s_ValidPageMask), 1u, 1u, s_RasterPayload);
 }
 
-float2 LoadVsmBaseColorUv(
-    ByteAddressBuffer geometryBuffer,
-    uint vertexByteOffset,
-    uint vertexStride,
-    uint vertexId,
-    uint psoFlags,
-    uint baseColorUvSet)
-{
-    if ((psoFlags & PSO_ALPHA_TEST) == 0u)
-        return float2(0.0f);
-
-    uint uvOffset = vertexByteOffset + vertexStride * vertexId + 12u + 4u;
-    if ((psoFlags & PSO_HAS_TANGENT) != 0u)
-        uvOffset += 4u;
-
-    bool useUv1 = (baseColorUvSet == 1u) &&
-        (psoFlags & PSO_HAS_UV1) != 0u;
-    if (useUv1 && (psoFlags & PSO_HAS_UV0) != 0u)
-        uvOffset += 4u;
-
-    bool hasUv = useUv1 || (psoFlags & PSO_HAS_UV0) != 0u;
-    return hasUv ? DecodeR16G16FLOATToFloat2(geometryBuffer.Load(uvOffset)) : float2(0.0f);
-}
-
 groupshared float4 s_PageClipPositions[VSM_RASTER_MAX_VERTICES];
 groupshared uint s_VisiblePrimitiveCount;
 groupshared uint s_PrimitiveOutputIndices[VSM_RASTER_MAX_PRIMITIVES];
@@ -214,10 +190,12 @@ void meshMain(
 
     uint vertexCount = meshletHeader.GetVertexCount();
     uint primitiveCount = meshletHeader.GetTriangleCount();
-    uint vertexByteOffset = groupDataLocation.ByteOffset + meshletHeader.VertexOffset;
+    uint positionByteOffset = groupDataLocation.ByteOffset + meshletHeader.PositionOffset;
+    uint attributeByteOffset = groupDataLocation.ByteOffset + meshletHeader.AttributeOffset;
     uint indexByteOffset = groupDataLocation.ByteOffset + meshletHeader.TriangleOffset;
-    uint vertexStride = meshletHeader.GetVertexStride();
+    uint attributeStride = meshletHeader.GetAttributeStride();
     uint psoFlags = meshletHeader.GetPSOFlags();
+    Compressed1Header positionHeader = LoadCompressed1Header(geometryBuffer, positionByteOffset);
     uint baseColorUvSet = 0u;
     if ((psoFlags & PSO_ALPHA_TEST) != 0u)
     {
@@ -231,8 +209,8 @@ void meshMain(
 
     for (uint vertexId = groupThreadId; vertexId < vertexCount; vertexId += VSM_RASTER_MS_GROUP_SIZE)
     {
-        uint vertexOffset = vertexByteOffset + vertexStride * vertexId;
-        float3 localPosition = asfloat(geometryBuffer.Load3(vertexOffset));
+        float3 localPosition = DecodeCompressed1Position(
+            geometryBuffer, positionByteOffset, positionHeader, vertexId);
         float3 worldPosition = mul(mesh.WorldMatrix, float4(localPosition, 1.0f)).xyz;
         s_PageClipPositions[vertexId] = ProjectWorldToVsmPageClip(pageView, worldPosition);
     }
@@ -272,10 +250,10 @@ void meshMain(
         output.PageClipDistance1 = pageClipDistances.y;
         output.PageClipDistance2 = pageClipDistances.z;
         output.PageClipDistance3 = pageClipDistances.w;
-        output.BaseColorUv = LoadVsmBaseColorUv(
+        output.BaseColorUv = LoadVertexBaseColorUv(
             geometryBuffer,
-            vertexByteOffset,
-            vertexStride,
+            attributeByteOffset,
+            attributeStride,
             vertexId,
             psoFlags,
             baseColorUvSet);

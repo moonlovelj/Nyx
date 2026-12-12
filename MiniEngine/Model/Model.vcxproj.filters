@@ -197,6 +197,9 @@
     <ClInclude Include="Animation.h">
       <Filter>Source Files</Filter>
     </ClInclude>
+    <ClInclude Include="Compressed1Codec.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
     <ClInclude Include="MeshletBuilder.h">
       <Filter>Source Files</Filter>
     </ClInclude>
@@ -315,6 +318,9 @@
       <Filter>Source Files\Shaders</Filter>
     </None>
     <None Include="Shaders\VBufferMesh.slang">
+      <Filter>Source Files\Shaders</Filter>
+    </None>
+    <None Include="Shaders\Compressed1.h.slang">
       <Filter>Source Files\Shaders</Filter>
     </None>
     <None Include="Shaders\GeometryCommon.slang">

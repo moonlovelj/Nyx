@@ -1,5 +1,6 @@
 #include "MeshletBuilder.h"
 #include "pch.h"
+#include <array>
 #include <unordered_map>
 #include <numeric>
 #include <cassert>
@@ -7,6 +8,7 @@
 #include <execution> 
 #include "../Core/Utility.h"
 #include "Model.h"
+#include "Compressed1Codec.h"
 #include "meshoptimizer.h"
 
 using namespace Renderer;
@@ -138,9 +140,19 @@ static void BuildAttributeProtectLocks(const MeshletBuildArgs& buildArgs, std::s
 MeshletBuildProducts MeshletBuilder::Build(
 	const MeshletBuildArgs& buildArgs)
 {
+	IntermediateBuild intermediate = BuildGeometry(buildArgs);
+	if (intermediate.Empty())
+		return {};
+	return FinalizeBuild(buildArgs, intermediate, intermediate.RequiredPositionExponent);
+}
+
+MeshletBuilder::IntermediateBuild MeshletBuilder::BuildGeometry(
+	const MeshletBuildArgs& buildArgs)
+{
+	IntermediateBuild intermediate;
 	if (buildArgs.IBData == nullptr || buildArgs.VBData == nullptr || 
 		buildArgs.indexCount == 0 || buildArgs.vertexCount == 0)
-		return {};
+		return intermediate;
 
 	if (buildArgs.settings.bOutputDebugInfo)
 		Utility::Printf(L"[MeshletBuilder] Start building meshlets for meshBufferIndex=%u, materialBufferIndex=%u\n",
@@ -311,7 +323,6 @@ MeshletBuildProducts MeshletBuilder::Build(
 		activeIds.swap(nextActive);
 	}
 
-	MeshletBuildProducts products = BuildStreamingData(buildArgs, currentGroups, current);
 	if (buildArgs.settings.bValidateBuild)
 	{
 		const bool ok = ValidateBuild(buildArgs, currentGroups, current);
@@ -321,7 +332,46 @@ MeshletBuildProducts MeshletBuilder::Build(
 				buildArgs.meshBufferIndex, buildArgs.materialBufferIndex);
 		}
 	}
-	return products;
+
+	if (current.empty() || currentGroups.empty())
+		return intermediate;
+
+	std::vector<size_t> groupOrder(currentGroups.size());
+	std::iota(groupOrder.begin(), groupOrder.end(), size_t(0));
+	std::sort(groupOrder.begin(), groupOrder.end(),
+		[&](size_t a, size_t b)
+		{
+			if (currentGroups[a].LODLevel != currentGroups[b].LODLevel)
+				return currentGroups[a].LODLevel > currentGroups[b].LODLevel;
+			return a < b;
+		});
+
+	intermediate.RequiredPositionExponent = ComputeSharedPositionExponent(
+		buildArgs, currentGroups, groupOrder, current);
+	intermediate.Groups = std::move(currentGroups);
+	intermediate.Meshlets = std::move(current);
+	intermediate.GroupOrder = std::move(groupOrder);
+	return intermediate;
+}
+
+MeshletBuildProducts MeshletBuilder::FinalizeBuild(
+	const MeshletBuildArgs& buildArgs,
+	const IntermediateBuild& intermediate,
+	int32_t sharedPositionExponent)
+{
+	if (intermediate.Empty())
+		return {};
+
+	const int32_t finalExponent = std::clamp(
+		std::max(sharedPositionExponent, intermediate.RequiredPositionExponent),
+		kCompressed1MinExponent,
+		kCompressed1MaxExponent);
+	return BuildStreamingData(
+		buildArgs,
+		intermediate.Groups,
+		intermediate.GroupOrder,
+		intermediate.Meshlets,
+		finalExponent);
 }
 
 std::vector<MeshletBuilder::Meshlet>
@@ -823,38 +873,153 @@ bool MeshletBuilder::SimplifyGroup(
 	return !outNewMeshlets.empty();
 }
 
-// Build hierarchy internal nodes, returning a flattened node array with 0 as root
-// [group header] -- [meshlet headers] -- [index buffers] -- [vertex buffers]
+int32_t MeshletBuilder::ComputeSharedPositionExponent(
+	const MeshletBuildArgs& buildArgs,
+	const std::vector<Group>& groups,
+	const std::vector<size_t>& groupOrder,
+	const std::vector<Meshlet>& meshlets)
+{
+	int32_t exponent = std::clamp(
+		buildArgs.settings.PositionMinExponent,
+		kCompressed1MinExponent,
+		kCompressed1MaxExponent);
+
+	for (size_t idx : groupOrder)
+	{
+		for (uint32_t mid : groups[idx].MeshletIDs)
+		{
+			const Meshlet& m = meshlets[mid];
+			const int cexp = meshopt_computePositionExponent(
+				m.BBoxMin,
+				m.BBoxMax,
+				exponent,
+				static_cast<int>(kCompressed1MaxOffsetBits));
+			if (cexp > exponent)
+				exponent = cexp;
+		}
+	}
+
+	exponent = std::clamp(exponent, kCompressed1MinExponent, kCompressed1MaxExponent);
+
+	// Defensive verification against rounding edge cases: ensure every quantized vertex across
+	// all meshlets fits signed 24-bit anchors and unsigned 16-bit per-cluster offsets.
+	while (exponent < kCompressed1MaxExponent)
+	{
+		const float scale = std::ldexp(1.0f, exponent);
+		bool allFit = true;
+
+		for (size_t idx : groupOrder)
+		{
+			for (uint32_t mid : groups[idx].MeshletIDs)
+			{
+				const Meshlet& m = meshlets[mid];
+				int64_t minQ[3] = { INT64_MAX, INT64_MAX, INT64_MAX };
+				int64_t maxQ[3] = { INT64_MIN, INT64_MIN, INT64_MIN };
+
+				for (uint32_t vid : m.Vertices)
+				{
+					const float* p = reinterpret_cast<const float*>(
+						buildArgs.VBData + static_cast<size_t>(vid) * buildArgs.vertexStride);
+					for (int k = 0; k < 3; ++k)
+					{
+						const float v = std::isfinite(p[k]) ? p[k] : 0.0f;
+						const int64_t q = static_cast<int64_t>(std::llround(static_cast<double>(v / scale)));
+						if (q < minQ[k]) minQ[k] = q;
+						if (q > maxQ[k]) maxQ[k] = q;
+					}
+				}
+
+				for (int k = 0; k < 3; ++k)
+				{
+					if (minQ[k] < kCompressed1AnchorMin ||
+						maxQ[k] > kCompressed1AnchorMax ||
+						(maxQ[k] - minQ[k]) > static_cast<int64_t>(kCompressed1MaxOffset))
+					{
+						allFit = false;
+						break;
+					}
+				}
+
+				if (!allFit)
+					break;
+			}
+
+			if (!allFit)
+				break;
+		}
+
+		if (allFit)
+			break;
+
+		++exponent;
+	}
+
+	return exponent;
+}
+
+// Group blob layout (all sub-buffers 4-byte aligned):
+// [GroupHeader] -- [MeshletHeaders] -- [Triangle Indices (uint8 x 3)]
+// -- [COMPRESSED1 Position Blocks + 8B tail padding] -- [Vertex Attributes]
 GroupPackage MeshletBuilder::SerializeGroup(
 	const MeshletBuildArgs& buildArgs,
 	const Group& group,
 	const std::vector<Meshlet>& meshlets,
-	const std::unordered_map<uint32_t, uint32_t>& groupIdToOrder)
+	const std::unordered_map<uint32_t, uint32_t>& groupIdToOrder,
+	int32_t positionExponent)
 {
 	GroupPackage package;
 	if (meshlets.empty())
 		return package;
 
+	ASSERT(buildArgs.vertexStride >= 12u, "Vertex stride must include float3 position");
+	const uint16_t attributeStride = static_cast<uint16_t>(buildArgs.vertexStride - 12u);
 	const uint32_t count = static_cast<uint32_t>(group.MeshletIDs.size());
 
-	uint32_t indicesTotalBytes = 0;
-	uint32_t verticesTotalBytes = 0;
+	std::vector<std::vector<uint8_t>> encodedPositions(count);
+	std::vector<Compressed1HeaderCPU> encodedHeaders(count);
+	std::vector<std::array<uint32_t, 3>> encodedMaxOffsets(count);
 
-	for (auto mid : group.MeshletIDs)
+	uint32_t indicesTotalBytes = 0;
+	uint32_t positionsTotalBytes = 0;
+	uint32_t attributesTotalBytes = 0;
+
+	for (uint32_t i = 0; i < count; ++i)
 	{
-		const Meshlet& m = meshlets[mid];
+		const Meshlet& m = meshlets[group.MeshletIDs[i]];
+		const uint32_t vCount = static_cast<uint32_t>(m.Vertices.size());
+		ASSERT(vCount > 0u && vCount <= kCompressed1MaxVertices, "Meshlet vertex count out of COMPRESSED1 range");
+
+		const float* posPtrs[kCompressed1MaxVertices];
+		for (uint32_t mvIdx = 0; mvIdx < vCount; ++mvIdx)
+		{
+			posPtrs[mvIdx] = reinterpret_cast<const float*>(
+				buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride);
+		}
+
+		const bool encodedOk = EncodeCompressed1Positions(
+			posPtrs,
+			vCount,
+			positionExponent,
+			encodedPositions[i],
+			&encodedHeaders[i],
+			encodedMaxOffsets[i].data());
+		ASSERT(encodedOk, "Failed to encode meshlet positions in D3D12_VERTEX_FORMAT_COMPRESSED1");
+		ASSERT(ValidateCompressed1Header(encodedPositions[i].data()), "Invalid COMPRESSED1 header generated");
+
 		indicesTotalBytes += Math::AlignUp(static_cast<uint32_t>(m.Triangles.size()), 4u);
-		verticesTotalBytes += Math::AlignUp(static_cast<uint32_t>(m.Vertices.size() * buildArgs.vertexStride), 4u);
+		positionsTotalBytes += Math::AlignUp(static_cast<uint32_t>(encodedPositions[i].size()), 4u);
+		attributesTotalBytes += Math::AlignUp(static_cast<uint32_t>(vCount * attributeStride), 4u);
 	}
 
 	const uint32_t headerSize = sizeof(GroupHeader);
 	const uint32_t meshletHeadsSize = count * sizeof(MeshletHeader);
-	const uint32_t totalSize = headerSize + meshletHeadsSize + indicesTotalBytes + verticesTotalBytes;
+	const uint32_t positionSectionSize = positionsTotalBytes + kCompressed1TailPaddingBytes;
+	const uint32_t totalSize = headerSize + meshletHeadsSize + indicesTotalBytes + positionSectionSize + attributesTotalBytes;
 
-	package.Blob.resize(totalSize);
+	package.Blob.assign(totalSize, 0u);
 	uint8_t* pBase = package.Blob.data();
 
-	// group header
+	// Group header
 	GroupHeader header;
 	header.MeshletCount = count;
 	header.ParrentError = group.ParrentError;
@@ -863,50 +1028,71 @@ GroupPackage MeshletBuilder::SerializeGroup(
 	std::memcpy(header.BBoxMax, group.GroupBBoxMax, sizeof(float) * 3);
 	std::memcpy(pBase, &header, sizeof(GroupHeader));
 
-	// meshlet headers
+	// Section cursors
 	auto* pHeaders = reinterpret_cast<MeshletHeader*>(pBase + headerSize);
 	uint8_t* pIndicesCursor = pBase + headerSize + meshletHeadsSize;
-	uint8_t* pVerticesCursor = pIndicesCursor + indicesTotalBytes;
+	uint8_t* pPositionsCursor = pIndicesCursor + indicesTotalBytes;
+	uint8_t* pAttributesCursor = pPositionsCursor + positionSectionSize;
 
 	for (uint32_t i = 0; i < count; ++i)
 	{
 		const Meshlet& m = meshlets[group.MeshletIDs[i]];
+		const Compressed1HeaderCPU& posHdr = encodedHeaders[i];
+		const auto& maxOffset = encodedMaxOffsets[i];
 
 		MeshletHeader& mh = pHeaders[i];
-		// Fill meshlet header
 		mh.TriangleCountMinusOne = static_cast<uint8_t>(m.Triangles.size() / 3 - 1);
 		mh.VertexCountMinusOne = static_cast<uint8_t>(m.Vertices.size() - 1);
 		mh.LODLevel = static_cast<uint8_t>(group.LODLevel);
-		mh.TriangleOffset = static_cast<uint32_t>(pIndicesCursor - pBase);
-		mh.VertexOffset = static_cast<uint32_t>(pVerticesCursor - pBase);
 		mh.GroupChildIndex = static_cast<uint8_t>(i);
 		mh.MeshBufferIndex = buildArgs.meshBufferIndex;
 		mh.MaterialBufferIndex = buildArgs.materialBufferIndex;
 		mh.PSOFlags = buildArgs.psoFlags;
-		mh.VertexStride = buildArgs.vertexStride;
-		mh.RefineGroupIndex = (m.RefineGroupID != 0xFFFFFFFF) ? 
+		mh.AttributeStride = attributeStride;
+		mh.RefineGroupIndex = (m.RefineGroupID != 0xFFFFFFFF) ?
 			(groupIdToOrder.at(m.RefineGroupID) + buildArgs.baseGroupIndex) : 0xFFFFFFFF;
-		std::memcpy(mh.BBoxMin, m.BBoxMin, sizeof(float) * 3);
-		std::memcpy(mh.BBoxMax, m.BBoxMax, sizeof(float) * 3);
+		mh.PositionOffset = static_cast<uint32_t>(pPositionsCursor - pBase);
+		mh.AttributeOffset = static_cast<uint32_t>(pAttributesCursor - pBase);
+		mh.TriangleOffset = static_cast<uint32_t>(pIndicesCursor - pBase);
 
-		// Copy index data
+		// Conservatively enclose both original and quantized meshlet vertex bounds.
+		for (int k = 0; k < 3; ++k)
+		{
+			const float qMin = static_cast<float>(posHdr.anchor[k]) * posHdr.scale;
+			const float qMax = static_cast<float>(posHdr.anchor[k] + static_cast<int32_t>(maxOffset[k])) * posHdr.scale;
+			mh.BBoxMin[k] = std::min(m.BBoxMin[k], qMin);
+			mh.BBoxMax[k] = std::max(m.BBoxMax[k], qMax);
+		}
+
+		// Copy triangle index data (uint8 x 3)
 		const size_t triBytes = m.Triangles.size();
 		std::memcpy(pIndicesCursor, m.Triangles.data(), triBytes);
 		pIndicesCursor += Math::AlignUp(static_cast<uint32_t>(triBytes), 4u);
 
-		// Copy vertex data
-		for (size_t mvIdx = 0; mvIdx < m.Vertices.size(); mvIdx++)
-		{
-			const unsigned char* srcV = &(buildArgs.VBData[(size_t)m.Vertices[mvIdx] * buildArgs.vertexStride]);
-			std::memcpy(pVerticesCursor + buildArgs.vertexStride * mvIdx, srcV, buildArgs.vertexStride);
-		}
+		// Copy COMPRESSED1 position block (header + LSB-packed offsets)
+		const size_t posBytes = encodedPositions[i].size();
+		std::memcpy(pPositionsCursor, encodedPositions[i].data(), posBytes);
+		pPositionsCursor += Math::AlignUp(static_cast<uint32_t>(posBytes), 4u);
 
-		pVerticesCursor += Math::AlignUp(static_cast<uint32_t>(m.Vertices.size() * buildArgs.vertexStride), 4u);
+		// Copy per-vertex non-position attribute stream
+		if (attributeStride > 0u)
+		{
+			for (size_t mvIdx = 0; mvIdx < m.Vertices.size(); ++mvIdx)
+			{
+				const unsigned char* srcAttr =
+					buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride + 12u;
+				std::memcpy(pAttributesCursor + static_cast<size_t>(attributeStride) * mvIdx, srcAttr, attributeStride);
+			}
+			pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(m.Vertices.size() * attributeStride), 4u);
+		}
 	}
 
-	//package.Metadata.OffsetInGlobalBuffer = 0;
+	ASSERT(pIndicesCursor == pBase + headerSize + meshletHeadsSize + indicesTotalBytes, "Index section cursor mismatch");
+	ASSERT(pPositionsCursor == pBase + headerSize + meshletHeadsSize + indicesTotalBytes + positionsTotalBytes, "Position section cursor mismatch");
+	ASSERT(pAttributesCursor == pBase + totalSize, "Attribute section cursor mismatch");
+
 	package.Metadata.SizeBytes = static_cast<uint32_t>(package.Blob.size());
-    package.Metadata.UncompressedSize = package.Metadata.SizeBytes; // Not compressed yet
+	package.Metadata.UncompressedSize = package.Metadata.SizeBytes; // Not compressed yet
 
 	ASSERT((package.Metadata.UncompressedSize % 4u) == 0u, "Group package size must be 4-byte aligned");
 
@@ -916,22 +1102,14 @@ GroupPackage MeshletBuilder::SerializeGroup(
 MeshletBuildProducts MeshletBuilder::BuildStreamingData(
 	const MeshletBuildArgs& buildArgs,
 	const std::vector<Group>& groups,
-	const std::vector<Meshlet>& meshlets)
+	const std::vector<size_t>& groupOrder,
+	const std::vector<Meshlet>& meshlets,
+	int32_t sharedPositionExponent)
 {
 	MeshletBuildProducts products;
 
 	if (meshlets.empty())
 		return products;
-
-	std::vector<size_t> groupOrder(groups.size());
-	std::iota(groupOrder.begin(), groupOrder.end(), size_t(0));
-	std::sort(groupOrder.begin(), groupOrder.end(),
-		[&](size_t a, size_t b)
-		{
-			if (groups[a].LODLevel != groups[b].LODLevel)
-				return groups[a].LODLevel > groups[b].LODLevel;
-			return a < b;
-		});
 
 	uint32_t maxLodLevel = 0;
     std::unordered_map<uint32_t, uint32_t> groupIdToOrder; // Map build group id -> serialized group index
@@ -945,11 +1123,11 @@ MeshletBuildProducts MeshletBuilder::BuildStreamingData(
 			maxLodLevel = groups[buildGroupId].LODLevel;
 	}
 
-    // Serialize groups
+    // Serialize groups using the shared COMPRESSED1 exponent
 	for (auto idx : groupOrder)
 	{
 		products.Groups.push_back(SerializeGroup(
-			buildArgs, groups[idx], meshlets, groupIdToOrder));
+			buildArgs, groups[idx], meshlets, groupIdToOrder, sharedPositionExponent));
 	}
 
     // ========== Build BVH by levels ==========

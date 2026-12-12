@@ -47,22 +47,7 @@ ConstantBuffer<VBufferMeshConstants> g_VBufferMesh;
 groupshared uint s_PrimCount;
 groupshared uint s_PrimOutIndex[MAX_PRIMS];
 groupshared uint3 s_PrimIndices[MAX_PRIMS];
-
-float4 GetClipPosition(
-    ByteAddressBuffer geometryChunksBuffer,
-    uint vertexByteOffset,
-    uint vertexStride,
-    uint localVertexIdx,
-    float4x4 worldMatrix,
-    float4x4 vpMatrix)
-{
-    uint vertexOffset = vertexByteOffset + vertexStride * localVertexIdx;
-    float4 position = float4(asfloat(geometryChunksBuffer.Load3(vertexOffset)), 1.0);
-
-    float3 worldPos = mul(worldMatrix, position).xyz;
-    float4 clipPos = mul(vpMatrix, float4(worldPos, 1.0));
-    return clipPos;
-}
+groupshared float4 s_ClipPositions[MAX_VERTS];
 
 float2 GetScreenPos(float4 clipPos)
 {
@@ -75,65 +60,20 @@ MeshVertexOutput BuildVertexOutput(
     MeshletHeader meshletHeader,
     MaterialConstant mat,
     uint baseColorUvSet,
-    MeshConstant meshInstance,
-    uint vertexByteOffset,
-    uint vertexStride,
+    float4 clipPos,
+    uint attributeByteOffset,
+    uint attributeStride,
     uint localVertexID,
-    uint commandIndex,
-    float4x4 viewProjMatrix)
+    uint commandIndex)
 {
-    uint vertexOffset = vertexByteOffset + vertexStride * localVertexID;
-    float4 position = float4(asfloat(geometryChunksBuffer.Load3(vertexOffset)), 1.0);
-    vertexOffset += 12;
-
     uint psoFlags = meshletHeader.GetPSOFlags();
-    float2 uv0 = 0;
-    if ((psoFlags & PSO_ALPHA_TEST) != 0)
-    {
-        uint uvLoadOffset = vertexOffset + 4; // normal
-        if ((psoFlags & PSO_HAS_TANGENT) != 0)
-            uvLoadOffset += 4; // tangent
-
-        if ((baseColorUvSet == 1u) && ((psoFlags & PSO_HAS_UV1) != 0))
-        {
-            if ((psoFlags & PSO_HAS_UV0) != 0)
-                uvLoadOffset += 4;
-            uint packedUV = geometryChunksBuffer.Load(uvLoadOffset);
-            uv0 = DecodeR16G16FLOATToFloat2(packedUV);
-
-        }
-        else if ((psoFlags & PSO_HAS_UV0) != 0)
-        {
-            uint packedUV = geometryChunksBuffer.Load(uvLoadOffset);
-            uv0 = DecodeR16G16FLOATToFloat2(packedUV);
-        }
-    }
-
-    // Skinning (dynamic branch)
-    //if (mlet.psoFlags & PSO_HAS_SKIN)
-    //{
-    //    uint2 PackedJointIndices = geometryData.Load2(vertexOffset);
-    //    vertexOffset += 8;
-    //    uint2 PackedWeights = geometryData.Load2(vertexOffset);
-    //    vertexOffset += 8;
-
-    //    uint4 jointIndices = DecodeR16G16B16A16UINTToUint4(PackedJointIndices);
-    //    float4 jointWeights = DecodeR16G16B16A16UNORMToFloat4(PackedWeights);
-
-    //    // I don't like this hack.  The weights should be normalized already, but something is fishy.
-    //    float4 weights = jointWeights / dot(jointWeights, 1);
-
-    //    float4x4 skinPosMat =
-    //        GetJointBufferSRV(inst.JointBufferIdx + mlet.MeshJointsIndexOffset + jointIndices.x).PosMatrix * weights.x +
-    //        GetJointBufferSRV(inst.JointBufferIdx + mlet.MeshJointsIndexOffset + jointIndices.y).PosMatrix * weights.y +
-    //        GetJointBufferSRV(inst.JointBufferIdx + mlet.MeshJointsIndexOffset + jointIndices.z).PosMatrix * weights.z +
-    //        GetJointBufferSRV(inst.JointBufferIdx + mlet.MeshJointsIndexOffset + jointIndices.w).PosMatrix * weights.w;
-
-    //    position = mul(skinPosMat, position);
-    //}
-
-    float3 worldPos = mul(meshInstance.WorldMatrix, position).xyz;
-    float4 clipPos = mul(viewProjMatrix, float4(worldPos, 1.0));
+    float2 uv0 = LoadVertexBaseColorUv(
+        geometryChunksBuffer,
+        attributeByteOffset,
+        attributeStride,
+        localVertexID,
+        psoFlags,
+        baseColorUvSet);
 
     uint packedMaterialInfo = (meshletHeader.GetMaterialBufferIndex() & 0xFFFF)
         | ((mat.flags & 0xFF) << 16);
@@ -193,9 +133,11 @@ void meshMain(
     uint vertexCount = meshletHeader.GetVertexCount();
     uint primitiveCount = meshletHeader.GetTriangleCount();
 
-    uint vertexByteOffset = groupByteOffset + meshletHeader.VertexOffset;
+    uint positionByteOffset = groupByteOffset + meshletHeader.PositionOffset;
+    uint attributeByteOffset = groupByteOffset + meshletHeader.AttributeOffset;
     uint indexByteOffset = groupByteOffset + meshletHeader.TriangleOffset;
-    uint vertexStride = meshletHeader.GetVertexStride();
+    uint attributeStride = meshletHeader.GetAttributeStride();
+    Compressed1Header positionHeader = LoadCompressed1Header(geometryChunksBuffer, positionByteOffset);
 
     float3x3 worldRotationScale = (float3x3)meshInstance.WorldMatrix;
     float detWorld = determinant(worldRotationScale);
@@ -205,6 +147,20 @@ void meshMain(
     if (gtid == 0)
     {
         s_PrimCount = 0;
+    }
+
+    // Decode and transform each vertex position once into shared memory for culling and emit.
+    [unroll]
+    for (uint i = 0; i < MAX_VERTS; i += MS_GROUP_SIZE)
+    {
+        const uint vertexID = i + gtid;
+        if (vertexID < vertexCount)
+        {
+            float3 localPos = DecodeCompressed1Position(
+                geometryChunksBuffer, positionByteOffset, positionHeader, vertexID);
+            float3 worldPos = mul(meshInstance.WorldMatrix, float4(localPos, 1.0f)).xyz;
+            s_ClipPositions[vertexID] = mul(viewProjMatrix, float4(worldPos, 1.0f));
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -223,12 +179,9 @@ void meshMain(
         {
             triIndices = LoadAndUnpackTriangle(geometryChunksBuffer, indexByteOffset, primitiveID);
 
-            float4 h0 = GetClipPosition(
-                geometryChunksBuffer, vertexByteOffset, vertexStride, triIndices.x, meshInstance.WorldMatrix, viewProjMatrix);
-            float4 h1 = GetClipPosition(
-                geometryChunksBuffer, vertexByteOffset, vertexStride, triIndices.y, meshInstance.WorldMatrix, viewProjMatrix);
-            float4 h2 = GetClipPosition(
-                geometryChunksBuffer, vertexByteOffset, vertexStride, triIndices.z, meshInstance.WorldMatrix, viewProjMatrix);
+            float4 h0 = s_ClipPositions[triIndices.x];
+            float4 h1 = s_ClipPositions[triIndices.y];
+            float4 h2 = s_ClipPositions[triIndices.z];
 
             bool logicalFrontFacing = IsFrontFacing(h0, h1, h2) != isWorldFlipped;
             isVisible = twoSided || logicalFrontFacing;
@@ -278,12 +231,11 @@ void meshMain(
                 meshletHeader,
                 mat,
                 baseColorUvSet,
-                meshInstance,
-                vertexByteOffset,
-                vertexStride,
+                s_ClipPositions[vertexID],
+                attributeByteOffset,
+                attributeStride,
                 vertexID,
-                commandIndex,
-                viewProjMatrix);
+                commandIndex);
             verts[vertexID] = vertexOutput;
         }
     }

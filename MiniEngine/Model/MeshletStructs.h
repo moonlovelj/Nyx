@@ -128,30 +128,33 @@ namespace Renderer
 		uint16_t MeshBufferIndex;				// Index into global Mesh CBV table
 		uint16_t MaterialBufferIndex;			// Index into global Material CBV table
 		uint16_t PSOFlags;           
-		uint16_t VertexStride;					// Vertex size in bytes
+		uint16_t AttributeStride;				// Per-vertex non-position attribute size in bytes
 
 		uint32_t RefineGroupIndex;				// Refinement group index (0xFFFFFFFF means none)
 
 		float   BBoxMin[3];						// Tight AABB Min (xyz)
 		float   BBoxMax[3];						// Tight AABB Max (xyz)
 
-		// Relative offset: byte offset from start of Group data block
-		uint32_t VertexOffset;					// Vertex index array (uint32_t or compressed)
-		uint32_t TriangleOffset;				// Triangle index array (uint8_t)
+		// Relative offsets: byte offsets from start of Group data block (all 4-byte aligned)
+		uint32_t PositionOffset;				// D3D12_VERTEX_FORMAT_COMPRESSED1 position block
+		uint32_t AttributeOffset;				// Per-vertex attribute array (normal, tangent, UVs, ...)
+		uint32_t TriangleOffset;				// Triangle index array (uint8_t x 3)
 	};
 
+	static_assert(sizeof(MeshletHeader) == 52, "MeshletHeader size mismatch");
 	static_assert(alignof(MeshletHeader) == 4, "MeshletHeader should be 4-byte aligned");
 #else
 	struct MeshletHeader
 	{
 		uint PackedCounts;						// VertexCountMinusOne(8) + TriangleCountMinusOne(8) + LODLevel(8) + GroupChildIndex(8)
 		uint PackedIndices;						// MeshBufferIndex(16) + MaterialBufferIndex(16)
-		uint PackedFlags;						// PSOFlags(16) + VertexStride(16)
+		uint PackedFlags;						// PSOFlags(16) + AttributeStride(16)
 		uint RefineGroupIndex;					// Refinement group index (0xFFFFFFFF means none)
 		float3   BBoxMin;
 		float3   BBoxMax;
-		uint VertexOffset;						// Vertex index array offset
-		uint TriangleOffset;				    // Triangle index array (uint8_t)
+		uint PositionOffset;					// D3D12_VERTEX_FORMAT_COMPRESSED1 position block offset
+		uint AttributeOffset;					// Per-vertex attribute array offset
+		uint TriangleOffset;				    // Triangle index array (uint8_t x 3) offset
 
 		uint GetVertexCount()
 		{
@@ -187,7 +190,7 @@ namespace Renderer
 			return PackedFlags & 0xFFFF;
 		}
 
-		uint GetVertexStride()
+		uint GetAttributeStride()
 		{
 			return (PackedFlags >> 16) & 0xFFFF;
 		}

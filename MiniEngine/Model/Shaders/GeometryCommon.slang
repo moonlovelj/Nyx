@@ -2,6 +2,7 @@
 #define __GEOMETRY_COMMON_SLANG__
 
 #include "DataCodec.h.slang"
+#include "Compressed1.h.slang"
 
 // Return the triangle's meshlet-local indices
 uint3 LoadAndUnpackTriangle(ByteAddressBuffer geometryChunksBuffer, uint indexByteOffset, uint localTriID)
@@ -32,6 +33,29 @@ uint3 LoadAndUnpackTriangle(ByteAddressBuffer geometryChunksBuffer, uint indexBy
     return uint3(i0, i1, i2);
 }
 
+float2 LoadVertexBaseColorUv(
+    ByteAddressBuffer geometryChunksBuffer,
+    uint attributeByteOffset,
+    uint attributeStride,
+    uint localVertexID,
+    uint psoFlags,
+    uint baseColorUvSet)
+{
+    if ((psoFlags & PSO_ALPHA_TEST) == 0u)
+        return float2(0.0f, 0.0f);
+
+    uint uvLoadOffset = attributeByteOffset + attributeStride * localVertexID + 4u; // Skip normal
+    if ((psoFlags & PSO_HAS_TANGENT) != 0u)
+        uvLoadOffset += 4u; // Skip tangent
+
+    bool useUv1 = (baseColorUvSet == 1u) && ((psoFlags & PSO_HAS_UV1) != 0u);
+    if (useUv1 && ((psoFlags & PSO_HAS_UV0) != 0u))
+        uvLoadOffset += 4u;
+
+    bool hasUv = useUv1 || ((psoFlags & PSO_HAS_UV0) != 0u);
+    return hasUv ? DecodeR16G16FLOATToFloat2(geometryChunksBuffer.Load(uvLoadOffset)) : float2(0.0f, 0.0f);
+}
+
 struct VertexAttributes
 {
     float3 position;
@@ -42,23 +66,29 @@ struct VertexAttributes
 };
 
 VertexAttributes LoadVertexAttributes(
-    ByteAddressBuffer geometryChunksBuffer, uint vertexByteOffset,
-    uint vertexStride, uint localVertexID, uint psoFlags)
+    ByteAddressBuffer geometryChunksBuffer,
+    uint positionByteOffset,
+    Compressed1Header positionHeader,
+    uint attributeByteOffset,
+    uint attributeStride,
+    uint localVertexID,
+    uint psoFlags)
 {
     VertexAttributes attrs;
-    uint vertexOffset = vertexByteOffset + vertexStride * localVertexID;
-    attrs.position = asfloat(geometryChunksBuffer.Load3(vertexOffset));
-    vertexOffset += 12;
+    attrs.position = DecodeCompressed1Position(
+        geometryChunksBuffer, positionByteOffset, positionHeader, localVertexID);
 
-    uint PackedNormal = geometryChunksBuffer.Load(vertexOffset);
+    uint attrOffset = attributeByteOffset + attributeStride * localVertexID;
+
+    uint PackedNormal = geometryChunksBuffer.Load(attrOffset);
     attrs.normal = DecodeR10G10B10A2UNORMToFloat4(PackedNormal).xyz * 2 - 1;
-    vertexOffset += 4;
+    attrOffset += 4;
 
     if ((psoFlags & PSO_HAS_TANGENT) != 0)
     {
-        uint PackedTangent = geometryChunksBuffer.Load(vertexOffset);
+        uint PackedTangent = geometryChunksBuffer.Load(attrOffset);
         attrs.tangent = DecodeR10G10B10A2UNORMToFloat4(PackedTangent) * 2 - 1;
-        vertexOffset += 4;
+        attrOffset += 4;
     }
     else
     {
@@ -67,8 +97,8 @@ VertexAttributes LoadVertexAttributes(
 
     if ((psoFlags & PSO_HAS_UV0) != 0)
     {
-        uint PackedUV = geometryChunksBuffer.Load(vertexOffset);
-        vertexOffset += 4;
+        uint PackedUV = geometryChunksBuffer.Load(attrOffset);
+        attrOffset += 4;
         attrs.uv0 = DecodeR16G16FLOATToFloat2(PackedUV);
     }
     else
@@ -78,8 +108,8 @@ VertexAttributes LoadVertexAttributes(
 
     if ((psoFlags & PSO_HAS_UV1) != 0)
     {
-        uint PackedUV1 = geometryChunksBuffer.Load(vertexOffset);
-        vertexOffset += 4;
+        uint PackedUV1 = geometryChunksBuffer.Load(attrOffset);
+        attrOffset += 4;
         attrs.uv1 = DecodeR16G16FLOATToFloat2(PackedUV1);
     }
     else

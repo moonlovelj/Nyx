@@ -112,6 +112,7 @@
     <ClInclude Include="..\ThirdParty\cgltf\cgltf.h" />
     <ClInclude Include="..\ThirdParty\meshoptimizer\meshoptimizer.h" />
     <ClInclude Include="Animation.h" />
+    <ClInclude Include="Compressed1Codec.h" />
     <ClInclude Include="ConstantBuffers.h" />
     <ClInclude Include="GeometryStreaming.h" />
     <ClInclude Include="GeometryStreamingShared.h" />
@@ -207,6 +208,7 @@
     <None Include="Shaders\DAGCull.slang" />
     <None Include="Shaders\DeferredLighting.slang" />
     <None Include="Shaders\GBufferCommon.h.slang" />
+    <None Include="Shaders\Compressed1.h.slang" />
     <None Include="Shaders\GeometryCommon.slang" />
     <None Include="Shaders\InstanceCull.slang" />
     <None Include="Shaders\LightGrid.h.slang" />

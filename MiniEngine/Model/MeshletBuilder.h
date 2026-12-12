@@ -8,6 +8,7 @@
 #include <cmath>
 #include <unordered_map>
 #include "MeshletStructs.h"
+#include "Compressed1Codec.h"
 #include "../Core/Math/Vector.h"
 
 struct MeshletBuildSettings
@@ -33,6 +34,11 @@ struct MeshletBuildSettings
 
 	bool bOutputDebugInfo = false;
     bool bValidateBuild = false; // optional offline validation for LOD/structure
+
+	// Minimum shared exponent for D3D12_VERTEX_FORMAT_COMPRESSED1 position quantization.
+	// -126 lets meshopt_computePositionExponent pick maximum hardware precision that fits
+	// 24-bit signed anchors and 16-bit unsigned per-cluster offsets.
+	int32_t PositionMinExponent = -126;
 };
 
 struct GroupPackage
@@ -66,11 +72,6 @@ struct MeshletBuildArgs
 class MeshletBuilder
 {
 public:
-	// Full build pipeline: LOD0 -> grouping -> boundary locking -> group-level simplification -> new LOD -> iterate
-	static MeshletBuildProducts Build(
-		const MeshletBuildArgs& buildArgs);
-private:
-
 	struct Group
 	{
 		std::vector<uint32_t> MeshletIDs; // Meshlets in this group (indices into current array)
@@ -93,6 +94,43 @@ private:
 		uint32_t GroupID = 0;
 		uint32_t RefineGroupID = 0xFFFFFFFF;// No refinement group for LOD0
 	};
+
+	// Intermediate LOD/meshlet state produced before COMPRESSED1 serialization so multiple
+	// primitives in the same cgltf_mesh can share one exact per-meshlet exponent.
+	struct IntermediateBuild
+	{
+		std::vector<Group> Groups;
+		std::vector<Meshlet> Meshlets;
+		std::vector<size_t> GroupOrder;
+		int32_t RequiredPositionExponent = Renderer::kCompressed1MinExponent;
+
+		bool Empty() const { return Meshlets.empty(); }
+
+		void Clear()
+		{
+			std::vector<Group>().swap(Groups);
+			std::vector<Meshlet>().swap(Meshlets);
+			std::vector<size_t>().swap(GroupOrder);
+			RequiredPositionExponent = Renderer::kCompressed1MinExponent;
+		}
+	};
+
+	// Full single-primitive build pipeline: LOD0 -> grouping -> simplification -> serialization -> BVH
+	static MeshletBuildProducts Build(
+		const MeshletBuildArgs& buildArgs);
+
+	// Stage 1: build meshlets, LOD hierarchy groups, and compute the exact minimum COMPRESSED1 exponent
+	// required by all meshlets of this primitive.
+	static IntermediateBuild BuildGeometry(
+		const MeshletBuildArgs& buildArgs);
+
+	// Stage 2: serialize groups and build BVH using a caller-supplied shared exponent
+	// (must be >= intermediate.RequiredPositionExponent).
+	static MeshletBuildProducts FinalizeBuild(
+		const MeshletBuildArgs& buildArgs,
+		const IntermediateBuild& intermediate,
+		int32_t sharedPositionExponent);
+private:
 
 	// LOD0: build meshlets directly from full model indices
 	static std::vector<Meshlet> BuildLOD0Meshlets(
@@ -151,18 +189,29 @@ private:
 		std::vector<Meshlet>& outNewMeshlets,
 		float& outError);
 
+	// Compute one shared COMPRESSED1 exponent across all meshlets/LODs of a primitive
+	// so shared boundary vertices quantize identically with zero cracks.
+	static int32_t ComputeSharedPositionExponent(
+		const MeshletBuildArgs& buildArgs,
+		const std::vector<Group>& groups,
+		const std::vector<size_t>& groupOrder,
+		const std::vector<Meshlet>& meshlets);
+
 	// Serialize existing meshlet data into a group blob (reusable)
 	static GroupPackage SerializeGroup(
 		const MeshletBuildArgs& buildArgs,
 		const Group& group,
 		const std::vector<Meshlet>& meshlets,
-		const std::unordered_map<uint32_t, uint32_t>& groupIdToOrder);
+		const std::unordered_map<uint32_t, uint32_t>& groupIdToOrder,
+		int32_t positionExponent);
 
 	// Streaming Group + BVH
 	static MeshletBuildProducts BuildStreamingData(
 		const MeshletBuildArgs& buildArgs,
 		const std::vector<Group>& groups,
-		const std::vector<Meshlet>& meshlets);
+		const std::vector<size_t>& groupOrder,
+		const std::vector<Meshlet>& meshlets,
+		int32_t sharedPositionExponent);
 
 	static bool ValidateBuild(
 		const MeshletBuildArgs& buildArgs,

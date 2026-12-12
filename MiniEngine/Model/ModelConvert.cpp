@@ -420,52 +420,112 @@ static bool ParallelCompileMeshes(
 				renderGroups[prim.hash].push_back(&prim);
 
 			// Meshlet build
-			for (auto& iter : renderGroups)
+			auto writeCompiledPrimitive = [&](Primitive* draw, MeshletBuildProducts&& products)
 			{
-				const auto& groupPrims = iter.second;
-				if (groupPrims.empty()) continue;
-
-				MeshletBuildArgs buildArgs = {};
-				buildArgs.meshBufferIndex = 0;
-				buildArgs.materialBufferIndex = groupPrims[0]->materialIdx;
-				buildArgs.psoFlags = groupPrims[0]->psoFlags;
-				// Global offsets are unknown in parallel; set to 0 and patch later
-				buildArgs.baseGroupIndex = 0;
-				buildArgs.baseNodeIndex = 0;
-
-				for (Primitive* draw : groupPrims)
+				for (auto& group : products.Groups)
 				{
-					buildArgs.vertexStride = draw->vertexStride;
-					buildArgs.vertexCount = static_cast<uint32_t>(draw->VB->size() / draw->vertexStride);
-					buildArgs.VBData = draw->VB->data();
-					buildArgs.IBData = draw->IB->data();
-					buildArgs.indexCount = draw->primCount;
-
-					// --- Build meshlets ---
-					auto products = MeshletBuilder::Build(buildArgs);
-
-					for (auto& group : products.Groups)
+					if (!group.Blob.empty())
 					{
-						if (!group.Blob.empty())
-						{
-							group.TempFileOffset = localFileCursor;
-							localTempFile.write(reinterpret_cast<const char*>(group.Blob.data()), group.Blob.size());
-							localFileCursor += group.Blob.size();
-							// Free memory
-							std::vector<uint8_t>().swap(group.Blob);
-						}
+						group.TempFileOffset = localFileCursor;
+						localTempFile.write(reinterpret_cast<const char*>(group.Blob.data()), group.Blob.size());
+						localFileCursor += group.Blob.size();
+						// Free memory
+						std::vector<uint8_t>().swap(group.Blob);
 					}
+				}
 
-					CompiledPrimitive finalPrim = {};
-					finalPrim.rootNodeIndex = 0; // Patch later
-					finalPrim.materialIdx = draw->materialIdx;
-					finalPrim.psoFlags = draw->psoFlags;
-					finalPrim.vertexStride = draw->vertexStride;
-					finalPrim.indexCount = draw->primCount;
-					finalPrim.bboxLS = draw->m_BBoxLS;
+				CompiledPrimitive finalPrim = {};
+				finalPrim.rootNodeIndex = 0; // Patch later
+				finalPrim.materialIdx = draw->materialIdx;
+				finalPrim.psoFlags = draw->psoFlags;
+				finalPrim.vertexStride = draw->vertexStride;
+				finalPrim.indexCount = draw->primCount;
+				finalPrim.bboxLS = draw->m_BBoxLS;
 
-					result.meshData.primitives.push_back(finalPrim);
-					result.logicProducts.push_back(std::move(products));
+				result.meshData.primitives.push_back(finalPrim);
+				result.logicProducts.push_back(std::move(products));
+			};
+
+			if (primitives.size() <= 1u)
+			{
+				// Single-primitive mesh: single-pass build and serialize.
+				for (auto& iter : renderGroups)
+				{
+					const auto& groupPrims = iter.second;
+					if (groupPrims.empty()) continue;
+
+					MeshletBuildArgs buildArgs = {};
+					buildArgs.meshBufferIndex = 0;
+					buildArgs.materialBufferIndex = groupPrims[0]->materialIdx;
+					buildArgs.psoFlags = groupPrims[0]->psoFlags;
+					// Global offsets are unknown in parallel; set to 0 and patch later
+					buildArgs.baseGroupIndex = 0;
+					buildArgs.baseNodeIndex = 0;
+
+					for (Primitive* draw : groupPrims)
+					{
+						buildArgs.vertexStride = draw->vertexStride;
+						buildArgs.vertexCount = static_cast<uint32_t>(draw->VB->size() / draw->vertexStride);
+						buildArgs.VBData = draw->VB->data();
+						buildArgs.IBData = draw->IB->data();
+						buildArgs.indexCount = draw->primCount;
+
+						writeCompiledPrimitive(draw, MeshletBuilder::Build(buildArgs));
+					}
+				}
+			}
+			else
+			{
+				// Multi-primitive cgltf_mesh: two-stage build so all primitives share one exact
+				// per-meshlet COMPRESSED1 exponent across material seams (watertight quantization).
+				struct PendingPrimitiveBuild
+				{
+					Primitive* draw = nullptr;
+					MeshletBuildArgs buildArgs = {};
+					MeshletBuilder::IntermediateBuild intermediate;
+				};
+
+				std::vector<PendingPrimitiveBuild> pendingBuilds;
+				pendingBuilds.reserve(primitives.size());
+				int32_t meshSharedExponent = kCompressed1MinExponent;
+
+				// Stage 1: build meshlets/LODs per primitive and take the exact max required exponent.
+				for (auto& iter : renderGroups)
+				{
+					const auto& groupPrims = iter.second;
+					if (groupPrims.empty()) continue;
+
+					for (Primitive* draw : groupPrims)
+					{
+						PendingPrimitiveBuild entry;
+						entry.draw = draw;
+						entry.buildArgs.meshBufferIndex = 0;
+						entry.buildArgs.materialBufferIndex = groupPrims[0]->materialIdx;
+						entry.buildArgs.psoFlags = groupPrims[0]->psoFlags;
+						// Global offsets are unknown in parallel; set to 0 and patch later
+						entry.buildArgs.baseGroupIndex = 0;
+						entry.buildArgs.baseNodeIndex = 0;
+						entry.buildArgs.vertexStride = draw->vertexStride;
+						entry.buildArgs.vertexCount = static_cast<uint32_t>(draw->VB->size() / draw->vertexStride);
+						entry.buildArgs.VBData = draw->VB->data();
+						entry.buildArgs.IBData = draw->IB->data();
+						entry.buildArgs.indexCount = draw->primCount;
+
+						entry.intermediate = MeshletBuilder::BuildGeometry(entry.buildArgs);
+						if (!entry.intermediate.Empty() && entry.intermediate.RequiredPositionExponent > meshSharedExponent)
+							meshSharedExponent = entry.intermediate.RequiredPositionExponent;
+
+						pendingBuilds.push_back(std::move(entry));
+					}
+				}
+
+				// Stage 2: serialize each primitive with the shared mesh exponent and stream out immediately.
+				for (auto& entry : pendingBuilds)
+				{
+					auto products = MeshletBuilder::FinalizeBuild(
+						entry.buildArgs, entry.intermediate, meshSharedExponent);
+					entry.intermediate.Clear();
+					writeCompiledPrimitive(entry.draw, std::move(products));
 				}
 			}
 
