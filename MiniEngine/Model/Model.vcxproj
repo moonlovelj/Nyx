@@ -110,6 +110,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="..\ThirdParty\cgltf\cgltf.h" />
+    <ClInclude Include="..\ThirdParty\meshoptimizer\meshoptimizer.h" />
     <ClInclude Include="Animation.h" />
     <ClInclude Include="ConstantBuffers.h" />
     <ClInclude Include="GeometryStreaming.h" />
@@ -149,13 +150,18 @@
     <ClCompile Include="..\ThirdParty\meshoptimizer\indexanalyzer.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\indexcodec.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\indexgenerator.cpp" />
+    <ClCompile Include="..\ThirdParty\meshoptimizer\meshletcodec.cpp" />
+    <ClCompile Include="..\ThirdParty\meshoptimizer\meshletutils.cpp" />
+    <ClCompile Include="..\ThirdParty\meshoptimizer\opacitymap.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\overdrawoptimizer.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\partition.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\quantization.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\rasterizer.cpp" />
+    <ClCompile Include="..\ThirdParty\meshoptimizer\remesher.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\simplifier.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\spatialorder.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\stripifier.cpp" />
+    <ClCompile Include="..\ThirdParty\meshoptimizer\tangentspace.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\vcacheoptimizer.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\vertexcodec.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\vertexfilter.cpp" />

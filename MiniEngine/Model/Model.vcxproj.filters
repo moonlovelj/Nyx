@@ -76,6 +76,15 @@
     <ClCompile Include="..\ThirdParty\meshoptimizer\indexgenerator.cpp">
       <Filter>Source Files\meshoptimizer</Filter>
     </ClCompile>
+    <ClCompile Include="..\ThirdParty\meshoptimizer\meshletcodec.cpp">
+      <Filter>Source Files\meshoptimizer</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\meshoptimizer\meshletutils.cpp">
+      <Filter>Source Files\meshoptimizer</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\meshoptimizer\opacitymap.cpp">
+      <Filter>Source Files\meshoptimizer</Filter>
+    </ClCompile>
     <ClCompile Include="..\ThirdParty\meshoptimizer\overdrawoptimizer.cpp">
       <Filter>Source Files\meshoptimizer</Filter>
     </ClCompile>
@@ -88,6 +97,9 @@
     <ClCompile Include="..\ThirdParty\meshoptimizer\rasterizer.cpp">
       <Filter>Source Files\meshoptimizer</Filter>
     </ClCompile>
+    <ClCompile Include="..\ThirdParty\meshoptimizer\remesher.cpp">
+      <Filter>Source Files\meshoptimizer</Filter>
+    </ClCompile>
     <ClCompile Include="..\ThirdParty\meshoptimizer\simplifier.cpp">
       <Filter>Source Files\meshoptimizer</Filter>
     </ClCompile>
@@ -95,6 +107,9 @@
       <Filter>Source Files\meshoptimizer</Filter>
     </ClCompile>
     <ClCompile Include="..\ThirdParty\meshoptimizer\stripifier.cpp">
+      <Filter>Source Files\meshoptimizer</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\meshoptimizer\tangentspace.cpp">
       <Filter>Source Files\meshoptimizer</Filter>
     </ClCompile>
     <ClCompile Include="..\ThirdParty\meshoptimizer\vcacheoptimizer.cpp">
@@ -220,6 +235,9 @@
     </ClInclude>
     <ClInclude Include="..\ThirdParty\cgltf\cgltf.h">
       <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdParty\meshoptimizer\meshoptimizer.h">
+      <Filter>Source Files\meshoptimizer</Filter>
     </ClInclude>
     <ClInclude Include="VirtualShadowMap.h">
       <Filter>Source Files</Filter>
