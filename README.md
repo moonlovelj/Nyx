@@ -1,147 +1,150 @@
-# Nyx — Virtualized Geometry, Virtual Texturing & Virtual Shadow Maps
+<div align="center">
 
-A personal DirectX 12 renderer exploring Nanite-style geometry, virtual texturing, demand-driven streaming, and cached virtual shadow maps. Built on Microsoft MiniEngine.
+# Nyx
 
-**Mesh shaders · Continuous LOD · Virtual texturing · Virtual shadow maps**
+**A modern DirectX 12 renderer exploring Nanite-style virtualized geometry, hardware virtual texturing, and cached virtual shadow maps at multi-billion-triangle scale.**
 
-[Watch Demo](https://www.youtube.com/watch?v=4YmfQTLy4jc) · [Download](https://github.com/moonlovelj/Nyx/releases/latest) · [Zorah](#zorah-showcase) · [Bistro](#bistro-showcase) · [Gallery](#zorah-gallery) · [Build and Run](#build-and-run) · [Architecture](#architecture-overview)
+[![DirectX 12](https://img.shields.io/badge/DirectX-12%20SM%206.6-107C10?logo=windows)](MiniEngine/Core/packages.config)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](Nyx.sln)
+[![Slang](https://img.shields.io/badge/Shaders-Slang%20%2B%20DXC-blueviolet)](MiniEngine/ThirdParty/Slang/NyxSlangSdk.props)
+[![DLSS](https://img.shields.io/badge/Upscaling-DLSS%20%2F%20DLAA-76B900?logo=nvidia)](docs/Usage.md#controls--runtime-ui)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Zorah rendered in Nyx: lit view of the central courtyard](Images/Zorah/Lit.jpg)](https://www.youtube.com/watch?v=4YmfQTLy4jc)
+[▶ Watch Demo](https://www.youtube.com/watch?v=4YmfQTLy4jc) · [⬇ Latest Release](https://github.com/moonlovelj/Nyx/releases/latest) · [Showcase](#showcase) · [Pipeline](#pipeline-overview) · [Quick Start](#quick-start) · [Architecture](docs/Architecture.md)
 
-**[▶ Watch the Zorah demo on YouTube](https://www.youtube.com/watch?v=4YmfQTLy4jc)** · [View the original 4K screenshot](Images/Zorah/Lit.jpg)
+<br>
 
-*Video recorded on AMD Ryzen 9 9950X · 96 GB RAM · NVIDIA GeForce RTX 5070.*
+<a href="https://www.youtube.com/watch?v=4YmfQTLy4jc">
+  <img src="Images/Zorah/Lit.avif" alt="NVIDIA Zorah Textured rendered in Nyx at 4K HDR10" width="100%">
+</a>
 
-## Zorah Showcase
+<sub>
+<b>NVIDIA Zorah (Textured)</b> — <b>3.31B unique / 7.34B instanced triangles</b> · <b>4,418 textures</b> · <b>130.8 GB</b> streamed on demand in <b>~7.8 GB VRAM</b> at <b>85+ FPS (4K DLSS Quality, HDR10)</b>.<br>
+Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUPER (16 GB) · <a href="Images/Zorah/Lit.avif">View 4K HDR10 AVIF</a> · <a href="https://www.youtube.com/watch?v=4YmfQTLy4jc">Watch on YouTube</a>
+</sub>
 
-[NVIDIA's Zorah scene](https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_main_public.v2.gltf.7z) showcases virtualized geometry and virtual shadow maps at large scale, with hierarchical LOD selection, GPU-driven culling, demand-driven geometry streaming, and visualization modes for both geometry and shadows.
+</div>
 
-| Scene geometry | Triangle count |
-| --- | ---: |
-| Unique geometry | **1,627,207,159** |
-| Including instances | **18,937,042,387** |
+---
 
-These are source-scene totals. The geometry rasterized each frame depends on visibility and LOD selection.
+## Highlights
 
-[![Six views of the same Zorah camera: Lit, LOD, Meshlet, Triangle, VSM Clipmap, and VSM Page](Images/Zorah/Zorah_Merge_Compress.jpg)](Images/Zorah/Zorah_Merge.jpg)
+| Subsystem | Key Capabilities |
+| --- | --- |
+| **Virtualized Geometry** | Continuous meshlet LOD DAG/BVH · Indirect `DispatchMesh` · Two-pass HZB occlusion culling · `D3D12_VERTEX_FORMAT_COMPRESSED1` positions & compressed attributes · 256 KB LZ4 pages in 32 MB chunks with GPU page relocation & sparse-chunk draining |
+| **Virtual Texturing** | Scene-wide `.nyxvt` BC6H/BC7 tiled mip container · D3D12 Tiled Resources + Sampler Feedback · Zero-allocation tile I/O · Two-frame GPU `CopyTiles` heap compaction · Automatic resident fallback |
+| **Virtual Shadow Maps** | Camera-centered directional clipmaps · 8192×4096 physical page pool (2,048 pages) · Persistent GPU LRU caching · Dynamic-object invalidation · Two-pass HZB multi-view culling · Streaming-aware shadow refresh · Directional SMRT soft shadows |
+| **Modern DX12 Pipeline** | Visibility buffer → compact **96 bpp G-Buffer** · Runtime **Slang + DXC** SM 6.6 compilation & reflection binding · **D3D12MA** pooled VRAM with shared VG/VT pressure & adaptive LOD/Mip bias · XeGTAO · NVIDIA DLSS/DLAA · GT7 HDR tone mapping |
 
-The comparison uses the same camera in all six modes. Click a mode below for its individual 4K screenshot.
+---
 
-| Top left | Top center | Top right |
-| --- | --- | --- |
-| [Lit](Images/Zorah/Lit.jpg) | [LOD](Images/Zorah/LOD.jpg) | [Meshlet](Images/Zorah/Meshlet.jpg) |
-| **Bottom left** | **Bottom center** | **Bottom right** |
-| [Triangle](Images/Zorah/Triangle.jpg) | [VSM Clipmap](Images/Zorah/VSMClip.jpg) | [VSM Page](Images/Zorah/VSMPage.jpg) |
+## Showcase
 
-[View the full-resolution comparison — 11520 × 4320](Images/Zorah/Zorah_Merge.jpg)
+*All screenshots below are UI-free **4K 10-bit HDR10 (Rec.2020 PQ) AVIF** captures taken after streaming stabilizes (`IO = 0`, `LOD 1.00x`, `Mip +0.00`).*
 
-## Bistro Showcase
+### NVIDIA Zorah (Textured) — 7.34 Billion Instanced Triangles
 
-Bistro showcases virtualized geometry, virtual texturing, GT7 HDR tone mapping, and virtual shadow maps in a textured scene, highlighting shadow cache invalidation from animated objects.
+| Unique Triangles | Instanced Triangles | Materials / Textures | Streamed Disk Cache (`.mini` + `.nyxvt`) | 4K Runtime (RTX 4070 Ti SUPER) |
+| ---: | ---: | ---: | ---: | ---: |
+| **3,310,614,344** | **7,343,389,620** | **1,514** / **4,418** | **130.8 GB** (`71.9 GB` + `58.8 GB`) | **85–100 FPS** · **5.9–10.0 GB VRAM** |
 
-[![Bistro rendered in Nyx: cafe frontage and sunlit street](Images/Bistro/main.avif)](Images/Bistro/main.avif)
+*Six visualization modes captured from the exact same pixel-locked 4K HDR camera:*
 
-### Dynamic Shadow Cache Invalidation
+<a href="Images/Zorah/Zorah_Merge.avif">
+  <img src="Images/Zorah/Zorah_Merge_Compress.avif" alt="Six pixel-locked 4K HDR10 views of Zorah Textured: Lit, Meshlet LOD, Meshlet ID, Triangle, VSM Clipmap Level, and VSM Page Cache" width="100%">
+</a>
 
-<img src="Images/Bistro/VSM_Dynamic_1080P.avif" alt="Animated objects in Bistro invalidate affected virtual shadow map pages" width="100%">
-
-Moving objects invalidate affected cached shadow pages, which are then updated. The animation shows the shadow cache responding as objects move through the scene.
-
-<details>
-<summary>More Bistro views — click a screenshot for the 4K HDR original</summary>
-
-<table>
-  <tr>
-    <td><a href="Images/Bistro/1.avif"><img src="Images/Bistro/1.avif" alt="Bistro view 1: elevated overview of cafe corner and cobblestone square" width="480"></a></td>
-    <td><a href="Images/Bistro/2.avif"><img src="Images/Bistro/2.avif" alt="Bistro view 2: outdoor terrace tables, cafe frontage, and Vespa" width="480"></a></td>
-  </tr>
-  <tr>
-    <td><a href="Images/Bistro/3.avif"><img src="Images/Bistro/3.avif" alt="Bistro view 3: close-up of Vespa, chalkboard menu, and cafe doorway" width="480"></a></td>
-    <td><a href="Images/Bistro/4.avif"><img src="Images/Bistro/4.avif" alt="Bistro view 4: bistro interior bar, warm pendant lights, and dining tables" width="480"></a></td>
-  </tr>
-  <tr>
-    <td><a href="Images/Bistro/5.avif"><img src="Images/Bistro/5.avif" alt="Bistro view 5: Parisian boulevard, bookshop storefront, and stone archway" width="480"></a></td>
-    <td><a href="Images/Bistro/6.avif"><img src="Images/Bistro/6.avif" alt="Bistro view 6: roundabout courtyard and linden tree beyond the archway" width="480"></a></td>
-  </tr>
-</table>
-
-</details>
-
-## Zorah Gallery
-
-<details>
-<summary>Explore six additional lit views — click a screenshot for the 4K original</summary>
+<p align="center">
+  <b>4K HDR10 Views:</b>
+  <a href="Images/Zorah/Lit.avif">Lit</a> ·
+  <a href="Images/Zorah/LOD.avif">Meshlet LOD</a> ·
+  <a href="Images/Zorah/Meshlet.avif">Meshlet ID</a> ·
+  <a href="Images/Zorah/Triangle.avif">Triangle</a> ·
+  <a href="Images/Zorah/VSMClip.avif">VSM Clipmap</a> ·
+  <a href="Images/Zorah/VSMPage.avif">VSM Page Cache</a> ·
+  <a href="Images/Zorah/Zorah_Merge.avif"><b>Full 7680 × 2880 HDR Mosaic</b></a>
+</p>
 
 <table>
   <tr>
-    <td><a href="Images/Zorah/1.jpg"><img src="Images/Zorah/1.jpg" alt="Zorah lit view 1: carved arches and columns" width="480"></a></td>
-    <td><a href="Images/Zorah/2.jpg"><img src="Images/Zorah/2.jpg" alt="Zorah lit view 2: courtyard and planted terraces" width="480"></a></td>
-  </tr>
-  <tr>
-    <td><a href="Images/Zorah/3.jpg"><img src="Images/Zorah/3.jpg" alt="Zorah lit view 3: palace buildings and surrounding mountains" width="480"></a></td>
-    <td><a href="Images/Zorah/4.jpg"><img src="Images/Zorah/4.jpg" alt="Zorah lit view 4: central fountain and stairways" width="480"></a></td>
-  </tr>
-  <tr>
-    <td><a href="Images/Zorah/5.jpg"><img src="Images/Zorah/5.jpg" alt="Zorah lit view 5: ornamental dome interior" width="480"></a></td>
-    <td><a href="Images/Zorah/6.jpg"><img src="Images/Zorah/6.jpg" alt="Zorah lit view 6: elevated view across the scene" width="480"></a></td>
+    <td width="50%"><a href="Images/Zorah/1.avif"><img src="Images/Zorah/1.avif" alt="Zorah Textured: Grand courtyard, central fountain, and vaulted pavilion" width="100%"></a></td>
+    <td width="50%"><a href="Images/Zorah/2.avif"><img src="Images/Zorah/2.avif" alt="Zorah Textured: Palace guard, soaring kites, fountain, and gilded dome" width="100%"></a></td>
   </tr>
 </table>
 
+<details>
+<summary><b>More Zorah Textured 4K HDR10 views (3 additional captures)</b></summary>
+<br>
+<table>
+  <tr>
+    <td width="33%"><a href="Images/Zorah/3.avif"><img src="Images/Zorah/3.avif" alt="Zorah Textured: Sunken garden and sculpted marble colonnades" width="100%"></a></td>
+    <td width="33%"><a href="Images/Zorah/4.avif"><img src="Images/Zorah/4.avif" alt="Zorah Textured: Coffered gilded ceiling dome interior" width="100%"></a></td>
+    <td width="33%"><a href="Images/Zorah/5.avif"><img src="Images/Zorah/5.avif" alt="Zorah Textured: Gilded bronze palace portal and sculptural micro-relief" width="100%"></a></td>
+  </tr>
+</table>
 </details>
 
-## Core Features
+---
 
-### Virtualized Geometry
+### Amazon Lumberyard Bistro — Virtual Texturing, GT7 HDR & VSM
 
-- Nanite-style meshlet hierarchy with DAG/BVH traversal and screen-space LOD selection
-- GPU-driven rendering via indirect `DispatchMesh`
-- Two-pass frustum and HZB occlusion culling
-- Visibility buffer rendering with deferred GBuffer resolve
-- Demand-driven streaming with VRAM-adaptive LOD, overlapped async I/O, and LZ4-compressed geometry pages
+| Unique / Instanced Triangles | Materials / Textures | Streamed Disk Cache | 4K Runtime (RTX 4070 Ti SUPER) |
+| ---: | ---: | ---: | ---: |
+| **1.75M** / **4.21M** | **254** / **573** | **1.43 GB** (`55.5 MB` `.mini` + `1.37 GB` `.nyxvt`) | **103–123 FPS** · **~2.3 GB VRAM** |
 
-### Virtual Texturing
+<a href="Images/Bistro/main.avif">
+  <img src="Images/Bistro/main.avif" alt="Bistro rendered in Nyx at 4K HDR10: Le Petit Coin frontage, Vespa, and sunlit Parisian street" width="100%">
+</a>
 
-- Scene-wide `.nyxvt` BC6H/BC7 container with tiled mips and packed mip tails
-- D3D12 Tiled Resources + Sampler Feedback streaming with a VRAM-aware physical page pool
-- Per-material binding table with automatic fallback to resident loading on unsupported GPUs
+<table>
+  <tr>
+    <td width="50%"><a href="Images/Bistro/1.avif"><img src="Images/Bistro/1.avif" alt="Bistro: Elevated corner overview of Le Petit Coin and cobblestone square" width="100%"></a></td>
+    <td width="50%"><a href="Images/Bistro/3.avif"><img src="Images/Bistro/3.avif" alt="Bistro: Parisian boulevard looking through the stone archway toward the roundabout" width="100%"></a></td>
+  </tr>
+</table>
 
-### Virtual Shadow Maps
+<details>
+<summary><b>More Bistro 4K HDR10 views (3 additional captures)</b></summary>
+<br>
+<table>
+  <tr>
+    <td width="33%"><a href="Images/Bistro/2.avif"><img src="Images/Bistro/2.avif" alt="Bistro: Close-up of Vespa, chalkboard menu, and cafe doorway" width="100%"></a></td>
+    <td width="33%"><a href="Images/Bistro/4.avif"><img src="Images/Bistro/4.avif" alt="Bistro: Roundabout courtyard and sunlit Linden tree" width="100%"></a></td>
+    <td width="33%"><a href="Images/Bistro/5.avif"><img src="Images/Bistro/5.avif" alt="Bistro: Side-street terrace tables and cafe awnings" width="100%"></a></td>
+  </tr>
+</table>
+</details>
 
-- Directional virtual shadow maps with clipmaps and GPU-driven page allocation
-- Persistent shadow page caching with GPU LRU eviction and dynamic-object invalidation
-- Multi-view shadow rendering with two-pass HZB occlusion culling and coarse-page fallback
-- Directional SMRT soft shadows with adaptive receiver bias and short-range screen-space tracing
-- Geometry-streaming-aware shadow cache refresh with budgeted page retries
+---
 
-Runtime Slang compilation provides shader reflection and root signature/binding generation. The tuning UI exposes pixel error, culling freeze, visualization modes, camera locking, and animation pause/resume.
+## Pipeline Overview
 
-## Build and Run
+```mermaid
+flowchart LR
+    A[Instance & DAG<br/>BVH Culling] --> B[2-Pass Visibility<br/>DispatchMesh + HZB]
+    B --> C[VSM Page Request<br/>& GPU LRU Alloc]
+    C --> D[VisBuffer Resolve<br/>96 bpp G-Buffer]
+    D --> E[Multi-View VSM<br/>Depth + HZB]
+    E --> F[XeGTAO + Deferred<br/>Lighting & SMRT]
+    F --> G[Motion Vectors<br/>DLSS / TAA + GT7 HDR]
+    B -.-> H[VG Streaming<br/>256 KB LZ4 Pages]
+    D -.-> I[VT Streaming<br/>Sampler Feedback]
+```
 
-### Run a Release Build
+Built on Microsoft MiniEngine (right-handed DX12 path) with runtime **Slang + DXC** shader compilation and reflection-driven root signatures.  
+→ See **[Architecture & Technical Reference](docs/Architecture.md)** for full details on offline `.mini`/`.nyxvt` compilation, compression codecs, GPU heap compaction, shared VRAM pressure governance, and VSM streaming refresh.
 
-Download the Windows x64 ZIP from the [latest release](https://github.com/moonlovelj/Nyx/releases/latest), extract the entire archive, and run `LaunchBistro.cmd` to start the included Bistro demo.
+---
 
-### Source Build Requirements
+## Quick Start
 
-- Windows 10/11
-- Visual Studio 2022 with the Desktop development with C++ workload
-- DX12 GPU and driver supporting mesh shaders, Shader Model 6.6, and 64-bit integer atomics on typed textures
-- Optional for hardware virtual texturing: D3D12 Tiled Resources Tier 2 and Sampler Feedback Tier 0.9 (falls back to resident textures otherwise)
-- NuGet package restore enabled
-- Git and Git LFS
+### Run Prebuilt Release
 
-Slang and DXC are included under `MiniEngine/ThirdParty`. Once the project dependencies are present, normal builds use the bundled compilers offline.
+Download the Windows x64 archive from the [latest release](https://github.com/moonlovelj/Nyx/releases/latest), extract it, and run `LaunchBistro.cmd`.
 
-Recommended for large scenes:
+### Build from Source
 
-- High-VRAM GPU
-- 32 GB+ RAM (48 GB+ recommended for rebuilding very large assets)
-- NVMe SSD
-- Large free disk space
-
-### Clone
-
-Install Git LFS, then clone with the Bistro asset submodule (~1.55 GiB) and the pinned NVIDIA DLSS SDK:
+Requires Windows 10/11, Visual Studio 2022 (C++ desktop workload), Git LFS, and a DX12 Mesh Shader / SM 6.6 GPU. Slang and DXC are bundled offline.
 
 ```powershell
 git lfs install
@@ -149,191 +152,32 @@ git clone --recurse-submodules https://github.com/moonlovelj/Nyx.git
 cd Nyx
 ```
 
-For an existing checkout, run from the repository root:
+Open **`Nyx.sln`**, select **`Release | Windows`** (x64), and build **`SceneViewer`** (or via MSBuild: `msbuild MiniEngine\SceneViewer\SceneViewer.sln /p:Configuration=Release /p:Platform=Windows /m`).
+
+### Run Showcase Scenes
+
+From `MiniEngine\Build\x64\Release\Output\SceneViewer\`:
 
 ```powershell
-git submodule update --init --recursive
-git -C MiniEngine/SceneViewer/Assets/bistro-metalrough lfs pull
-```
-
-### Build
-
-1. Open `Nyx.sln` (or `MiniEngine/SceneViewer/SceneViewer.sln`)
-2. Select `Release | Windows` (builds x64 binaries)
-3. Build and run `SceneViewer`
-
-The build automatically copies the Slang runtime, Slang standard module, `dxcompiler.dll`, and `dxil.dll` to the application output directory.
-
-Without `-model`, SceneViewer loads `Assets/bunny/bunny.gltf` with **10,000 instances**.
-With `-model`, the instance count defaults to **1**; use `-instances` to change it.
-
-### DLAA / DLSS
-
-- **Build:** The pinned DLSS SDK submodule enables support automatically and copies the production DLL. Use MSBuild `/p:NyxEnableDlss=false` to build without the SDK, or `true` to require it.
-- **Usage:** Select AA under **Graphics / AA**. DLSS Quality is the default, with TAA fallback when unavailable. DLAA/DLSS require a compatible NVIDIA RTX GPU and driver.
-- **Diagnostics:** The AA panel shows active mode, resolutions and fallback reasons, with views for depth, motion, exposure and reconstruction colors. Disable diagnostic views when profiling.
-
-### Run the Showcase Scenes
-
-From `MiniEngine\Build\x64\Release\Output\SceneViewer\`, load Bistro with:
-
-```powershell
+# Included Bistro scene (via submodule)
 .\SceneViewer.exe -model .\Assets\bistro-metalrough\bistro_metalrough.gltf
+
+# NVIDIA Zorah Textured (downloaded separately into Assets\zorah_textured_public.v1\)
+.\SceneViewer.exe -model .\Assets\zorah_textured_public.v1\zorah_textured_public.v1.dds.gltf
 ```
 
-Zorah is downloaded separately. Extract the [Zorah geometry export](https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_main_public.v2.gltf.7z) into `MiniEngine/SceneViewer/Assets/zorah_main_public.v2.gltf/`, then run:
+Press **`Backspace`** for engine tuning & visualization modes (hold **`Alt`** to interact), **`WASD / QE`** + mouse to fly, and mouse wheel to scale speed.  
+→ See **[Build, Run & Usage Guide](docs/Usage.md)** for all CLI flags, DLSS options, and repository layout.
 
-```powershell
-.\SceneViewer.exe -model .\Assets\zorah_main_public.v2.gltf\zorah_main_public.v2.gltf
-```
-
-### Shader Toolchain
-
-Nyx uses the bundled **Slang** and **DXC** toolchain to compile Shader Model 6.6 DXIL at runtime. Slang reflection is used to generate root signatures and bind shader parameters by name.
-
-Packaged builds load shaders and includes from their bundled `MiniEngine` tree. Local builds fall back to the repository source tree.
-
-## Command Line
-
-From the SceneViewer output directory, examples:
-
-Typical path (default MiniEngine layout):
-
-`MiniEngine\Build\x64\Release\Output\SceneViewer\`
-
-```powershell
-.\SceneViewer.exe -model .\Assets\bunny\bunny.gltf
-.\SceneViewer.exe -model .\Assets\Jinx\scene.gltf -instances 3600
-.\SceneViewer.exe -model .\Assets\bistro-metalrough\bistro_metalrough.gltf
-.\SceneViewer.exe -model .\Assets\bunny\bunny.gltf -rebuild 1
-```
-
-Arguments:
-
-- `-model <path>`: glTF/glb scene path
-- `-instances <N>`: instance count when used with `-model` (default **1**, clamped to `1..1000000`)
-- `-rebuild 1`: force rebuild `.mini` and `.nyxvt` caches
-- `-vt <0|1>`, `-vtUploadsPerFrame <1..256>`, `-vtFeedbackPerFrame <0..4096>`: override virtual texturing and per-frame streaming budgets
-
-## Controls
-
-- `W A S D` / `Q E`: move
-- Mouse: look
-- Mouse wheel: movement speed scale
-- `Shift`: fine movement toggle
-- `Backspace`: engine tuning/debug UI
-- Hold `Alt`: interact with the UI
-- `Camera/Lock Camera`: freeze the current camera for screenshots; uncheck to resume camera control
-- `Application/Pause Animations`: pause all model animations at the current time; uncheck to resume playback
-
-Display resolution defaults to **Monitor Native**, using the window's monitor desktop resolution in physical pixels, with a borderless fullscreen window. Under `Graphics/Display`, select a `Display Resolution` preset to return to a regular window. DLSS derives the internal render resolution from the selected quality mode and output size; all other modes render at display resolution. Windows DPI scaling does not reduce the selected output resolution.
-
-Scene material textures are compiled into a scene-wide `.nyxvt` container (BC7 for LDR, BC6H for HDR, with full mip chains and GPU-accelerated encoding with CPU fallback). Authored BC7/BC6H DDS inputs are repacked losslessly, stale caches rebuild automatically, and non-VT GPUs fall back to resident loading from `.nyxvt` (or DDS).
-
-## Architecture Overview
-
-### Virtualized Geometry
-
-Meshes are split into meshlets, then grouped and simplified to build the
-LOD hierarchy. The GPU selects LODs using a screen-space error threshold
-and performs frustum and HZB culling in two passes. Geometry pages are
-compressed with LZ4 and loaded as needed. Root pages are pinned within the
-residency budget (up to 6,144 pages, subject to available slots), providing
-a coarse LOD while finer geometry is loading.
-
-<details>
-<summary>Offline build and runtime frame flow</summary>
-
-### Offline / First-load Build (`.gltf/.glb` -> `.mini`)
-
-1. Parse scene/material/camera/animation data
-2. Build meshlets and meshlet groups
-3. Iteratively simplify groups for multi-level LOD
-4. Build hierarchy nodes and metadata
-5. Pack geometry pages
-6. Compress pages with LZ4
-7. Save metadata + blob to `.mini`
-
-### Runtime Frame Flow
-
-1. Instance and DAG/hierarchy culling
-2. Two-pass visibility rendering with depth export and HZB generation
-3. Mark VSM page requests from visible receivers
-4. Reuse cached shadow pages and allocate physical pages for new requests
-5. Build multi-view shadow rendering data
-6. Resolve the visibility buffer to GBuffer
-7. Render directional VSM depth with two-pass HZB culling
-8. Deferred lighting with VSM shadow sampling, followed by post effects
-
-</details>
-
-### Directional Virtual Shadow Maps
-
-The sun uses clipmaps centered on the camera. Visible pixels determine
-which shadow pages are needed. Pages are cached across frames in a shared
-physical pool, with GPU LRU eviction to reclaim space. Object movement
-marks affected pages for redraw. Shadow updates use multi-view rendering
-and two-pass HZB culling, with SMRT sampling for soft shadows.
-
-### Streaming Runtime
-
-- Page size: **256 KB**
-- Chunk size: **256 MB**
-- GPU request mask readback + async page load + LZ4 decompress + upload
-
-### Shadow Updates During Streaming
-
-If a shadow page is rendered before its target geometry LOD has loaded,
-it is marked incomplete. Its cached depth can still be sampled. After new
-geometry is uploaded, incomplete pages are retried under a per-frame
-budget, so shadow detail catches up as geometry loads.
-
-The retry budget and pending/retried page counts are available under
-`Renderer/VSM` in the runtime tuning UI.
-
-## Technical Snapshot
-
-- Language: **C++20**
-- Graphics API: **DirectX 12**
-- Shader language/compiler frontend: **Slang** ([bundled version](MiniEngine/ThirdParty/Slang/NyxSlangSdk.props))
-- DXIL compiler backend: **DXC** ([bundled version and channel](MiniEngine/ThirdParty/DXC/NyxDxcSdk.props))
-- Shader Model: **6.6**
-- Agility SDK package: `Microsoft.Direct3D.D3D12 1.621.0`
-- Meshlet defaults: max vertices **64**, max triangles **84**, group size **32**, BVH node children **8**
-
-## Repository Layout
-
-- `MiniEngine/Core`: engine core and rendering systems
-- `MiniEngine/Model`: model conversion, meshlets, culling, streaming, shaders
-- `MiniEngine/SceneViewer`: runtime app
-- `MiniEngine/SceneViewer/Assets`: sample and stress scenes
-
-## Notes
-
-- To load custom glTF assets, place them under `MiniEngine/SceneViewer/Assets` and pass the path with `-model`.
-- This project uses MiniEngine conventions (right-handed coordinate handling inside the renderer path).
-- Large-scene build time depends heavily on CPU, storage bandwidth, and available memory.
+---
 
 ## Acknowledgements
 
-- Zorah geometry export: NVIDIA
-- [Bistro Metallic-Roughness](https://github.com/moonlovelj/bistro-metalrough), based on Amazon Lumberyard Bistro
-- [Unreal Engine Nanite talks and publications](https://advances.realtimerendering.com/s2021/Karis_Nanite_SIGGRAPH_Advances_2021_final.pdf)
-- [Microsoft MiniEngine](https://github.com/microsoft/DirectX-Graphics-Samples/tree/master/MiniEngine)
-- [DirectXTex](https://github.com/microsoft/DirectXTex), [DirectXMesh](https://github.com/microsoft/DirectXMesh), and [DirectXMath](https://github.com/microsoft/DirectXMath)
-- [meshoptimizer](https://github.com/zeux/meshoptimizer)
-- [lz4](https://github.com/lz4/lz4)
-- [cgltf](https://github.com/jkuhlmann/cgltf)
-- [imgui](https://github.com/ocornut/imgui)
-- [Slang](https://github.com/shader-slang/slang)
-- [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)
-- [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0) and [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/)
-- [Intel XeGTAO](https://github.com/GameTechDev/XeGTAO) and [Intel TAA](https://github.com/GameTechDev/TAA)
-- GT7 Tone Mapping (Polyphony Digital, SIGGRAPH 2025)
-- Inspiration references: [nanite-webgpu](https://github.com/Scthe/nanite-webgpu), [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters)
+- **Scenes**: NVIDIA Zorah · [Bistro Metallic-Roughness](https://github.com/moonlovelj/bistro-metalrough) (based on Amazon Lumberyard Bistro)
+- **Foundation & SDKs**: [Microsoft MiniEngine](https://github.com/microsoft/DirectX-Graphics-Samples/tree/master/MiniEngine) · [DirectX 12 Agility SDK](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/) · [Slang](https://github.com/shader-slang/slang) · [DXC](https://github.com/microsoft/DirectXShaderCompiler) · [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) · [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/)
+- **Libraries**: [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) · [meshoptimizer](https://github.com/zeux/meshoptimizer) · [DirectXTex](https://github.com/microsoft/DirectXTex) · [DirectXMesh](https://github.com/microsoft/DirectXMesh) · [DirectXMath](https://github.com/microsoft/DirectXMath) · [lz4](https://github.com/lz4/lz4) · [cgltf](https://github.com/jkuhlmann/cgltf) · [Dear ImGui](https://github.com/ocornut/imgui) · [Intel XeGTAO](https://github.com/GameTechDev/XeGTAO) · [Intel TAA](https://github.com/GameTechDev/TAA)
+- **Research & Inspiration**: [Unreal Engine Nanite (SIGGRAPH 2021)](https://advances.realtimerendering.com/s2021/Karis_Nanite_SIGGRAPH_Advances_2021_final.pdf) · GT7 Tone Mapping (Polyphony Digital, SIGGRAPH 2025) · [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters) · [nanite-webgpu](https://github.com/Scthe/nanite-webgpu)
 
 ## License
 
-- Nyx source code: MIT License ([LICENSE](LICENSE))
-- Third-party components: original licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))
-- Scene assets may have separate licenses and restrictions; verify before redistribution
+Nyx source code is licensed under the **MIT License** ([LICENSE](LICENSE)). Third-party components retain their original licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Scene assets may carry separate licenses and redistribution terms.
