@@ -242,6 +242,11 @@ namespace Graphics
             void* outBuffer,
             size_t outBufferSize,
             std::string* outError = nullptr) const;
+        bool ReadTile(
+            const NyxVtTileInfo& tileInfo,
+            void* outBuffer,
+            size_t outBufferSize,
+            std::string* outError = nullptr) const;
 
     private:
         bool ReadBytesAt(uint64_t offset, void* outBuffer, size_t byteCount, std::string* outError) const;

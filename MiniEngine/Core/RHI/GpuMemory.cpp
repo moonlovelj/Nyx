@@ -218,7 +218,7 @@ namespace GpuMemory
             ASSERT_SUCCEEDED(CreateNamedPool(GpuMemoryPool::VtResidentTails, poolDesc, L"VtResidentTails"));
         }
 
-        // VtPhysicalTilePool: ALWAYS_COMMITTED preserves exact 8 MiB OS shrink behavior for CopyTiles compaction.
+        // VtPhysicalTilePool: ALWAYS_COMMITTED gives each tile heap chunk a dedicated OS allocation for clean shrink on retire.
         {
             D3D12MA::POOL_DESC poolDesc = {};
             poolDesc.Flags = D3D12MA::POOL_FLAG_ALWAYS_COMMITTED;

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <span>
 #include <vector>
 
 class CommandContext;
@@ -48,7 +49,7 @@ namespace TextureStreaming
         bool BeginCapture(CommandContext& ctx, ID3D12DescriptorHeap* shaderVisibleHeap);
         bool ResolveCapture(CommandContext& ctx);
         void CommitCapture(uint64_t fenceValue);
-        bool PollCompletedFeedback(std::vector<FeedbackReadbackResult>& outResults, bool copyRawMinMipData = false);
+        std::span<const FeedbackReadbackResult> PollCompletedFeedback(bool copyRawMinMipData = false);
 
         uint32_t GetScratchBufferCount() const { return static_cast<uint32_t>(m_ScratchPool.size()); }
         uint64_t GetScratchBufferCapacityBytes() const { return m_ScratchCapacityBytes; }
@@ -113,6 +114,7 @@ namespace TextureStreaming
         std::vector<uint32_t> m_PooledEntryIndicesScratch;
         std::vector<uint32_t> m_OversizedEntryIndicesScratch;
         std::vector<D3D12_RESOURCE_BARRIER> m_BarriersScratch;
+        std::vector<FeedbackReadbackResult> m_PolledResultsPool;
         uint32_t m_MaxTexturesPerCapture = 0u;
         uint32_t m_ResolveWaveSize = 0u; // 0 = use GetDefaultResolveWaveSize()
         uint32_t m_NextBatchCursor = 0u;

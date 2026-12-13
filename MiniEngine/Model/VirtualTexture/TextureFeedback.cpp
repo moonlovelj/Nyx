@@ -7,41 +7,94 @@
 #include "Math/Common.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstring>
+#include <intrin.h>
 #include <string>
 
 namespace TextureStreaming
 {
     namespace
     {
-        void ComputeRegionTileRangeForMip(
+        constexpr size_t kStackBitsetWords = 64u; // Covers up to 4096 streamable tiles without heap allocation.
+
+        bool BuildMipTileOffsetsFixed(
             const TextureTilingLayout& tiling,
-            uint32_t mip,
-            uint32_t x0,
-            uint32_t x1,
-            uint32_t y0,
-            uint32_t y1,
-            uint32_t& outMinTileX,
-            uint32_t& outMaxTileX,
-            uint32_t& outMinTileY,
-            uint32_t& outMaxTileY)
+            uint32_t (&outOffsets)[kMaxStreamableMips],
+            uint32_t& outStreamableMips,
+            uint32_t& outTotalStreamableTiles)
         {
-            const uint32_t mipW = Graphics::ComputeNyxVtMipExtent(tiling.TextureWidth, mip);
-            const uint32_t mipH = Graphics::ComputeNyxVtMipExtent(tiling.TextureHeight, mip);
-            const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+            outStreamableMips = 0u;
+            outTotalStreamableTiles = 0u;
+            if (!tiling.IsStreamable())
+                return false;
+
+            const uint32_t streamableMips = tiling.GetStreamableMipCount();
+            if (streamableMips == 0u || streamableMips > kMaxStreamableMips)
+                return false;
+
+            for (uint32_t mip = 0u; mip < streamableMips; ++mip)
+            {
+                const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+                if (sub.WidthInTiles == 0u || sub.HeightInTiles == 0u)
+                    return false;
+                outOffsets[mip] = outTotalStreamableTiles;
+                outTotalStreamableTiles += static_cast<uint32_t>(sub.WidthInTiles) * sub.HeightInTiles;
+            }
+            outStreamableMips = streamableMips;
+            return outTotalStreamableTiles > 0u;
+        }
+
+        bool IsPow2OneToOneFeedbackGrid(
+            const TextureTilingLayout& tiling,
+            uint32_t regionWidthTexels,
+            uint32_t regionHeightTexels)
+        {
             const uint32_t tileW = tiling.StandardTileShape.WidthInTexels;
             const uint32_t tileH = tiling.StandardTileShape.HeightInTexels;
-
-            const uint32_t minTexX = static_cast<uint32_t>((static_cast<uint64_t>(x0) * mipW) / tiling.TextureWidth);
-            const uint32_t maxTexX = static_cast<uint32_t>((static_cast<uint64_t>(x1 - 1u) * mipW) / tiling.TextureWidth);
-            const uint32_t minTexY = static_cast<uint32_t>((static_cast<uint64_t>(y0) * mipH) / tiling.TextureHeight);
-            const uint32_t maxTexY = static_cast<uint32_t>((static_cast<uint64_t>(y1 - 1u) * mipH) / tiling.TextureHeight);
-
-            outMinTileX = std::min(minTexX / tileW, static_cast<uint32_t>(sub.WidthInTiles) - 1u);
-            outMaxTileX = std::min(maxTexX / tileW, static_cast<uint32_t>(sub.WidthInTiles) - 1u);
-            outMinTileY = std::min(minTexY / tileH, static_cast<uint32_t>(sub.HeightInTiles) - 1u);
-            outMaxTileY = std::min(maxTexY / tileH, static_cast<uint32_t>(sub.HeightInTiles) - 1u);
+            return std::has_single_bit(tiling.TextureWidth) &&
+                std::has_single_bit(tiling.TextureHeight) &&
+                std::has_single_bit(tileW) &&
+                std::has_single_bit(tileH) &&
+                tiling.TextureWidth >= tileW &&
+                tiling.TextureHeight >= tileH &&
+                regionWidthTexels == tileW &&
+                regionHeightTexels == tileH;
         }
+
+        struct AxisTileRange
+        {
+            uint16_t MinTile = 0u;
+            uint16_t MaxTile = 0u;
+        };
+
+        void BuildAxisTileRangesForMip(
+            uint32_t textureExtent,
+            uint32_t mipExtent,
+            uint32_t tileExtent,
+            uint32_t tilesInAxis,
+            uint32_t regionExtent,
+            uint32_t gridCount,
+            AxisTileRange* outRanges)
+        {
+            const uint32_t maxTileIndex = tilesInAxis - 1u;
+            for (uint32_t r = 0u; r < gridCount; ++r)
+            {
+                const uint32_t p0 = r * regionExtent;
+                const uint32_t p1 = std::min(textureExtent, p0 + regionExtent);
+                if (p0 >= p1)
+                {
+                    outRanges[r] = { 1u, 0u };
+                    continue;
+                }
+                const uint32_t minTex = static_cast<uint32_t>((static_cast<uint64_t>(p0) * mipExtent) / textureExtent);
+                const uint32_t maxTex = static_cast<uint32_t>((static_cast<uint64_t>(p1 - 1u) * mipExtent) / textureExtent);
+                outRanges[r].MinTile = static_cast<uint16_t>(std::min(minTex / tileExtent, maxTileIndex));
+                outRanges[r].MaxTile = static_cast<uint16_t>(std::min(maxTex / tileExtent, maxTileIndex));
+            }
+        }
+
         bool IsAllUnusedFeedback(const uint8_t* data, size_t size)
         {
             size_t i = 0u;
@@ -75,10 +128,14 @@ namespace TextureStreaming
         uint32_t feedbackRowPitchBytes)
     {
         outRequests.clear();
-        std::vector<uint32_t> mipTileOffsets;
+        uint32_t mipTileOffsets[kMaxStreamableMips] = {};
+        uint32_t streamableMips = 0u;
         uint32_t totalStreamableTiles = 0u;
-        if (minMipFeedbackData == nullptr || !Detail::BuildMipTileOffsets(tiling, mipTileOffsets, totalStreamableTiles))
+        if (minMipFeedbackData == nullptr ||
+            !BuildMipTileOffsetsFixed(tiling, mipTileOffsets, streamableMips, totalStreamableTiles))
+        {
             return;
+        }
 
         const FeedbackGridDesc grid = ComputeFeedbackGridDesc(
             tiling.TextureWidth, tiling.TextureHeight, regionWidthTexels, regionHeightTexels);
@@ -88,54 +145,190 @@ namespace TextureStreaming
         const uint32_t rowPitch = (feedbackRowPitchBytes == 0u) ? grid.GridWidth : feedbackRowPitchBytes;
         if (rowPitch < grid.GridWidth ||
             minMipFeedbackSize < static_cast<size_t>(grid.GridHeight - 1u) * rowPitch + grid.GridWidth)
-            return;
-
-        const uint32_t streamableMips = tiling.GetStreamableMipCount();
-        std::vector<uint64_t> requestedBits((totalStreamableTiles + 63u) / 64u, 0ull);
-
-        for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
         {
-            const uint8_t* feedbackRow = minMipFeedbackData + static_cast<size_t>(ry) * rowPitch;
-            const uint32_t y0 = ry * regionHeightTexels;
-            const uint32_t y1 = std::min(tiling.TextureHeight, y0 + regionHeightTexels);
-            if (y0 >= y1) continue;
+            return;
+        }
 
-            for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
+        const size_t wordCount = (static_cast<size_t>(totalStreamableTiles) + 63u) / 64u;
+        uint64_t stackBits[kStackBitsetWords];
+        std::vector<uint64_t> heapBits;
+        uint64_t* requestedBits = stackBits;
+        if (wordCount <= kStackBitsetWords)
+        {
+            std::memset(stackBits, 0, wordCount * sizeof(uint64_t));
+        }
+        else
+        {
+            heapBits.assign(wordCount, 0ull);
+            requestedBits = heapBits.data();
+        }
+
+        if (IsPow2OneToOneFeedbackGrid(tiling, regionWidthTexels, regionHeightTexels))
+        {
+            // Mark only the finest requested mip per feedback cell, then propagate upward to parent mips.
+            bool anyRequested = false;
+            for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
             {
-                const uint8_t minMip = feedbackRow[rx];
-                if (minMip == kMinMipFeedbackUnused || minMip >= streamableMips)
-                    continue;
-                const uint32_t x0 = rx * regionWidthTexels;
-                const uint32_t x1 = std::min(tiling.TextureWidth, x0 + regionWidthTexels);
-                if (x0 >= x1) continue;
-
-                for (uint32_t mip = minMip; mip < streamableMips; ++mip)
+                const uint8_t* feedbackRow = minMipFeedbackData + static_cast<size_t>(ry) * rowPitch;
+                for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
                 {
-                    uint32_t minTx = 0u, maxTx = 0u, minTy = 0u, maxTy = 0u;
-                    ComputeRegionTileRangeForMip(tiling, mip, x0, x1, y0, y1, minTx, maxTx, minTy, maxTy);
-                    const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
-                    for (uint32_t ty = minTy; ty <= maxTy; ++ty)
+                    const uint8_t minMip = feedbackRow[rx];
+                    if (minMip == kMinMipFeedbackUnused || minMip >= streamableMips)
+                        continue;
+
+                    const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[minMip];
+                    const uint32_t tx = std::min(rx >> minMip, static_cast<uint32_t>(sub.WidthInTiles) - 1u);
+                    const uint32_t ty = std::min(ry >> minMip, static_cast<uint32_t>(sub.HeightInTiles) - 1u);
+                    const uint32_t bit = mipTileOffsets[minMip] + ty * sub.WidthInTiles + tx;
+                    requestedBits[bit >> 6u] |= (1ull << (bit & 63u));
+                    anyRequested = true;
+                }
+            }
+
+            if (!anyRequested)
+                return;
+
+            for (uint32_t mip = 0u; mip + 1u < streamableMips; ++mip)
+            {
+                const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+                const D3D12_SUBRESOURCE_TILING& parentSub = tiling.SubresourceTilings[mip + 1u];
+                const uint32_t mipStart = mipTileOffsets[mip];
+                const uint32_t mipCount = static_cast<uint32_t>(sub.WidthInTiles) * sub.HeightInTiles;
+                const uint32_t mipEnd = mipStart + mipCount;
+                const uint32_t parentOffset = mipTileOffsets[mip + 1u];
+                const uint32_t parentMaxTx = static_cast<uint32_t>(parentSub.WidthInTiles) - 1u;
+                const uint32_t parentMaxTy = static_cast<uint32_t>(parentSub.HeightInTiles) - 1u;
+                const bool widthPow2 = std::has_single_bit(static_cast<uint32_t>(sub.WidthInTiles));
+                const uint32_t widthShift = widthPow2 ? static_cast<uint32_t>(std::countr_zero(static_cast<uint32_t>(sub.WidthInTiles))) : 0u;
+                const uint32_t widthMask = sub.WidthInTiles - 1u;
+
+                const size_t firstWord = mipStart >> 6u;
+                const size_t lastWord = (mipEnd - 1u) >> 6u;
+                for (size_t w = firstWord; w <= lastWord; ++w)
+                {
+                    uint64_t word = requestedBits[w];
+                    if (w == firstWord && (mipStart & 63u) != 0u)
+                        word &= (~0ull << (mipStart & 63u));
+                    if (w == lastWord && (mipEnd & 63u) != 0u)
+                        word &= ((1ull << (mipEnd & 63u)) - 1ull);
+
+                    unsigned long bitIndex = 0u;
+                    while (_BitScanForward64(&bitIndex, word))
                     {
-                        const uint32_t rowBase = mipTileOffsets[mip] + ty * sub.WidthInTiles;
-                        for (uint32_t tx = minTx; tx <= maxTx; ++tx)
-                            requestedBits[(rowBase + tx) >> 6u] |= (1ull << ((rowBase + tx) & 63u));
+                        word &= (word - 1ull);
+                        const uint32_t local = static_cast<uint32_t>((w << 6u) + bitIndex) - mipStart;
+                        const uint32_t tx = widthPow2 ? (local & widthMask) : (local % sub.WidthInTiles);
+                        const uint32_t ty = widthPow2 ? (local >> widthShift) : (local / sub.WidthInTiles);
+                        const uint32_t ptx = std::min(tx >> 1u, parentMaxTx);
+                        const uint32_t pty = std::min(ty >> 1u, parentMaxTy);
+                        const uint32_t parentBit = parentOffset + pty * parentSub.WidthInTiles + ptx;
+                        requestedBits[parentBit >> 6u] |= (1ull << (parentBit & 63u));
+                    }
+                }
+            }
+        }
+        else
+        {
+            // General non-power-of-two or mismatched region size path: factor X/Y range divisions out of the 2D loop.
+            const uint32_t tileW = tiling.StandardTileShape.WidthInTexels;
+            const uint32_t tileH = tiling.StandardTileShape.HeightInTexels;
+            constexpr size_t kStackAxisMax = 128u;
+            AxisTileRange xStack[kStackAxisMax];
+            AxisTileRange yStack[kStackAxisMax];
+            std::vector<AxisTileRange> xHeap;
+            std::vector<AxisTileRange> yHeap;
+            AxisTileRange* xRanges = xStack;
+            AxisTileRange* yRanges = yStack;
+            if (grid.GridWidth > kStackAxisMax)
+            {
+                xHeap.resize(grid.GridWidth);
+                xRanges = xHeap.data();
+            }
+            if (grid.GridHeight > kStackAxisMax)
+            {
+                yHeap.resize(grid.GridHeight);
+                yRanges = yHeap.data();
+            }
+
+            uint8_t globalMinMip = kMinMipFeedbackUnused;
+            for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
+            {
+                const uint8_t* feedbackRow = minMipFeedbackData + static_cast<size_t>(ry) * rowPitch;
+                for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
+                {
+                    if (feedbackRow[rx] < globalMinMip)
+                        globalMinMip = feedbackRow[rx];
+                }
+            }
+            if (globalMinMip >= streamableMips)
+                return;
+
+            for (uint32_t mip = globalMinMip; mip < streamableMips; ++mip)
+            {
+                const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+                const uint32_t mipW = Graphics::ComputeNyxVtMipExtent(tiling.TextureWidth, mip);
+                const uint32_t mipH = Graphics::ComputeNyxVtMipExtent(tiling.TextureHeight, mip);
+                BuildAxisTileRangesForMip(tiling.TextureWidth, mipW, tileW, sub.WidthInTiles, regionWidthTexels, grid.GridWidth, xRanges);
+                BuildAxisTileRangesForMip(tiling.TextureHeight, mipH, tileH, sub.HeightInTiles, regionHeightTexels, grid.GridHeight, yRanges);
+
+                const uint32_t mipOffset = mipTileOffsets[mip];
+                for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
+                {
+                    const AxisTileRange yr = yRanges[ry];
+                    if (yr.MinTile > yr.MaxTile)
+                        continue;
+
+                    const uint8_t* feedbackRow = minMipFeedbackData + static_cast<size_t>(ry) * rowPitch;
+                    for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
+                    {
+                        const uint8_t minMip = feedbackRow[rx];
+                        if (minMip > mip)
+                            continue;
+
+                        const AxisTileRange xr = xRanges[rx];
+                        if (xr.MinTile > xr.MaxTile)
+                            continue;
+
+                        for (uint32_t ty = yr.MinTile; ty <= yr.MaxTile; ++ty)
+                        {
+                            const uint32_t rowBase = mipOffset + ty * sub.WidthInTiles;
+                            for (uint32_t tx = xr.MinTile; tx <= xr.MaxTile; ++tx)
+                                requestedBits[(rowBase + tx) >> 6u] |= (1ull << ((rowBase + tx) & 63u));
+                        }
                     }
                 }
             }
         }
 
-        // Emit deduplicated pages coarse-to-fine so parent pages precede child pages.
+        // Emit deduplicated pages coarse-to-fine using bit-scanning so parent pages precede child pages.
         for (uint32_t mip = streamableMips; mip-- > 0u;)
         {
             const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
-            for (uint32_t ty = 0u; ty < sub.HeightInTiles; ++ty)
+            const uint32_t mipStart = mipTileOffsets[mip];
+            const uint32_t mipCount = static_cast<uint32_t>(sub.WidthInTiles) * sub.HeightInTiles;
+            const uint32_t mipEnd = mipStart + mipCount;
+            const bool widthPow2 = std::has_single_bit(static_cast<uint32_t>(sub.WidthInTiles));
+            const uint32_t widthShift = widthPow2 ? static_cast<uint32_t>(std::countr_zero(static_cast<uint32_t>(sub.WidthInTiles))) : 0u;
+            const uint32_t widthMask = sub.WidthInTiles - 1u;
+
+            const size_t firstWord = mipStart >> 6u;
+            const size_t lastWord = (mipEnd - 1u) >> 6u;
+            for (size_t w = firstWord; w <= lastWord; ++w)
             {
-                const uint32_t rowBase = mipTileOffsets[mip] + ty * sub.WidthInTiles;
-                for (uint32_t tx = 0u; tx < sub.WidthInTiles; ++tx)
+                uint64_t word = requestedBits[w];
+                if (w == firstWord && (mipStart & 63u) != 0u)
+                    word &= (~0ull << (mipStart & 63u));
+                if (w == lastWord && (mipEnd & 63u) != 0u)
+                    word &= ((1ull << (mipEnd & 63u)) - 1ull);
+
+                unsigned long bitIndex = 0u;
+                while (_BitScanForward64(&bitIndex, word))
                 {
-                    const uint32_t bit = rowBase + tx;
-                    if ((requestedBits[bit >> 6u] & (1ull << (bit & 63u))) != 0ull)
-                        outRequests.push_back(VirtualTileCoord{ mip, tx, ty });
+                    word &= (word - 1ull);
+                    const uint32_t local = static_cast<uint32_t>((w << 6u) + bitIndex) - mipStart;
+                    const uint32_t tx = widthPow2 ? (local & widthMask) : (local % sub.WidthInTiles);
+                    const uint32_t ty = widthPow2 ? (local >> widthShift) : (local / sub.WidthInTiles);
+                    outRequests.push_back(VirtualTileCoord{ mip, tx, ty });
                 }
             }
         }
@@ -148,52 +341,130 @@ namespace TextureStreaming
         size_t tileResidentCount,
         std::vector<uint8_t>& outMinMipMap)
     {
-        outMinMipMap.clear();
         if (grid.GridWidth == 0u || grid.GridHeight == 0u)
+        {
+            outMinMipMap.clear();
             return;
+        }
 
         const uint8_t residentMipByte = static_cast<uint8_t>(std::min<uint32_t>(tiling.GetFirstResidentMip(), 255u));
         outMinMipMap.assign(static_cast<size_t>(grid.GridWidth) * grid.GridHeight, residentMipByte);
 
-        std::vector<uint32_t> mipTileOffsets;
+        uint32_t mipTileOffsets[kMaxStreamableMips] = {};
+        uint32_t streamableMips = 0u;
         uint32_t totalStreamableTiles = 0u;
         if (tileResidentFlags == nullptr ||
-            !Detail::BuildMipTileOffsets(tiling, mipTileOffsets, totalStreamableTiles) ||
+            !BuildMipTileOffsetsFixed(tiling, mipTileOffsets, streamableMips, totalStreamableTiles) ||
             tileResidentCount < totalStreamableTiles)
+        {
             return;
+        }
+
+        if (IsPow2OneToOneFeedbackGrid(tiling, grid.RegionWidthTexels, grid.RegionHeightTexels))
+        {
+            // Each feedback cell maps to a single tile at every mip via right-shift.
+            for (uint32_t mip = streamableMips; mip-- > 0u;)
+            {
+                const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+                const uint32_t maxTx = static_cast<uint32_t>(sub.WidthInTiles) - 1u;
+                const uint32_t maxTy = static_cast<uint32_t>(sub.HeightInTiles) - 1u;
+                const uint32_t mipOffset = mipTileOffsets[mip];
+                const uint8_t expectedParent = static_cast<uint8_t>(mip + 1u);
+                const uint8_t mipByte = static_cast<uint8_t>(mip);
+                bool anyDescended = false;
+
+                for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
+                {
+                    const uint32_t ty = std::min(ry >> mip, maxTy);
+                    const uint8_t* tileRow = tileResidentFlags + mipOffset + ty * sub.WidthInTiles;
+                    uint8_t* outRow = outMinMipMap.data() + static_cast<size_t>(ry) * grid.GridWidth;
+                    for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
+                    {
+                        if (outRow[rx] == expectedParent && tileRow[std::min(rx >> mip, maxTx)] != 0u)
+                        {
+                            outRow[rx] = mipByte;
+                            anyDescended = true;
+                        }
+                    }
+                }
+                if (!anyDescended)
+                    break;
+            }
+            return;
+        }
+
+        const uint32_t tileW = tiling.StandardTileShape.WidthInTexels;
+        const uint32_t tileH = tiling.StandardTileShape.HeightInTexels;
+        constexpr size_t kStackAxisMax = 128u;
+        AxisTileRange xStack[kStackAxisMax];
+        AxisTileRange yStack[kStackAxisMax];
+        std::vector<AxisTileRange> xHeap;
+        std::vector<AxisTileRange> yHeap;
+        AxisTileRange* xRanges = xStack;
+        AxisTileRange* yRanges = yStack;
+        if (grid.GridWidth > kStackAxisMax)
+        {
+            xHeap.resize(grid.GridWidth);
+            xRanges = xHeap.data();
+        }
+        if (grid.GridHeight > kStackAxisMax)
+        {
+            yHeap.resize(grid.GridHeight);
+            yRanges = yHeap.data();
+        }
 
         // Sweep coarse-to-fine; descend from mip+1 to mip only when every covered tile at mip is resident.
-        for (uint32_t mip = tiling.GetStreamableMipCount(); mip-- > 0u;)
+        for (uint32_t mip = streamableMips; mip-- > 0u;)
         {
             const D3D12_SUBRESOURCE_TILING& sub = tiling.SubresourceTilings[mip];
+            const uint32_t mipW = Graphics::ComputeNyxVtMipExtent(tiling.TextureWidth, mip);
+            const uint32_t mipH = Graphics::ComputeNyxVtMipExtent(tiling.TextureHeight, mip);
+            BuildAxisTileRangesForMip(tiling.TextureWidth, mipW, tileW, sub.WidthInTiles, grid.RegionWidthTexels, grid.GridWidth, xRanges);
+            BuildAxisTileRangesForMip(tiling.TextureHeight, mipH, tileH, sub.HeightInTiles, grid.RegionHeightTexels, grid.GridHeight, yRanges);
+
+            const uint32_t mipOffset = mipTileOffsets[mip];
             const uint8_t expectedParent = static_cast<uint8_t>(mip + 1u);
+            const uint8_t mipByte = static_cast<uint8_t>(mip);
+            bool anyDescended = false;
+
             for (uint32_t ry = 0u; ry < grid.GridHeight; ++ry)
             {
-                const uint32_t y0 = ry * grid.RegionHeightTexels;
-                const uint32_t y1 = std::min(tiling.TextureHeight, y0 + grid.RegionHeightTexels);
-                if (y0 >= y1) continue;
+                const AxisTileRange yr = yRanges[ry];
+                if (yr.MinTile > yr.MaxTile)
+                    continue;
+
                 uint8_t* outRow = outMinMipMap.data() + static_cast<size_t>(ry) * grid.GridWidth;
                 for (uint32_t rx = 0u; rx < grid.GridWidth; ++rx)
                 {
-                    if (outRow[rx] != expectedParent) continue;
-                    const uint32_t x0 = rx * grid.RegionWidthTexels;
-                    const uint32_t x1 = std::min(tiling.TextureWidth, x0 + grid.RegionWidthTexels);
-                    if (x0 >= x1) continue;
+                    if (outRow[rx] != expectedParent)
+                        continue;
 
-                    uint32_t minTx = 0u, maxTx = 0u, minTy = 0u, maxTy = 0u;
-                    ComputeRegionTileRangeForMip(tiling, mip, x0, x1, y0, y1, minTx, maxTx, minTy, maxTy);
+                    const AxisTileRange xr = xRanges[rx];
+                    if (xr.MinTile > xr.MaxTile)
+                        continue;
 
                     bool allResident = true;
-                    for (uint32_t ty = minTy; ty <= maxTy && allResident; ++ty)
+                    for (uint32_t ty = yr.MinTile; ty <= yr.MaxTile && allResident; ++ty)
                     {
-                        const uint32_t rowBase = mipTileOffsets[mip] + ty * sub.WidthInTiles;
-                        for (uint32_t tx = minTx; tx <= maxTx; ++tx)
-                            if (tileResidentFlags[rowBase + tx] == 0u) { allResident = false; break; }
+                        const uint32_t rowBase = mipOffset + ty * sub.WidthInTiles;
+                        for (uint32_t tx = xr.MinTile; tx <= xr.MaxTile; ++tx)
+                        {
+                            if (tileResidentFlags[rowBase + tx] == 0u)
+                            {
+                                allResident = false;
+                                break;
+                            }
+                        }
                     }
                     if (allResident)
-                        outRow[rx] = static_cast<uint8_t>(mip);
+                    {
+                        outRow[rx] = mipByte;
+                        anyDescended = true;
+                    }
                 }
             }
+            if (!anyDescended)
+                break;
         }
     }
 
@@ -435,6 +706,7 @@ namespace TextureStreaming
         ASSERT(!m_ActiveResolved, "FeedbackCollector::Reset called while a resolved GPU capture has not been committed.");
         m_Entries.clear();
         m_PendingInitTextures.clear();
+        m_PolledResultsPool.clear();
         for (ReadbackSlot& slot : m_Slots)
             ResetSlotMetadata(slot);
         m_NextBatchCursor = m_PendingBatchCursor = 0u;
@@ -751,9 +1023,9 @@ namespace TextureStreaming
         m_ActiveShaderVisibleHeap = nullptr;
     }
 
-    bool FeedbackCollector::PollCompletedFeedback(std::vector<FeedbackReadbackResult>& outResults, bool copyRawMinMipData)
+    std::span<const FeedbackReadbackResult> FeedbackCollector::PollCompletedFeedback(bool copyRawMinMipData)
     {
-        outResults.clear();
+        size_t writeIdx = 0u;
         ReclaimRetiredBuffers();
 
         while (m_Slots[m_NextReadSlot].Pending)
@@ -772,7 +1044,8 @@ namespace TextureStreaming
                 ASSERT(mapped != nullptr);
 
                 const uint8_t* baseBytes = static_cast<const uint8_t*>(mapped);
-                outResults.reserve(outResults.size() + slot.CapturedEntries.size());
+                if (m_PolledResultsPool.capacity() < writeIdx + slot.CapturedEntries.size())
+                    m_PolledResultsPool.reserve(writeIdx + slot.CapturedEntries.size());
                 for (const CapturedEntry& e : slot.CapturedEntries)
                 {
                     SparseTexture* tex = e.Texture;
@@ -783,12 +1056,16 @@ namespace TextureStreaming
                     const uint8_t* entryBytes = baseBytes + e.ByteOffset;
                     const bool allUnused = IsAllUnusedFeedback(entryBytes, e.DecodedBytes);
 
-                    FeedbackReadbackResult r;
+                    if (writeIdx == m_PolledResultsPool.size())
+                        m_PolledResultsPool.emplace_back();
+                    FeedbackReadbackResult& r = m_PolledResultsPool[writeIdx++];
                     r.TextureId = e.TextureId;
                     r.Texture = tex;
                     r.Grid = grid;
                     if (copyRawMinMipData)
                         r.MinMipData.assign(entryBytes, entryBytes + e.DecodedBytes);
+                    else
+                        r.MinMipData.clear();
 
                     if (!allUnused)
                     {
@@ -796,7 +1073,10 @@ namespace TextureStreaming
                             tex->GetTilingLayout(), grid.RegionWidthTexels, grid.RegionHeightTexels,
                             entryBytes, e.DecodedBytes, r.RequestedTiles);
                     }
-                    outResults.push_back(std::move(r));
+                    else
+                    {
+                        r.RequestedTiles.clear();
+                    }
                 }
 
                 rb->Unmap(0u, &noWrite);
@@ -805,6 +1085,6 @@ namespace TextureStreaming
             ResetSlotMetadata(slot);
             m_NextReadSlot = (m_NextReadSlot + 1u) % kFeedbackReadbackSlotCount;
         }
-        return !outResults.empty();
+        return std::span<const FeedbackReadbackResult>(m_PolledResultsPool.data(), writeIdx);
     }
 }

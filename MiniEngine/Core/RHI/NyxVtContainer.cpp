@@ -883,14 +883,24 @@ namespace Graphics
                 return false;
             }
 
-            std::vector<uint8_t> compressed(storedSize);
-            if (!ReadBytesAt(dataOffset, compressed.data(), compressed.size(), outError))
+            // Standard tiles compress below 64 KiB; use a stack buffer to avoid per-tile heap lock contention and zero-fill.
+            constexpr uint32_t kStackCompressedBytes = 65536u;
+            uint8_t stackCompressed[kStackCompressedBytes];
+            std::vector<uint8_t> heapCompressed;
+            uint8_t* compressedData = stackCompressed;
+            if (storedSize > kStackCompressedBytes)
+            {
+                heapCompressed.resize(storedSize);
+                compressedData = heapCompressed.data();
+            }
+
+            if (!ReadBytesAt(dataOffset, compressedData, storedSize, outError))
                 return false;
 
             const int decoded = LZ4_decompress_safe(
-                reinterpret_cast<const char*>(compressed.data()),
+                reinterpret_cast<const char*>(compressedData),
                 static_cast<char*>(outBuffer),
-                static_cast<int>(compressed.size()),
+                static_cast<int>(storedSize),
                 static_cast<int>(uncompressedSize));
             if (decoded != static_cast<int>(uncompressedSize))
             {
@@ -1003,6 +1013,28 @@ namespace Graphics
             info.StoredBytes,
             info.UncompressedBytes,
             info.Compression,
+            outBuffer,
+            outBufferSize,
+            outError);
+    }
+
+    bool NyxVtContainer::ReadTile(
+        const NyxVtTileInfo& tileInfo,
+        void* outBuffer,
+        size_t outBufferSize,
+        std::string* outError) const
+    {
+        if (!IsOpen())
+        {
+            SetError(outError, "Container is not open");
+            return false;
+        }
+
+        return ReadAndDecodeRegion(
+            tileInfo.DataOffset,
+            tileInfo.StoredBytes,
+            tileInfo.UncompressedBytes,
+            tileInfo.Compression,
             outBuffer,
             outBufferSize,
             outError);

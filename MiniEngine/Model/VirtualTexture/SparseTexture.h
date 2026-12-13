@@ -19,6 +19,7 @@ namespace TextureStreaming
     inline constexpr uint8_t kMinMipFeedbackUnused = 0xFFu;
     inline constexpr uint32_t kFeedbackReadbackSlotCount = 3u;
     inline constexpr uint32_t kTileStagingBufferBytes = 65536u; // 64 KiB standard tile staging buffer
+    inline constexpr uint32_t kMaxStreamableMips = 16u;
 
     // Captures the real D3D12 GetResourceTiling layout for a 2D virtual texture.
     struct TextureTilingLayout

@@ -138,6 +138,8 @@ namespace TextureStreaming
                 return false;
 
             const uint32_t streamableMips = tiling.GetStreamableMipCount();
+            if (streamableMips == 0u || streamableMips > kMaxStreamableMips)
+                return false;
             outMipTileOffsets.resize(streamableMips, 0u);
             for (uint32_t mip = 0u; mip < streamableMips; ++mip)
             {
