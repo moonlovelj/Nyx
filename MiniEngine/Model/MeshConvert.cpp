@@ -70,6 +70,135 @@ static DXGI_FORMAT AccessorFormat(const Accessor& accessor)
     }
 }
 
+namespace
+{
+    struct MaterialAttributeRequirements
+    {
+        bool NeedTangent = false;
+        bool NeedUV0 = false;
+        bool NeedUV1 = false;
+        int  TangentTexCoord = 0;
+    };
+
+    bool HasValidMaterialTexture(const cgltf_texture_view& view)
+    {
+        return view.texture != nullptr && view.texture->image != nullptr;
+    }
+
+    int GetMaterialTextureViewTexCoord(const cgltf_texture_view& view)
+    {
+        cgltf_int uvCoord = view.texcoord;
+        if (view.has_transform && view.transform.has_texcoord)
+            uvCoord = view.transform.texcoord;
+        return uvCoord > 0 ? static_cast<int>(uvCoord) : 0;
+    }
+
+    bool MaterialNeedsTangent(const cgltf_material& material)
+    {
+        // Currently tangent frames are only consumed by normal mapping.
+        // Extend here when adding clearcoat normal maps, anisotropy, etc.
+        return HasValidMaterialTexture(material.normal_texture);
+    }
+
+    void CollectMaterialUvRequirements(
+        const cgltf_material& material,
+        bool& outNeedUV0,
+        bool& outNeedUV1)
+    {
+        outNeedUV0 = false;
+        outNeedUV1 = false;
+
+        auto markTextureView = [&](const cgltf_texture_view& view)
+        {
+            if (!HasValidMaterialTexture(view))
+                return;
+            if (GetMaterialTextureViewTexCoord(view) == 1)
+                outNeedUV1 = true;
+            else
+                outNeedUV0 = true;
+        };
+
+        if (material.has_pbr_metallic_roughness)
+        {
+            markTextureView(material.pbr_metallic_roughness.base_color_texture);
+            markTextureView(material.pbr_metallic_roughness.metallic_roughness_texture);
+        }
+        markTextureView(material.normal_texture);
+        markTextureView(material.occlusion_texture);
+        markTextureView(material.emissive_texture);
+        if (material.has_specular)
+        {
+            markTextureView(material.specular.specular_texture);
+            markTextureView(material.specular.specular_color_texture);
+        }
+    }
+
+    MaterialAttributeRequirements QueryMaterialAttributeRequirements(const cgltf_material& material)
+    {
+        MaterialAttributeRequirements reqs;
+        reqs.NeedTangent = MaterialNeedsTangent(material);
+        CollectMaterialUvRequirements(material, reqs.NeedUV0, reqs.NeedUV1);
+        if (reqs.NeedTangent)
+            reqs.TangentTexCoord = GetMaterialTextureViewTexCoord(material.normal_texture);
+        return reqs;
+    }
+
+    void SanitizeNormals(XMFLOAT3* normals, size_t count)
+    {
+        for (size_t v = 0; v < count; ++v)
+        {
+            const float x = normals[v].x;
+            const float y = normals[v].y;
+            const float z = normals[v].z;
+            const float lenSq = x * x + y * y + z * z;
+            if (std::isfinite(lenSq) && lenSq > 1e-20f)
+            {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                normals[v].x = x * invLen;
+                normals[v].y = y * invLen;
+                normals[v].z = z * invLen;
+            }
+            else
+            {
+                normals[v] = XMFLOAT3(0.0f, 0.0f, 1.0f);
+            }
+        }
+    }
+
+    void SanitizeTangents(XMFLOAT4* tangents, size_t count)
+    {
+        for (size_t v = 0; v < count; ++v)
+        {
+            const float x = tangents[v].x;
+            const float y = tangents[v].y;
+            const float z = tangents[v].z;
+            const float w = tangents[v].w;
+            const float lenSq = x * x + y * y + z * z;
+            const float sign = (std::isfinite(w) && w < 0.0f) ? -1.0f : 1.0f;
+            if (std::isfinite(lenSq) && lenSq > 1e-20f)
+            {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                tangents[v] = XMFLOAT4(x * invLen, y * invLen, z * invLen, sign);
+            }
+            else
+            {
+                tangents[v] = XMFLOAT4(1.0f, 0.0f, 0.0f, sign);
+            }
+        }
+    }
+
+    void SanitizeTexcoords(XMFLOAT2* texcoords, size_t count)
+    {
+        for (size_t v = 0; v < count; ++v)
+        {
+            if (!std::isfinite(texcoords[v].x))
+                texcoords[v].x = 0.0f;
+            if (!std::isfinite(texcoords[v].y))
+                texcoords[v].y = 0.0f;
+        }
+    }
+}
+
 void OptimizeMesh(Renderer::Primitive& outPrim, 
     const cgltf_data* data,
     const cgltf_primitive& inPrim, 
@@ -270,75 +399,86 @@ void OptimizeMesh(Renderer::Primitive& outPrim,
         else
             ComputeNormals((const uint16_t*)indices, faceCount, position.get(), vertexCount, CNORM_DEFAULT, normal.get());
     }
+    SanitizeNormals(normal.get(), vertexCount);
 
-    if (HasUV0)
+    const MaterialAttributeRequirements attrReqs = QueryMaterialAttributeRequirements(material);
+    const bool keepUV1 = HasUV1 && attrReqs.NeedUV1;
+    const bool keepUV0 = HasUV0 && (attrReqs.NeedUV0 || (attrReqs.NeedUV1 && !HasUV1));
+
+    if (keepUV0)
     {
         texcoord0.reset(new XMFLOAT2[vertexCount]);
         ASSERT_SUCCEEDED(vbr.Read(texcoord0.get(), "TEXCOORD", 0, vertexCount));
+        SanitizeTexcoords(texcoord0.get(), vertexCount);
     }
 
-    if (HasUV1)
+    if (keepUV1)
     {
         texcoord1.reset(new XMFLOAT2[vertexCount]);
         ASSERT_SUCCEEDED(vbr.Read(texcoord1.get(), "TEXCOORD", 1, vertexCount));
+        SanitizeTexcoords(texcoord1.get(), vertexCount);
     }
 
-    if (HasTangents)
+    if (attrReqs.NeedTangent)
     {
-        tangent.reset(new XMFLOAT4[vertexCount]);
-        ASSERT_SUCCEEDED(vbr.Read(tangent.get(), "TANGENT", 0, vertexCount));
-    }
-    else
-    {
-        //ASSERT(maxIndex < vertexCount);
-        ASSERT(indexCount % 3 == 0);
-
-        HRESULT hr = S_OK;
-
-		bool useUV1ForTangent = false;
-		if (material.normal_texture.texture && material.normal_texture.texcoord == 1)
-		{
-			if (HasUV1)
-			{
-				useUV1ForTangent = true;
-			}
-			else if (HasUV0)
-			{
-				Utility::Printf("Warning: Normal map requests UV1 but mesh missing it. Fallback to UV0 for tangents.\n");
-				useUV1ForTangent = false;
-			}
-		}
-
-        if (HasUV0 && !useUV1ForTangent)
+        if (HasTangents)
         {
             tangent.reset(new XMFLOAT4[vertexCount]);
-            if (b32BitIndices)
-            {
-                hr = ComputeTangentFrame((uint32_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord0.get(),
-                    vertexCount, tangent.get());
-            }
-            else
-            {
-                hr = ComputeTangentFrame((uint16_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord0.get(),
-                    vertexCount, tangent.get());
-            }
+            ASSERT_SUCCEEDED(vbr.Read(tangent.get(), "TANGENT", 0, vertexCount));
         }
-        else if (HasUV1 && useUV1ForTangent)
+        else
         {
-            tangent.reset(new XMFLOAT4[vertexCount]);
-            if (b32BitIndices)
+            ASSERT(indexCount % 3 == 0);
+
+            HRESULT hr = S_OK;
+            bool useUV1ForTangent = false;
+            if (attrReqs.TangentTexCoord == 1)
             {
-                hr = ComputeTangentFrame((uint32_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord1.get(),
-                    vertexCount, tangent.get());
+                if (keepUV1)
+                {
+                    useUV1ForTangent = true;
+                }
+                else if (keepUV0)
+                {
+                    Utility::Printf("Warning: Normal map requests UV1 but mesh missing it. Fallback to UV0 for tangents.\n");
+                    useUV1ForTangent = false;
+                }
             }
-            else
+
+            if (keepUV0 && !useUV1ForTangent)
             {
-                hr = ComputeTangentFrame((uint16_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord1.get(),
-                    vertexCount, tangent.get());
+                tangent.reset(new XMFLOAT4[vertexCount]);
+                if (b32BitIndices)
+                {
+                    hr = ComputeTangentFrame((uint32_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord0.get(),
+                        vertexCount, tangent.get());
+                }
+                else
+                {
+                    hr = ComputeTangentFrame((uint16_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord0.get(),
+                        vertexCount, tangent.get());
+                }
             }
+            else if (keepUV1 && useUV1ForTangent)
+            {
+                tangent.reset(new XMFLOAT4[vertexCount]);
+                if (b32BitIndices)
+                {
+                    hr = ComputeTangentFrame((uint32_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord1.get(),
+                        vertexCount, tangent.get());
+                }
+                else
+                {
+                    hr = ComputeTangentFrame((uint16_t*)indices, indexCount / 3, position.get(), normal.get(), texcoord1.get(),
+                        vertexCount, tangent.get());
+                }
+            }
+
+            ASSERT_SUCCEEDED(hr, "Error generating a tangent frame");
         }
 
-        ASSERT_SUCCEEDED(hr, "Error generating a tangent frame");
+        if (tangent.get())
+            SanitizeTangents(tangent.get(), vertexCount);
     }
 
     if (HasSkin)
@@ -349,25 +489,26 @@ void OptimizeMesh(Renderer::Primitive& outPrim,
         ASSERT_SUCCEEDED(vbr.Read(weights.get(), "BLENDWEIGHT", 0, vertexCount));
     }
 
-    // Use VBWriter to generate a new, interleaved and compressed vertex buffer
+    // Build a full-precision transient offline vertex buffer consumed by MeshletBuilder.
+    // Final GPU/disk quantization is performed per meshlet inside MeshletBuilder::SerializeGroup.
     std::vector<D3D12_INPUT_ELEMENT_DESC> OutputElements;
 
     outPrim.psoFlags = PSOFlags::kHasPosition | PSOFlags::kHasNormal;
     OutputElements.push_back({"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
-    OutputElements.push_back({"NORMAL", 0, DXGI_FORMAT_R10G10B10A2_UNORM, 0, D3D12_APPEND_ALIGNED_ELEMENT});
+    OutputElements.push_back({"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
     if (tangent.get())
     {
-        OutputElements.push_back({"TANGENT", 0, DXGI_FORMAT_R10G10B10A2_UNORM, 0, D3D12_APPEND_ALIGNED_ELEMENT});
+        OutputElements.push_back({"TANGENT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
         outPrim.psoFlags |= PSOFlags::kHasTangent;
     }
     if (texcoord0.get())
     {
-        OutputElements.push_back({"TEXCOORD", 0, DXGI_FORMAT_R16G16_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
+        OutputElements.push_back({"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
         outPrim.psoFlags |= PSOFlags::kHasUV0;
     }
     if (texcoord1.get())
     {
-        OutputElements.push_back({"TEXCOORD", 1, DXGI_FORMAT_R16G16_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
+        OutputElements.push_back({"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT});
         outPrim.psoFlags |= PSOFlags::kHasUV1;
     }
     if (HasSkin)
@@ -395,9 +536,9 @@ void OptimizeMesh(Renderer::Primitive& outPrim,
     ASSERT_SUCCEEDED(vbw.AddStream(outPrim.VB->data(), vertexCount, 0, stride));
 
     vbw.Write( position.get(), "POSITION", 0, vertexCount );
-    vbw.Write( normal.get(), "NORMAL", 0, vertexCount, true );
+    vbw.Write( normal.get(), "NORMAL", 0, vertexCount );
     if (tangent.get())
-        vbw.Write( tangent.get(), "TANGENT", 0, vertexCount, true );
+        vbw.Write( tangent.get(), "TANGENT", 0, vertexCount );
     if (texcoord0.get())
         vbw.Write( texcoord0.get(), "TEXCOORD", 0, vertexCount );
     if (texcoord1.get())

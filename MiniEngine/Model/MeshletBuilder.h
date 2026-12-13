@@ -8,6 +8,7 @@
 #include <cmath>
 #include <unordered_map>
 #include "MeshletStructs.h"
+#include "AttributeCodec.h"
 #include "Compressed1Codec.h"
 #include "../Core/Math/Vector.h"
 
@@ -39,6 +40,10 @@ struct MeshletBuildSettings
 	// -126 lets meshopt_computePositionExponent pick maximum hardware precision that fits
 	// 24-bit signed anchors and 16-bit unsigned per-cluster offsets.
 	int32_t PositionMinExponent = -126;
+
+	// Minimum per-cluster exponent for 2D quantized UV compression (-16 => 1/65536 step,
+	// 0.25 texel at 16K resolution, covering |UV| <= 128 identically across neighboring clusters).
+	int32_t UvMinExponent = Renderer::kCompressedUvDefaultMinExponent;
 };
 
 struct GroupPackage

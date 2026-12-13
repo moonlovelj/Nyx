@@ -327,6 +327,8 @@ foreach ($shaderTree in $shaderTrees) {
 }
 
 $modelShaderHeaders = @(
+  "AttributeCodec.h",
+  "Compressed1Codec.h",
   "StructsIO.h",
   "MeshletStructs.h",
   "GeometryStreamingShared.h",
@@ -494,6 +496,8 @@ $requiredPackagePaths = @(
   "LaunchBistro.cmd",
   "README.txt",
   "MiniEngine\Model\Shaders\VBufferMesh.slang",
+  "MiniEngine\Model\AttributeCodec.h",
+  "MiniEngine\Model\Compressed1Codec.h",
   "MiniEngine\Model\StructsIO.h",
   "MiniEngine\Model\MeshletStructs.h",
   "MiniEngine\Model\GeometryStreamingShared.h",

@@ -193,7 +193,6 @@ void meshMain(
     uint positionByteOffset = groupDataLocation.ByteOffset + meshletHeader.PositionOffset;
     uint attributeByteOffset = groupDataLocation.ByteOffset + meshletHeader.AttributeOffset;
     uint indexByteOffset = groupDataLocation.ByteOffset + meshletHeader.TriangleOffset;
-    uint attributeStride = meshletHeader.GetAttributeStride();
     uint psoFlags = meshletHeader.GetPSOFlags();
     Compressed1Header positionHeader = LoadCompressed1Header(geometryBuffer, positionByteOffset);
     uint baseColorUvSet = 0u;
@@ -203,6 +202,8 @@ void meshMain(
         if (TryFindMaterialTextureBinding(material, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
             baseColorUvSet = baseColorBinding.UvSet;
     }
+    BaseColorUvBlock baseColorUvBlock = LoadBaseColorUvBlock(
+        geometryBuffer, attributeByteOffset, vertexCount, psoFlags, baseColorUvSet);
 
     if (groupThreadId == 0u)
         s_VisiblePrimitiveCount = 0u;
@@ -250,13 +251,10 @@ void meshMain(
         output.PageClipDistance1 = pageClipDistances.y;
         output.PageClipDistance2 = pageClipDistances.z;
         output.PageClipDistance3 = pageClipDistances.w;
-        output.BaseColorUv = LoadVertexBaseColorUv(
+        output.BaseColorUv = DecodeBaseColorUv(
             geometryBuffer,
-            attributeByteOffset,
-            attributeStride,
-            vertexId,
-            psoFlags,
-            baseColorUvSet);
+            baseColorUvBlock,
+            vertexId);
         output.PackedMaterialInfo = (meshletHeader.GetMaterialBufferIndex() & 0xffffu) |
             ((material.flags & 0xffu) << 16u);
         output.PhysicalPageIndex = physicalPageIndex;

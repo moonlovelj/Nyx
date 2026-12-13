@@ -197,6 +197,9 @@
     <ClInclude Include="Animation.h">
       <Filter>Source Files</Filter>
     </ClInclude>
+    <ClInclude Include="AttributeCodec.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
     <ClInclude Include="Compressed1Codec.h">
       <Filter>Source Files</Filter>
     </ClInclude>
@@ -269,9 +272,6 @@
     <None Include="Shaders\MarkVsmPages.slang">
       <Filter>Source Files\Shaders</Filter>
     </None>
-    <None Include="Shaders\DataCodec.h.slang">
-      <Filter>Source Files\Shaders</Filter>
-    </None>
     <None Include="Shaders\GBufferCommon.h.slang">
       <Filter>Source Files\Shaders</Filter>
     </None>
@@ -318,9 +318,6 @@
       <Filter>Source Files\Shaders</Filter>
     </None>
     <None Include="Shaders\VBufferMesh.slang">
-      <Filter>Source Files\Shaders</Filter>
-    </None>
-    <None Include="Shaders\Compressed1.h.slang">
       <Filter>Source Files\Shaders</Filter>
     </None>
     <None Include="Shaders\GeometryCommon.slang">

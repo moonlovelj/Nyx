@@ -1,5 +1,43 @@
-#pragma once
+#ifndef NYX_COMPRESSED1_CODEC_H
+#define NYX_COMPRESSED1_CODEC_H
 
+// Unified C++ / Slang D3D12_VERTEX_FORMAT_COMPRESSED1 position codec.
+// Follows the DirectX Raytracing Functional Spec Part 2 ("COMPRESSED1 Position Encoding"):
+//   - 12-byte 4-byte-aligned header (3 x uint32, little-endian):
+//       word 0: [7:0]  = biased exponent (exponent + 127, range [1, 232] => exponent in [-126, 105])
+//               [31:8] = signed 24-bit X anchor (two's complement, [-8388608, 8388607])
+//       word 1: [3:0]  = x_bits - 1 (x_bits in [1, 16])
+//               [7:4]  = y_bits - 1 (y_bits in [1, 16])
+//               [31:8] = signed 24-bit Y anchor
+//       word 2: [3:0]  = z_bits - 1 (z_bits in [1, 16])
+//               [7:4]  = 0 (reserved)
+//               [31:8] = signed 24-bit Z anchor
+//   - Tightly packed LSB-first vertex offset bitstream immediately following the header:
+//       For each vertex j in [0, vertexCount): unsigned dx (x_bits), dy (y_bits), dz (z_bits).
+//   - Decoded object-space position:
+//       pos[k] = float(anchor[k] + int32(offset[k])) * ldexpf(1.0f, exponent)
+
+// -----------------------------------------------------------------------------
+// Shared Wire-Format Constants (C++ & Slang)
+// -----------------------------------------------------------------------------
+
+#define COMPRESSED1_HEADER_BYTES        12u
+#define COMPRESSED1_TAIL_PAD_BYTES      8u
+#define COMPRESSED1_MIN_EXPONENT        (-126)
+#define COMPRESSED1_MAX_EXPONENT        105
+#define COMPRESSED1_EXPONENT_BIAS       127
+#define COMPRESSED1_ANCHOR_MIN          (-(1 << 23))
+#define COMPRESSED1_ANCHOR_MAX          ((1 << 23) - 1)
+#define COMPRESSED1_ANCHOR_SHIFT        8
+#define COMPRESSED1_MAX_OFFSET_BITS     16u
+#define COMPRESSED1_MAX_OFFSET          ((1u << COMPRESSED1_MAX_OFFSET_BITS) - 1u)
+#define COMPRESSED1_MAX_VERTICES        256u
+
+// -----------------------------------------------------------------------------
+// Local C++ / Slang Portability Macros (undefined at end of file)
+// -----------------------------------------------------------------------------
+
+#ifdef __cplusplus
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -9,33 +47,102 @@
 #include <limits>
 #include <vector>
 
-// D3D12_VERTEX_FORMAT_COMPRESSED1 position codec.
-// Follows the DirectX Raytracing Functional Spec Part 2 ("COMPRESSED1 Position Encoding"):
-//   - 12-byte 4-byte-aligned header (3 x uint32_t, little-endian):
-//       word 0: [7:0] = biased exponent (exponent + 127, range [1, 232] => exponent in [-126, 105])
-//               [31:8] = signed 24-bit X anchor (two's complement, [-8388608, 8388607])
-//       word 1: [3:0] = x_bits - 1 (x_bits in [1, 16])
-//               [7:4] = y_bits - 1 (y_bits in [1, 16])
-//               [31:8] = signed 24-bit Y anchor
-//       word 2: [3:0] = z_bits - 1 (z_bits in [1, 16])
-//               [7:4] = 0 (reserved)
-//               [31:8] = signed 24-bit Z anchor
-//   - Tightly packed LSB-first vertex offset bitstream immediately following the header:
-//       For each vertex j in [0, vertexCount): unsigned dx (x_bits), dy (y_bits), dz (z_bits).
-//   - Decoded object-space position:
-//       pos[k] = float(anchor[k] + int32_t(offset[k])) * ldexpf(1.0f, exponent)
+#define C1_INLINE               inline
+#define C1_UINT                 uint32_t
+#define C1_INT                  int32_t
+#define C1_OUT(T)               T&
+#define C1_ASINT(x)             static_cast<int32_t>(x)
+#define C1_ASFLOAT_BITS(u)      Compressed1UintBitsToFloat(u)
+
 namespace Renderer
 {
-    constexpr uint32_t kCompressed1HeaderBytes = 12u;
-    constexpr uint32_t kCompressed1TailPaddingBytes = 8u; // Guarantees safe Load3 on the last vertex
-    constexpr int32_t  kCompressed1MinExponent = -126;
-    constexpr int32_t  kCompressed1MaxExponent = 105;
-    constexpr int32_t  kCompressed1ExponentBias = 127;
-    constexpr int32_t  kCompressed1AnchorMin = -(1 << 23);
-    constexpr int32_t  kCompressed1AnchorMax = (1 << 23) - 1;
-    constexpr uint32_t kCompressed1MaxOffsetBits = 16u;
-    constexpr uint32_t kCompressed1MaxOffset = (1u << kCompressed1MaxOffsetBits) - 1u;
-    constexpr uint32_t kCompressed1MaxVertices = 256u;
+    inline float Compressed1UintBitsToFloat(uint32_t bits)
+    {
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(float));
+        return value;
+    }
+#else
+#define C1_INLINE
+#define C1_UINT                 uint
+#define C1_INT                  int
+#define C1_OUT(T)               out T
+#define C1_ASINT(x)             asint(x)
+#define C1_ASFLOAT_BITS(u)      asfloat(u)
+#endif
+
+// -----------------------------------------------------------------------------
+// Shared Core Decode & Bit-Unpacking Functions (Single Source of Truth)
+// -----------------------------------------------------------------------------
+
+C1_INLINE void DecodeCompressed1HeaderWords(
+    C1_UINT h0,
+    C1_UINT h1,
+    C1_UINT h2,
+    C1_OUT(C1_INT) outAnchorX,
+    C1_OUT(C1_INT) outAnchorY,
+    C1_OUT(C1_INT) outAnchorZ,
+    C1_OUT(C1_UINT) outBitsX,
+    C1_OUT(C1_UINT) outBitsY,
+    C1_OUT(C1_UINT) outBitsZ,
+    C1_OUT(C1_UINT) outStrideBits,
+    C1_OUT(float) outScale)
+{
+    // Biased exponent in [1, 232] forms exact normal IEEE-754 float32 power-of-two 2^exponent.
+    outScale      = C1_ASFLOAT_BITS((h0 & 0xFFu) << 23u);
+    // Arithmetic right shift sign-extends the 24-bit two's-complement anchors in bits [31:8].
+    outAnchorX    = C1_ASINT(h0) >> COMPRESSED1_ANCHOR_SHIFT;
+    outAnchorY    = C1_ASINT(h1) >> COMPRESSED1_ANCHOR_SHIFT;
+    outAnchorZ    = C1_ASINT(h2) >> COMPRESSED1_ANCHOR_SHIFT;
+    outBitsX      = (h1 & 0xFu) + 1u;
+    outBitsY      = ((h1 >> 4u) & 0xFu) + 1u;
+    outBitsZ      = (h2 & 0xFu) + 1u;
+    outStrideBits = outBitsX + outBitsY + outBitsZ;
+}
+
+C1_INLINE void UnpackCompressed1OffsetsFromWords(
+    C1_UINT w0,
+    C1_UINT w1,
+    C1_UINT w2,
+    C1_UINT bitShift,
+    C1_UINT bitsX,
+    C1_UINT bitsY,
+    C1_UINT bitsZ,
+    C1_OUT(C1_UINT) outDx,
+    C1_OUT(C1_UINT) outDy,
+    C1_OUT(C1_UINT) outDz)
+{
+    // Assemble 64 contiguous bits starting at bitOffset using pure 32-bit shifts.
+    C1_UINT lo = (bitShift == 0u) ? w0 : ((w0 >> bitShift) | (w1 << (32u - bitShift)));
+    C1_UINT hi = (bitShift == 0u) ? w1 : ((w1 >> bitShift) | (w2 << (32u - bitShift)));
+
+    // bitsX, bitsY <= 16 implies bitsX + bitsY <= 32, so dx and dy always lie wholly inside lo.
+    outDx = lo & ((1u << bitsX) - 1u);
+    outDy = (lo >> bitsX) & ((1u << bitsY) - 1u);
+
+    // dz starts at zs = bitsX + bitsY in [2, 32] and may straddle lo/hi (or lie wholly in hi when zs == 32).
+    C1_UINT zs    = bitsX + bitsY;
+    C1_UINT zMask = (1u << bitsZ) - 1u;
+    outDz = (zs == 32u)
+        ? (hi & zMask)
+        : (((lo >> zs) | (hi << (32u - zs))) & zMask);
+}
+
+#ifdef __cplusplus
+// -----------------------------------------------------------------------------
+// C++ Public Constants, Offline Encoders & Buffer-Backed Decoders
+// -----------------------------------------------------------------------------
+
+    constexpr uint32_t kCompressed1HeaderBytes = COMPRESSED1_HEADER_BYTES;
+    constexpr uint32_t kCompressed1TailPaddingBytes = COMPRESSED1_TAIL_PAD_BYTES;
+    constexpr int32_t  kCompressed1MinExponent = COMPRESSED1_MIN_EXPONENT;
+    constexpr int32_t  kCompressed1MaxExponent = COMPRESSED1_MAX_EXPONENT;
+    constexpr int32_t  kCompressed1ExponentBias = COMPRESSED1_EXPONENT_BIAS;
+    constexpr int32_t  kCompressed1AnchorMin = COMPRESSED1_ANCHOR_MIN;
+    constexpr int32_t  kCompressed1AnchorMax = COMPRESSED1_ANCHOR_MAX;
+    constexpr uint32_t kCompressed1MaxOffsetBits = COMPRESSED1_MAX_OFFSET_BITS;
+    constexpr uint32_t kCompressed1MaxOffset = COMPRESSED1_MAX_OFFSET;
+    constexpr uint32_t kCompressed1MaxVertices = COMPRESSED1_MAX_VERTICES;
 
     struct Compressed1HeaderCPU
     {
@@ -62,21 +169,12 @@ namespace Renderer
         std::memcpy(h, block, kCompressed1HeaderBytes);
 
         Compressed1HeaderCPU hdr;
-        const uint32_t biasedExp = h[0] & 0xFFu;
-        hdr.exponent = static_cast<int32_t>(biasedExp) - kCompressed1ExponentBias;
-        // Construct exact 2^exponent via IEEE-754 float32 bits (matches shader asfloat((h.x & 0xFFu) << 23u)).
-        const uint32_t scaleBits = biasedExp << 23u;
-        std::memcpy(&hdr.scale, &scaleBits, sizeof(float));
-
-        // Arithmetic right shift sign-extends the 24-bit two's-complement anchors in bits [31:8].
-        hdr.anchor[0] = static_cast<int32_t>(h[0]) >> 8;
-        hdr.anchor[1] = static_cast<int32_t>(h[1]) >> 8;
-        hdr.anchor[2] = static_cast<int32_t>(h[2]) >> 8;
-
-        hdr.bits[0] = (h[1] & 0xFu) + 1u;
-        hdr.bits[1] = ((h[1] >> 4u) & 0xFu) + 1u;
-        hdr.bits[2] = (h[2] & 0xFu) + 1u;
-        hdr.strideBits = hdr.bits[0] + hdr.bits[1] + hdr.bits[2];
+        DecodeCompressed1HeaderWords(
+            h[0], h[1], h[2],
+            hdr.anchor[0], hdr.anchor[1], hdr.anchor[2],
+            hdr.bits[0], hdr.bits[1], hdr.bits[2],
+            hdr.strideBits, hdr.scale);
+        hdr.exponent = static_cast<int32_t>(h[0] & 0xFFu) - kCompressed1ExponentBias;
         return hdr;
     }
 
@@ -166,9 +264,13 @@ namespace Renderer
         outBlock.reserve(expectedBytes);
 
         const uint32_t headerWords[3] = {
-            (static_cast<uint32_t>(anchor[0]) << 8u) | static_cast<uint32_t>(exponent + kCompressed1ExponentBias),
-            (static_cast<uint32_t>(anchor[1]) << 8u) | ((bits[1] - 1u) << 4u) | (bits[0] - 1u),
-            (static_cast<uint32_t>(anchor[2]) << 8u) | (bits[2] - 1u),
+            (static_cast<uint32_t>(anchor[0]) << COMPRESSED1_ANCHOR_SHIFT)
+                | static_cast<uint32_t>(exponent + kCompressed1ExponentBias),
+            (static_cast<uint32_t>(anchor[1]) << COMPRESSED1_ANCHOR_SHIFT)
+                | ((bits[1] - 1u) << 4u)
+                | (bits[0] - 1u),
+            (static_cast<uint32_t>(anchor[2]) << COMPRESSED1_ANCHOR_SHIFT)
+                | (bits[2] - 1u),
         };
 
         for (uint32_t word : headerWords)
@@ -248,7 +350,6 @@ namespace Renderer
     }
 
     // Decode a single vertex position from a D3D12_VERTEX_FORMAT_COMPRESSED1 block.
-    // Uses the exact same 32-bit bit-extraction arithmetic as GeometryCommon.slang.
     inline void DecodeCompressed1Position(
         const uint8_t* block,
         size_t blockByteSize,
@@ -264,24 +365,81 @@ namespace Renderer
         if (wordByte < blockByteSize)
             std::memcpy(w, block + wordByte, (std::min)(static_cast<size_t>(12u), blockByteSize - wordByte));
 
-        const uint32_t lo = (s == 0u) ? w[0] : ((w[0] >> s) | (w[1] << (32u - s)));
-        const uint32_t hi = (s == 0u) ? w[1] : ((w[1] >> s) | (w[2] << (32u - s)));
-
-        const uint32_t bx = hdr.bits[0];
-        const uint32_t by = hdr.bits[1];
-        const uint32_t bz = hdr.bits[2];
-
-        const uint32_t dx = lo & ((1u << bx) - 1u);
-        const uint32_t dy = (lo >> bx) & ((1u << by) - 1u);
-
-        const uint32_t zs = bx + by;
-        const uint32_t zMask = (1u << bz) - 1u;
-        const uint32_t dz = (zs == 32u)
-            ? (hi & zMask)
-            : (((lo >> zs) | (hi << (32u - zs))) & zMask);
+        uint32_t dx = 0u, dy = 0u, dz = 0u;
+        UnpackCompressed1OffsetsFromWords(
+            w[0], w[1], w[2], s,
+            hdr.bits[0], hdr.bits[1], hdr.bits[2],
+            dx, dy, dz);
 
         outPos[0] = static_cast<float>(hdr.anchor[0] + static_cast<int32_t>(dx)) * hdr.scale;
         outPos[1] = static_cast<float>(hdr.anchor[1] + static_cast<int32_t>(dy)) * hdr.scale;
         outPos[2] = static_cast<float>(hdr.anchor[2] + static_cast<int32_t>(dz)) * hdr.scale;
     }
+} // namespace Renderer
+#else
+// -----------------------------------------------------------------------------
+// Slang GPU ByteAddressBuffer Wrappers (delegating to shared core functions)
+// -----------------------------------------------------------------------------
+
+struct Compressed1Header
+{
+    int3  anchor;      // Signed 24-bit integer anchor per axis [-8388608, 8388607]
+    uint3 bits;        // Unsigned offset bit width per axis [1, 16]
+    uint  strideBits;  // bits.x + bits.y + bits.z in [3, 48]
+    float scale;       // Exact power-of-two scale (2^exponent)
+};
+
+// Load a 12-byte 4-byte-aligned D3D12_VERTEX_FORMAT_COMPRESSED1 cluster header.
+Compressed1Header LoadCompressed1Header(ByteAddressBuffer buf, uint posByteOffset)
+{
+    uint3 h = buf.Load3(posByteOffset);
+
+    Compressed1Header hdr;
+    int ax, ay, az;
+    uint bx, by, bz;
+    DecodeCompressed1HeaderWords(
+        h.x, h.y, h.z,
+        ax, ay, az,
+        bx, by, bz,
+        hdr.strideBits, hdr.scale);
+    hdr.anchor = int3(ax, ay, az);
+    hdr.bits   = uint3(bx, by, bz);
+    return hdr;
 }
+
+// Decode a single vertex position from a D3D12_VERTEX_FORMAT_COMPRESSED1 block.
+// Requires >= 8 bytes of tail padding after the last cluster's bitstream for safe Load3.
+float3 DecodeCompressed1Position(
+    ByteAddressBuffer buf,
+    uint posByteOffset,
+    Compressed1Header hdr,
+    uint localVertexID)
+{
+    uint bitOffset = localVertexID * hdr.strideBits;
+    uint wordByte  = posByteOffset + COMPRESSED1_HEADER_BYTES + ((bitOffset >> 5u) << 2u);
+    uint s         = bitOffset & 31u;
+
+    // Worst case (s = 31, strideBits = 48) spans 79 bits across 3 uint32 words.
+    uint3 w = buf.Load3(wordByte);
+
+    uint dx, dy, dz;
+    UnpackCompressed1OffsetsFromWords(
+        w.x, w.y, w.z, s,
+        hdr.bits.x, hdr.bits.y, hdr.bits.z,
+        dx, dy, dz);
+
+    // anchor + offset is strictly within [-2^23, 2^23 + 2^16 - 2] < 2^24 (exact in float32).
+    // Multiplying by exact 2^exponent adjusts only the exponent, matching hardware CLAS bit-for-bit.
+    return float3(hdr.anchor + int3(dx, dy, dz)) * hdr.scale;
+}
+#endif
+
+// Clean up local portability macros.
+#undef C1_INLINE
+#undef C1_UINT
+#undef C1_INT
+#undef C1_OUT
+#undef C1_ASINT
+#undef C1_ASFLOAT_BITS
+
+#endif // NYX_COMPRESSED1_CODEC_H

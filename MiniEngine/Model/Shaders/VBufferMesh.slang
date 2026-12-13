@@ -12,7 +12,6 @@
 //#endif
 
 #include "CommonResources.slang"
-#include "DataCodec.h.slang"
 #include "GeometryCommon.slang"
 #include "WaveUtil.h.slang"
 #include "CullCommon.slang"
@@ -59,21 +58,15 @@ MeshVertexOutput BuildVertexOutput(
     ByteAddressBuffer geometryChunksBuffer,
     MeshletHeader meshletHeader,
     MaterialConstant mat,
-    uint baseColorUvSet,
+    BaseColorUvBlock baseColorUvBlock,
     float4 clipPos,
-    uint attributeByteOffset,
-    uint attributeStride,
     uint localVertexID,
     uint commandIndex)
 {
-    uint psoFlags = meshletHeader.GetPSOFlags();
-    float2 uv0 = LoadVertexBaseColorUv(
+    float2 uv0 = DecodeBaseColorUv(
         geometryChunksBuffer,
-        attributeByteOffset,
-        attributeStride,
-        localVertexID,
-        psoFlags,
-        baseColorUvSet);
+        baseColorUvBlock,
+        localVertexID);
 
     uint packedMaterialInfo = (meshletHeader.GetMaterialBufferIndex() & 0xFFFF)
         | ((mat.flags & 0xFF) << 16);
@@ -122,8 +115,9 @@ void meshMain(
         groupByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader));
 
     MaterialConstant mat = LoadMaterialConstant(meshletHeader.GetMaterialBufferIndex());
+    uint psoFlags = meshletHeader.GetPSOFlags();
     uint baseColorUvSet = 0u;
-    if ((meshletHeader.GetPSOFlags() & PSO_ALPHA_TEST) != 0u)
+    if ((psoFlags & PSO_ALPHA_TEST) != 0u)
     {
         MaterialTextureBinding baseColorBinding;
         if (TryFindMaterialTextureBinding(mat, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
@@ -136,13 +130,14 @@ void meshMain(
     uint positionByteOffset = groupByteOffset + meshletHeader.PositionOffset;
     uint attributeByteOffset = groupByteOffset + meshletHeader.AttributeOffset;
     uint indexByteOffset = groupByteOffset + meshletHeader.TriangleOffset;
-    uint attributeStride = meshletHeader.GetAttributeStride();
     Compressed1Header positionHeader = LoadCompressed1Header(geometryChunksBuffer, positionByteOffset);
+    BaseColorUvBlock baseColorUvBlock = LoadBaseColorUvBlock(
+        geometryChunksBuffer, attributeByteOffset, vertexCount, psoFlags, baseColorUvSet);
 
     float3x3 worldRotationScale = (float3x3)meshInstance.WorldMatrix;
     float detWorld = determinant(worldRotationScale);
     bool isWorldFlipped = detWorld < 0.0;
-    bool twoSided = (meshletHeader.GetPSOFlags() & PSO_TWO_SIDED) > 0;
+    bool twoSided = (psoFlags & PSO_TWO_SIDED) > 0;
 
     if (gtid == 0)
     {
@@ -230,10 +225,8 @@ void meshMain(
                 geometryChunksBuffer,
                 meshletHeader,
                 mat,
-                baseColorUvSet,
+                baseColorUvBlock,
                 s_ClipPositions[vertexID],
-                attributeByteOffset,
-                attributeStride,
                 vertexID,
                 commandIndex);
             verts[vertexID] = vertexOutput;

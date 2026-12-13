@@ -398,16 +398,18 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
             uint positionByteOffset = groupByteOffset + meshletHeader.PositionOffset;
             uint attributeByteOffset = groupByteOffset + meshletHeader.AttributeOffset;
             uint indexByteOffset = groupByteOffset + meshletHeader.TriangleOffset;
-            uint attributeStride = meshletHeader.GetAttributeStride();
+            uint vertexCount = meshletHeader.GetVertexCount();
             Compressed1Header positionHeader = LoadCompressed1Header(geometryChunksBuffer, positionByteOffset);
+            MeshletAttributeLayout attrLayout = LoadMeshletAttributeLayout(
+                geometryChunksBuffer, attributeByteOffset, vertexCount, psoFlags);
             uint3 triIndices = LoadAndUnpackTriangle(geometryChunksBuffer, indexByteOffset, primitiveIndex);
             VertexAttributes vertexAttrs[3];
             vertexAttrs[0] = LoadVertexAttributes(
-                geometryChunksBuffer, positionByteOffset, positionHeader, attributeByteOffset, attributeStride, triIndices.x, psoFlags);
+                geometryChunksBuffer, positionByteOffset, positionHeader, attrLayout, triIndices.x, psoFlags);
             vertexAttrs[1] = LoadVertexAttributes(
-                geometryChunksBuffer, positionByteOffset, positionHeader, attributeByteOffset, attributeStride, triIndices.y, psoFlags);
+                geometryChunksBuffer, positionByteOffset, positionHeader, attrLayout, triIndices.y, psoFlags);
             vertexAttrs[2] = LoadVertexAttributes(
-                geometryChunksBuffer, positionByteOffset, positionHeader, attributeByteOffset, attributeStride, triIndices.z, psoFlags);
+                geometryChunksBuffer, positionByteOffset, positionHeader, attrLayout, triIndices.z, psoFlags);
 
             float4x4 WorldMatrix = meshInstance.WorldMatrix;
             float4x3 WorldIT = meshInstance.WorldIT;

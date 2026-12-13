@@ -128,7 +128,7 @@ namespace Renderer
 		uint16_t MeshBufferIndex;				// Index into global Mesh CBV table
 		uint16_t MaterialBufferIndex;			// Index into global Material CBV table
 		uint16_t PSOFlags;           
-		uint16_t AttributeStride;				// Per-vertex non-position attribute size in bytes
+		uint16_t Reserved;						// Reserved (must be 0)
 
 		uint32_t RefineGroupIndex;				// Refinement group index (0xFFFFFFFF means none)
 
@@ -137,7 +137,7 @@ namespace Renderer
 
 		// Relative offsets: byte offsets from start of Group data block (all 4-byte aligned)
 		uint32_t PositionOffset;				// D3D12_VERTEX_FORMAT_COMPRESSED1 position block
-		uint32_t AttributeOffset;				// Per-vertex attribute array (normal, tangent, UVs, ...)
+		uint32_t AttributeOffset;				// Compressed attribute blocks: [UV0?] [UV1?] [Normal(+Tangent)]
 		uint32_t TriangleOffset;				// Triangle index array (uint8_t x 3)
 	};
 
@@ -148,12 +148,12 @@ namespace Renderer
 	{
 		uint PackedCounts;						// VertexCountMinusOne(8) + TriangleCountMinusOne(8) + LODLevel(8) + GroupChildIndex(8)
 		uint PackedIndices;						// MeshBufferIndex(16) + MaterialBufferIndex(16)
-		uint PackedFlags;						// PSOFlags(16) + AttributeStride(16)
+		uint PackedFlags;						// PSOFlags(16) + Reserved(16)
 		uint RefineGroupIndex;					// Refinement group index (0xFFFFFFFF means none)
 		float3   BBoxMin;
 		float3   BBoxMax;
 		uint PositionOffset;					// D3D12_VERTEX_FORMAT_COMPRESSED1 position block offset
-		uint AttributeOffset;					// Per-vertex attribute array offset
+		uint AttributeOffset;					// Compressed attribute blocks: [UV0?] [UV1?] [Normal(+Tangent)]
 		uint TriangleOffset;				    // Triangle index array (uint8_t x 3) offset
 
 		uint GetVertexCount()
@@ -188,11 +188,6 @@ namespace Renderer
 		uint GetPSOFlags()
 		{
 			return PackedFlags & 0xFFFF;
-		}
-
-		uint GetAttributeStride()
-		{
-			return (PackedFlags >> 16) & 0xFFFF;
 		}
 
 		uint GetRefineGroupIndex()

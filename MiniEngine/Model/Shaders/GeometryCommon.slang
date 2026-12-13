@@ -1,8 +1,8 @@
 #ifndef __GEOMETRY_COMMON_SLANG__
 #define __GEOMETRY_COMMON_SLANG__
 
-#include "DataCodec.h.slang"
-#include "Compressed1.h.slang"
+#include "../AttributeCodec.h"
+#include "../Compressed1Codec.h"
 
 // Return the triangle's meshlet-local indices
 uint3 LoadAndUnpackTriangle(ByteAddressBuffer geometryChunksBuffer, uint indexByteOffset, uint localTriID)
@@ -33,27 +33,97 @@ uint3 LoadAndUnpackTriangle(ByteAddressBuffer geometryChunksBuffer, uint indexBy
     return uint3(i0, i1, i2);
 }
 
-float2 LoadVertexBaseColorUv(
+struct BaseColorUvBlock
+{
+    uint byteOffset;
+    CompressedUvHeader header;
+    bool valid;
+};
+
+BaseColorUvBlock LoadBaseColorUvBlock(
     ByteAddressBuffer geometryChunksBuffer,
     uint attributeByteOffset,
-    uint attributeStride,
-    uint localVertexID,
+    uint vertexCount,
     uint psoFlags,
     uint baseColorUvSet)
 {
+    BaseColorUvBlock block;
+    block.byteOffset = 0u;
+    block.header = MakeEmptyCompressedUvHeader();
+    block.valid = false;
+
     if ((psoFlags & PSO_ALPHA_TEST) == 0u)
+        return block;
+
+    bool hasUv0 = (psoFlags & PSO_HAS_UV0) != 0u;
+    bool hasUv1 = (psoFlags & PSO_HAS_UV1) != 0u;
+    bool useUv1 = (baseColorUvSet == 1u) && hasUv1;
+
+    if (!useUv1 && !hasUv0)
+        return block;
+
+    uint uvOffset = attributeByteOffset;
+    if (useUv1 && hasUv0)
+    {
+        CompressedUvHeader uv0Hdr = LoadCompressedUvHeader(geometryChunksBuffer, uvOffset);
+        uvOffset += GetCompressedUvBlockAlignedBytes(vertexCount, uv0Hdr.strideBits);
+    }
+
+    block.byteOffset = uvOffset;
+    block.header = LoadCompressedUvHeader(geometryChunksBuffer, uvOffset);
+    block.valid = true;
+    return block;
+}
+
+float2 DecodeBaseColorUv(
+    ByteAddressBuffer geometryChunksBuffer,
+    BaseColorUvBlock block,
+    uint localVertexID)
+{
+    if (!block.valid)
         return float2(0.0f, 0.0f);
+    return DecodeCompressedUv(geometryChunksBuffer, block.byteOffset, block.header, localVertexID);
+}
 
-    uint uvLoadOffset = attributeByteOffset + attributeStride * localVertexID + 4u; // Skip normal
-    if ((psoFlags & PSO_HAS_TANGENT) != 0u)
-        uvLoadOffset += 4u; // Skip tangent
+struct MeshletAttributeLayout
+{
+    uint uv0ByteOffset;
+    uint uv1ByteOffset;
+    uint normalByteOffset;
+    CompressedUvHeader uv0Header;
+    CompressedUvHeader uv1Header;
+};
 
-    bool useUv1 = (baseColorUvSet == 1u) && ((psoFlags & PSO_HAS_UV1) != 0u);
-    if (useUv1 && ((psoFlags & PSO_HAS_UV0) != 0u))
-        uvLoadOffset += 4u;
+MeshletAttributeLayout LoadMeshletAttributeLayout(
+    ByteAddressBuffer geometryChunksBuffer,
+    uint attributeByteOffset,
+    uint vertexCount,
+    uint psoFlags)
+{
+    MeshletAttributeLayout layout;
+    layout.uv0ByteOffset = 0u;
+    layout.uv1ByteOffset = 0u;
+    layout.normalByteOffset = 0u;
+    layout.uv0Header = MakeEmptyCompressedUvHeader();
+    layout.uv1Header = MakeEmptyCompressedUvHeader();
 
-    bool hasUv = useUv1 || ((psoFlags & PSO_HAS_UV0) != 0u);
-    return hasUv ? DecodeR16G16FLOATToFloat2(geometryChunksBuffer.Load(uvLoadOffset)) : float2(0.0f, 0.0f);
+    uint cursor = attributeByteOffset;
+    if ((psoFlags & PSO_HAS_UV0) != 0u)
+    {
+        layout.uv0ByteOffset = cursor;
+        layout.uv0Header = LoadCompressedUvHeader(geometryChunksBuffer, cursor);
+        cursor += GetCompressedUvBlockAlignedBytes(vertexCount, layout.uv0Header.strideBits);
+    }
+
+    if ((psoFlags & PSO_HAS_UV1) != 0u)
+    {
+        layout.uv1ByteOffset = cursor;
+        layout.uv1Header = LoadCompressedUvHeader(geometryChunksBuffer, cursor);
+        cursor += GetCompressedUvBlockAlignedBytes(vertexCount, layout.uv1Header.strideBits);
+    }
+
+    layout.normalByteOffset = cursor;
+    return layout;
 }
 
 struct VertexAttributes
@@ -69,8 +139,7 @@ VertexAttributes LoadVertexAttributes(
     ByteAddressBuffer geometryChunksBuffer,
     uint positionByteOffset,
     Compressed1Header positionHeader,
-    uint attributeByteOffset,
-    uint attributeStride,
+    MeshletAttributeLayout attrLayout,
     uint localVertexID,
     uint psoFlags)
 {
@@ -78,39 +147,32 @@ VertexAttributes LoadVertexAttributes(
     attrs.position = DecodeCompressed1Position(
         geometryChunksBuffer, positionByteOffset, positionHeader, localVertexID);
 
-    uint attrOffset = attributeByteOffset + attributeStride * localVertexID;
-
-    uint PackedNormal = geometryChunksBuffer.Load(attrOffset);
-    attrs.normal = DecodeR10G10B10A2UNORMToFloat4(PackedNormal).xyz * 2 - 1;
-    attrOffset += 4;
-
-    if ((psoFlags & PSO_HAS_TANGENT) != 0)
+    if ((psoFlags & PSO_HAS_TANGENT) != 0u)
     {
-        uint PackedTangent = geometryChunksBuffer.Load(attrOffset);
-        attrs.tangent = DecodeR10G10B10A2UNORMToFloat4(PackedTangent) * 2 - 1;
-        attrOffset += 4;
+        uint packedNormalTangent = geometryChunksBuffer.Load(attrLayout.normalByteOffset + localVertexID * 4u);
+        DecodeNormalTangent32(packedNormalTangent, attrs.normal, attrs.tangent);
     }
     else
     {
-        attrs.tangent = float4(0, 0, 1, 1);
+        attrs.normal = DecodeOct21NormalFromStream(
+            geometryChunksBuffer, attrLayout.normalByteOffset, localVertexID);
+        attrs.tangent = float4(0.0f, 0.0f, 1.0f, 1.0f);
     }
 
-    if ((psoFlags & PSO_HAS_UV0) != 0)
+    if ((psoFlags & PSO_HAS_UV0) != 0u)
     {
-        uint PackedUV = geometryChunksBuffer.Load(attrOffset);
-        attrOffset += 4;
-        attrs.uv0 = DecodeR16G16FLOATToFloat2(PackedUV);
+        attrs.uv0 = DecodeCompressedUv(
+            geometryChunksBuffer, attrLayout.uv0ByteOffset, attrLayout.uv0Header, localVertexID);
     }
     else
     {
         attrs.uv0 = float2(0.0f, 0.0f);
     }
 
-    if ((psoFlags & PSO_HAS_UV1) != 0)
+    if ((psoFlags & PSO_HAS_UV1) != 0u)
     {
-        uint PackedUV1 = geometryChunksBuffer.Load(attrOffset);
-        attrOffset += 4;
-        attrs.uv1 = DecodeR16G16FLOATToFloat2(PackedUV1);
+        attrs.uv1 = DecodeCompressedUv(
+            geometryChunksBuffer, attrLayout.uv1ByteOffset, attrLayout.uv1Header, localVertexID);
     }
     else
     {

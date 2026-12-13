@@ -8,6 +8,7 @@
 #include <execution> 
 #include "../Core/Utility.h"
 #include "Model.h"
+#include "AttributeCodec.h"
 #include "Compressed1Codec.h"
 #include "meshoptimizer.h"
 
@@ -16,43 +17,56 @@ using namespace Renderer;
 static constexpr float kInfinity = std::numeric_limits<float>::infinity();
 static constexpr float kValidateEpsilon = 1e-4f;
 
-// Decode DXGI_FORMAT_R10G10B10A2_UNORM to float3 normals ([-1,1])
-inline Math::Vector3 DecodeNormal_R10G10B10A2(uint32_t packed)
+struct OfflineVertexLayout
 {
-	constexpr float inv10 = 1.0f / 1023.0f;
-	const uint32_t r = (packed) & 0x3FFu;
-	const uint32_t g = (packed >> 10) & 0x3FFu;
-	const uint32_t b = (packed >> 20) & 0x3FFu;
+	uint32_t NormalOffset = 12u;
+	uint32_t TangentOffset = 0u;
+	uint32_t Uv0Offset = 0u;
+	uint32_t Uv1Offset = 0u;
+	uint32_t ExpectedMinStride = 24u;
+	bool HasTangent = false;
+	bool HasUv0 = false;
+	bool HasUv1 = false;
+};
 
-	float x = float(r) * inv10;
-	float y = float(g) * inv10;
-	float z = float(b) * inv10;
+static OfflineVertexLayout GetOfflineVertexLayout(uint16_t psoFlags)
+{
+	OfflineVertexLayout layout;
+	uint32_t offset = 12u; // float3 POSITION
+	layout.NormalOffset = offset;
+	offset += 12u; // float3 NORMAL (always present)
 
-	x = x * 2.0f - 1.0f;
-	y = y * 2.0f - 1.0f;
-	z = z * 2.0f - 1.0f;
-
-	const float len2 = x * x + y * y + z * z;
-	if (len2 > 0.0f)
+	if ((psoFlags & PSOFlags::kHasTangent) != 0u)
 	{
-		const float invLen = 1.0f / std::sqrt(len2);
-		x *= invLen; y *= invLen; z *= invLen;
+		layout.HasTangent = true;
+		layout.TangentOffset = offset;
+		offset += 16u; // float4 TANGENT
 	}
-	return Math::Vector3(x, y, z);
+	if ((psoFlags & PSOFlags::kHasUV0) != 0u)
+	{
+		layout.HasUv0 = true;
+		layout.Uv0Offset = offset;
+		offset += 8u; // float2 TEXCOORD0
+	}
+	if ((psoFlags & PSOFlags::kHasUV1) != 0u)
+	{
+		layout.HasUv1 = true;
+		layout.Uv1Offset = offset;
+		offset += 8u; // float2 TEXCOORD1
+	}
+
+	layout.ExpectedMinStride = offset;
+	return layout;
 }
 
-inline Math::Vector4 DecodeR10G10B10A2UNORMToFloat4(uint32_t packed)
+static bool FloatTupleDiffers(const float* a, const float* b, int count, float eps)
 {
-	const uint32_t r = (packed >> 0) & 0x3FF; // 10 bits
-	const uint32_t g = (packed >> 10) & 0x3FF;
-	const uint32_t b = (packed >> 20) & 0x3FF;
-	const uint32_t a = (packed >> 30) & 0x3;
-	return Math::Vector4(r / 1023.f, g / 1023.f, b / 1023.f, a / 3.f) * 2.f - Math::Vector4(1.0);
-}
-
-inline std::tuple<float, float> DecodeR16G16FLOATToFloat2(uint32_t packed)
-{
-	return { F16ToF32(packed & 0xFFFF), F16ToF32(packed >> 16) };
+	for (int i = 0; i < count; ++i)
+	{
+		if (std::fabs(a[i] - b[i]) > eps)
+			return true;
+	}
+	return false;
 }
 
 struct LocalIndexCache {
@@ -84,34 +98,42 @@ struct LocalIndexCache {
 
 static bool VertexAttributesDiffer(const MeshletBuildArgs& buildArgs, uint32_t a, uint32_t b)
 {
+	const OfflineVertexLayout layout = GetOfflineVertexLayout(buildArgs.psoFlags);
 	const unsigned char* va = buildArgs.VBData + size_t(a) * buildArgs.vertexStride;
 	const unsigned char* vb = buildArgs.VBData + size_t(b) * buildArgs.vertexStride;
 
-	size_t offset = 12; // position
-
-	// Normal (R10G10B10A2)
-	const uint32_t* na = reinterpret_cast<const uint32_t*>(va + offset);
-	const uint32_t* nb = reinterpret_cast<const uint32_t*>(vb + offset);
-	if (*na != *nb)
+	// Normal (float3)
+	if (FloatTupleDiffers(
+		reinterpret_cast<const float*>(va + layout.NormalOffset),
+		reinterpret_cast<const float*>(vb + layout.NormalOffset),
+		3, 1e-5f))
 		return true;
-	offset += 4;
 
-	if (buildArgs.psoFlags & PSOFlags::kHasTangent)
+	if (layout.HasTangent)
 	{
-		const uint32_t* ta = reinterpret_cast<const uint32_t*>(va + offset);
-		const uint32_t* tb = reinterpret_cast<const uint32_t*>(vb + offset);
-		if (*ta != *tb)
+		if (FloatTupleDiffers(
+			reinterpret_cast<const float*>(va + layout.TangentOffset),
+			reinterpret_cast<const float*>(vb + layout.TangentOffset),
+			4, 1e-5f))
 			return true;
-		offset += 4;
 	}
 
-	if (buildArgs.psoFlags & PSOFlags::kHasUV0)
+	if (layout.HasUv0)
 	{
-		const uint32_t* uva = reinterpret_cast<const uint32_t*>(va + offset);
-		const uint32_t* uvb = reinterpret_cast<const uint32_t*>(vb + offset);
-		if (*uva != *uvb)
+		if (FloatTupleDiffers(
+			reinterpret_cast<const float*>(va + layout.Uv0Offset),
+			reinterpret_cast<const float*>(vb + layout.Uv0Offset),
+			2, 1e-6f))
 			return true;
-		offset += 4;
+	}
+
+	if (layout.HasUv1)
+	{
+		if (FloatTupleDiffers(
+			reinterpret_cast<const float*>(va + layout.Uv1Offset),
+			reinterpret_cast<const float*>(vb + layout.Uv1Offset),
+			2, 1e-6f))
+			return true;
 	}
 
 	return false;
@@ -719,9 +741,13 @@ bool MeshletBuilder::SimplifyGroup(
 	size_t localVertexCount = usedGlobalIndices.size();
 	localPositions.resize(localVertexCount * 3);
 
+	const OfflineVertexLayout layout = GetOfflineVertexLayout(buildArgs.psoFlags);
+	ASSERT(buildArgs.vertexStride >= layout.ExpectedMinStride, "Vertex stride smaller than offline vertex layout");
+
 	uint32_t attributeValueCount = 3; // Normal
-	if (buildArgs.psoFlags & PSOFlags::kHasTangent) attributeValueCount += 4;
-	if (buildArgs.psoFlags & PSOFlags::kHasUV0) attributeValueCount += 2;
+	if (layout.HasTangent) attributeValueCount += 4;
+	if (layout.HasUv0) attributeValueCount += 2;
+	if (layout.HasUv1) attributeValueCount += 2;
 
 	localAttrs.resize(localVertexCount * attributeValueCount);
 
@@ -731,50 +757,58 @@ bool MeshletBuilder::SimplifyGroup(
 		const unsigned char* vPtr = buildArgs.VBData + ((size_t)globalIdx) * buildArgs.vertexStride;
 
 		// Position
-		memcpy(&localPositions[i * 3], vPtr, 12);
+		std::memcpy(&localPositions[i * 3], vPtr, 12);
 
-		// Attributes
+		// Attributes (full-precision floats)
 		size_t attrBase = i * attributeValueCount;
 		size_t attrOffset = 0;
-		uint32_t vertexByteOffset = 12;
 
-		const uint32_t* nPacked = reinterpret_cast<const uint32_t*>(vPtr + vertexByteOffset);
-		Math::Vector3 norm = DecodeNormal_R10G10B10A2(*nPacked);
-		localAttrs[attrBase + attrOffset++] = norm.GetX();
-		localAttrs[attrBase + attrOffset++] = norm.GetY();
-		localAttrs[attrBase + attrOffset++] = norm.GetZ();
-		vertexByteOffset += 4;
-
-		if (buildArgs.psoFlags & PSOFlags::kHasTangent)
+		float norm[3];
+		std::memcpy(norm, vPtr + layout.NormalOffset, 12);
+		const float normLenSq = norm[0] * norm[0] + norm[1] * norm[1] + norm[2] * norm[2];
+		if (normLenSq > 1e-20f)
 		{
-			const uint32_t* tPacked = reinterpret_cast<const uint32_t*>(vPtr + vertexByteOffset);
-			Math::Vector4 tangent = DecodeR10G10B10A2UNORMToFloat4(*tPacked);
-			localAttrs[attrBase + attrOffset++] = tangent.GetX();
-			localAttrs[attrBase + attrOffset++] = tangent.GetY();
-			localAttrs[attrBase + attrOffset++] = tangent.GetZ();
-			localAttrs[attrBase + attrOffset++] = tangent.GetW();
-			vertexByteOffset += 4;
+			const float invLen = 1.0f / std::sqrt(normLenSq);
+			norm[0] *= invLen;
+			norm[1] *= invLen;
+			norm[2] *= invLen;
 		}
-		if (buildArgs.psoFlags & PSOFlags::kHasUV0)
+		localAttrs[attrBase + attrOffset++] = norm[0];
+		localAttrs[attrBase + attrOffset++] = norm[1];
+		localAttrs[attrBase + attrOffset++] = norm[2];
+
+		if (layout.HasTangent)
 		{
-			const uint32_t* uv0Ptr = reinterpret_cast<const uint32_t*>(vPtr + vertexByteOffset);
-			auto [unpackedU, unpackedV] = DecodeR16G16FLOATToFloat2(*uv0Ptr);
-			localAttrs[attrBase + attrOffset++] = unpackedU;
-			localAttrs[attrBase + attrOffset++] = unpackedV;
-			vertexByteOffset += 4;
+			std::memcpy(&localAttrs[attrBase + attrOffset], vPtr + layout.TangentOffset, 16);
+			attrOffset += 4;
+		}
+		if (layout.HasUv0)
+		{
+			std::memcpy(&localAttrs[attrBase + attrOffset], vPtr + layout.Uv0Offset, 8);
+			attrOffset += 2;
+		}
+		if (layout.HasUv1)
+		{
+			std::memcpy(&localAttrs[attrBase + attrOffset], vPtr + layout.Uv1Offset, 8);
+			attrOffset += 2;
 		}
 	}
 
     std::vector<float> attributeWeights(attributeValueCount, 0.5f);
     size_t attributeOffset = 3;
-    if (buildArgs.psoFlags & PSOFlags::kHasTangent)
+    if (layout.HasTangent)
     {
          attributeWeights[attributeOffset++] = 0.1f;
          attributeWeights[attributeOffset++] = 0.1f;
          attributeWeights[attributeOffset++] = 0.1f;
          attributeWeights[attributeOffset++] = 0.5f;
     }
-    if (buildArgs.psoFlags & PSOFlags::kHasUV0)
+    if (layout.HasUv0)
+    {
+        attributeWeights[attributeOffset++] = 0.1f;
+        attributeWeights[attributeOffset++] = 0.1f;
+    }
+    if (layout.HasUv1)
     {
         attributeWeights[attributeOffset++] = 0.1f;
         attributeWeights[attributeOffset++] = 0.1f;
@@ -959,7 +993,8 @@ int32_t MeshletBuilder::ComputeSharedPositionExponent(
 
 // Group blob layout (all sub-buffers 4-byte aligned):
 // [GroupHeader] -- [MeshletHeaders] -- [Triangle Indices (uint8 x 3)]
-// -- [COMPRESSED1 Position Blocks + 8B tail padding] -- [Vertex Attributes]
+// -- [COMPRESSED1 Position Blocks + 8B tail padding]
+// -- [Compressed Attribute Blocks ([UV0?] [UV1?] [Normal(+Tangent)]) + 4B tail padding]
 GroupPackage MeshletBuilder::SerializeGroup(
 	const MeshletBuildArgs& buildArgs,
 	const Group& group,
@@ -971,17 +1006,55 @@ GroupPackage MeshletBuilder::SerializeGroup(
 	if (meshlets.empty())
 		return package;
 
-	ASSERT(buildArgs.vertexStride >= 12u, "Vertex stride must include float3 position");
-	const uint16_t attributeStride = static_cast<uint16_t>(buildArgs.vertexStride - 12u);
+	const OfflineVertexLayout layout = GetOfflineVertexLayout(buildArgs.psoFlags);
+	ASSERT((buildArgs.psoFlags & PSOFlags::kHasNormal) != 0u, "Meshlet must include normals");
+	ASSERT(buildArgs.vertexStride >= layout.ExpectedMinStride, "Vertex stride smaller than offline vertex layout");
+
 	const uint32_t count = static_cast<uint32_t>(group.MeshletIDs.size());
 
 	std::vector<std::vector<uint8_t>> encodedPositions(count);
 	std::vector<Compressed1HeaderCPU> encodedHeaders(count);
 	std::vector<std::array<uint32_t, 3>> encodedMaxOffsets(count);
+	std::vector<std::vector<uint8_t>> encodedUv0(count);
+	std::vector<std::vector<uint8_t>> encodedUv1(count);
+	std::vector<std::vector<uint8_t>> encodedNormals(count);
 
 	uint32_t indicesTotalBytes = 0;
 	uint32_t positionsTotalBytes = 0;
 	uint32_t attributesTotalBytes = 0;
+
+	const double kMaxSafeUvCoord = static_cast<double>(kCompressedUvAnchorMax) * std::ldexp(1.0, kCompressedUvMaxExponent);
+
+	auto encodeUvChannel = [&](uint32_t uvOffset, const Meshlet& m, std::vector<uint8_t>& outBlock)
+	{
+		const uint32_t vCount = static_cast<uint32_t>(m.Vertices.size());
+		float sanitizedUvs[kCompressedUvMaxVertices][2];
+		const float* uvPtrs[kCompressedUvMaxVertices];
+
+		for (uint32_t mvIdx = 0; mvIdx < vCount; ++mvIdx)
+		{
+			const float* srcUv = reinterpret_cast<const float*>(
+				buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride + uvOffset);
+			for (int k = 0; k < 2; ++k)
+			{
+				const float v = srcUv[k];
+				if (!std::isfinite(v))
+					sanitizedUvs[mvIdx][k] = 0.0f;
+				else if (static_cast<double>(v) > kMaxSafeUvCoord)
+					sanitizedUvs[mvIdx][k] = static_cast<float>(kMaxSafeUvCoord);
+				else if (static_cast<double>(v) < -kMaxSafeUvCoord)
+					sanitizedUvs[mvIdx][k] = static_cast<float>(-kMaxSafeUvCoord);
+				else
+					sanitizedUvs[mvIdx][k] = v;
+			}
+			uvPtrs[mvIdx] = sanitizedUvs[mvIdx];
+		}
+
+		const int32_t uvExp = ComputeUvClusterExponent(uvPtrs, vCount, buildArgs.settings.UvMinExponent);
+		const bool uvOk = EncodeCompressedUv(uvPtrs, vCount, uvExp, outBlock);
+		ASSERT(uvOk, "Failed to encode compressed UV block");
+		ASSERT(ValidateCompressedUvHeader(outBlock.data()), "Invalid compressed UV header generated");
+	};
 
 	for (uint32_t i = 0; i < count; ++i)
 	{
@@ -990,10 +1063,13 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		ASSERT(vCount > 0u && vCount <= kCompressed1MaxVertices, "Meshlet vertex count out of COMPRESSED1 range");
 
 		const float* posPtrs[kCompressed1MaxVertices];
+		const float* normPtrs[kCompressed1MaxVertices];
 		for (uint32_t mvIdx = 0; mvIdx < vCount; ++mvIdx)
 		{
-			posPtrs[mvIdx] = reinterpret_cast<const float*>(
-				buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride);
+			const unsigned char* vBase =
+				buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride;
+			posPtrs[mvIdx] = reinterpret_cast<const float*>(vBase);
+			normPtrs[mvIdx] = reinterpret_cast<const float*>(vBase + layout.NormalOffset);
 		}
 
 		const bool encodedOk = EncodeCompressed1Positions(
@@ -1006,15 +1082,52 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		ASSERT(encodedOk, "Failed to encode meshlet positions in D3D12_VERTEX_FORMAT_COMPRESSED1");
 		ASSERT(ValidateCompressed1Header(encodedPositions[i].data()), "Invalid COMPRESSED1 header generated");
 
+		uint32_t meshletAttrBytes = 0u;
+		if (layout.HasUv0)
+		{
+			encodeUvChannel(layout.Uv0Offset, m, encodedUv0[i]);
+			meshletAttrBytes += Math::AlignUp(static_cast<uint32_t>(encodedUv0[i].size()), 4u);
+		}
+		if (layout.HasUv1)
+		{
+			encodeUvChannel(layout.Uv1Offset, m, encodedUv1[i]);
+			meshletAttrBytes += Math::AlignUp(static_cast<uint32_t>(encodedUv1[i].size()), 4u);
+		}
+
+		if (layout.HasTangent)
+		{
+			encodedNormals[i].resize(static_cast<size_t>(vCount) * sizeof(uint32_t));
+			uint32_t* dstPacked = reinterpret_cast<uint32_t*>(encodedNormals[i].data());
+			for (uint32_t mvIdx = 0; mvIdx < vCount; ++mvIdx)
+			{
+				const unsigned char* vBase =
+					buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride;
+				const float* tPtr = reinterpret_cast<const float*>(vBase + layout.TangentOffset);
+				dstPacked[mvIdx] = EncodeNormalTangent32(normPtrs[mvIdx], tPtr);
+			}
+		}
+		else
+		{
+			const bool normOk = EncodeOct21NormalStream(normPtrs, vCount, encodedNormals[i]);
+			ASSERT(normOk, "Failed to encode 21-bit octahedral normal stream");
+		}
+
+		const uint32_t normalAlignedBytes = Math::AlignUp(static_cast<uint32_t>(encodedNormals[i].size()), 4u);
+		ASSERT(normalAlignedBytes >= 4u, "Normal block must be at least 4 bytes for UV Load3 tail safety");
+		meshletAttrBytes += normalAlignedBytes;
+
 		indicesTotalBytes += Math::AlignUp(static_cast<uint32_t>(m.Triangles.size()), 4u);
 		positionsTotalBytes += Math::AlignUp(static_cast<uint32_t>(encodedPositions[i].size()), 4u);
-		attributesTotalBytes += Math::AlignUp(static_cast<uint32_t>(vCount * attributeStride), 4u);
+		attributesTotalBytes += meshletAttrBytes;
 	}
 
 	const uint32_t headerSize = sizeof(GroupHeader);
 	const uint32_t meshletHeadsSize = count * sizeof(MeshletHeader);
 	const uint32_t positionSectionSize = positionsTotalBytes + kCompressed1TailPaddingBytes;
-	const uint32_t totalSize = headerSize + meshletHeadsSize + indicesTotalBytes + positionSectionSize + attributesTotalBytes;
+	// Normal block (>= 4B) + 4B tail padding guarantees >= 8B readable after any UV block (Load3)
+	// and >= 4B readable after the last 21-bit normal block (Load2).
+	const uint32_t attributeSectionSize = attributesTotalBytes + kAttributeSectionTailPaddingBytes;
+	const uint32_t totalSize = headerSize + meshletHeadsSize + indicesTotalBytes + positionSectionSize + attributeSectionSize;
 
 	package.Blob.assign(totalSize, 0u);
 	uint8_t* pBase = package.Blob.data();
@@ -1048,7 +1161,7 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		mh.MeshBufferIndex = buildArgs.meshBufferIndex;
 		mh.MaterialBufferIndex = buildArgs.materialBufferIndex;
 		mh.PSOFlags = buildArgs.psoFlags;
-		mh.AttributeStride = attributeStride;
+		mh.Reserved = 0u;
 		mh.RefineGroupIndex = (m.RefineGroupID != 0xFFFFFFFF) ?
 			(groupIdToOrder.at(m.RefineGroupID) + buildArgs.baseGroupIndex) : 0xFFFFFFFF;
 		mh.PositionOffset = static_cast<uint32_t>(pPositionsCursor - pBase);
@@ -1074,22 +1187,25 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		std::memcpy(pPositionsCursor, encodedPositions[i].data(), posBytes);
 		pPositionsCursor += Math::AlignUp(static_cast<uint32_t>(posBytes), 4u);
 
-		// Copy per-vertex non-position attribute stream
-		if (attributeStride > 0u)
+		// Copy compressed attribute blocks in order: [UV0?] [UV1?] [Normal(+Tangent)]
+		if (layout.HasUv0)
 		{
-			for (size_t mvIdx = 0; mvIdx < m.Vertices.size(); ++mvIdx)
-			{
-				const unsigned char* srcAttr =
-					buildArgs.VBData + static_cast<size_t>(m.Vertices[mvIdx]) * buildArgs.vertexStride + 12u;
-				std::memcpy(pAttributesCursor + static_cast<size_t>(attributeStride) * mvIdx, srcAttr, attributeStride);
-			}
-			pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(m.Vertices.size() * attributeStride), 4u);
+			std::memcpy(pAttributesCursor, encodedUv0[i].data(), encodedUv0[i].size());
+			pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(encodedUv0[i].size()), 4u);
 		}
+		if (layout.HasUv1)
+		{
+			std::memcpy(pAttributesCursor, encodedUv1[i].data(), encodedUv1[i].size());
+			pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(encodedUv1[i].size()), 4u);
+		}
+
+		std::memcpy(pAttributesCursor, encodedNormals[i].data(), encodedNormals[i].size());
+		pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(encodedNormals[i].size()), 4u);
 	}
 
 	ASSERT(pIndicesCursor == pBase + headerSize + meshletHeadsSize + indicesTotalBytes, "Index section cursor mismatch");
 	ASSERT(pPositionsCursor == pBase + headerSize + meshletHeadsSize + indicesTotalBytes + positionsTotalBytes, "Position section cursor mismatch");
-	ASSERT(pAttributesCursor == pBase + totalSize, "Attribute section cursor mismatch");
+	ASSERT(pAttributesCursor == pBase + totalSize - kAttributeSectionTailPaddingBytes, "Attribute section cursor mismatch");
 
 	package.Metadata.SizeBytes = static_cast<uint32_t>(package.Blob.size());
 	package.Metadata.UncompressedSize = package.Metadata.SizeBytes; // Not compressed yet
