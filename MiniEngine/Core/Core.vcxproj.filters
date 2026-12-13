@@ -1,7 +1,546 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <Filter Include="Framework">
+      <UniqueIdentifier>{fe6a1c7f-6940-5c98-9bcc-3ba4385b2d99}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Math">
+      <UniqueIdentifier>{8e01fe41-7283-55fb-a425-564dbac35c56}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="PostProcess">
+      <UniqueIdentifier>{92afeb50-d4cf-5da4-91c9-477c4a11abe8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="RHI">
+      <UniqueIdentifier>{e25e1f89-348f-5a3b-babe-1278426ceefe}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ShaderCompiler">
+      <UniqueIdentifier>{b4898884-0cc8-54cf-b3b4-e4e9f2dca463}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shaders">
+      <UniqueIdentifier>{b4ed12b8-efe5-5715-b45e-5e231a5f0cba}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty">
+      <UniqueIdentifier>{6d359995-d70a-5158-b535-2412956074a8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\D3D12MA">
+      <UniqueIdentifier>{00e0cd1f-d90e-56b3-9187-27a7ed57c748}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\imgui">
+      <UniqueIdentifier>{a02b0dd2-b374-5511-99de-94ef1ca718f7}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\lz4">
+      <UniqueIdentifier>{d8324a6f-9a28-53a6-b364-852468333573}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Util">
+      <UniqueIdentifier>{e151e221-f41a-58a3-b963-3d603a2fa996}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Framework\GameInput.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\HierarchicalDepthBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\IBL.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\BitonicSort.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\BuddyAllocator.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\BufferManager.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\Camera.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\CameraController.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\Color.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\ColorBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\CommandAllocatorPool.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\CommandContext.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\CommandListManager.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\CommandSignature.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\DDSTextureLoader.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\DepthBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\DepthOfField.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\DynamicDescriptorHeap.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\DescriptorHeap.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\EngineProfiling.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\EngineTuning.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\FileUtility.cpp">
+      <Filter>Util</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\FXAA.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\GameCore.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\D3D12MA\src\D3D12MemAlloc.cpp">
+      <Filter>ThirdParty\D3D12MA</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\GpuBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\GpuMemory.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\GpuTimeManager.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\GraphicsCommon.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\GraphicsCore.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\GraphRenderer.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\ImGuiManager.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\ImageScaling.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\LinearAllocator.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="Math\BoundingSphere.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="Math\Frustum.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="Math\Random.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\MotionBlur.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\NyxVtContainer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\NyxVtLoader.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\lz4\lz4.c">
+      <Filter>ThirdParty\lz4</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\lz4\xxhash.c">
+      <Filter>ThirdParty\lz4</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\ParticleEffect.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\ParticleEffectManager.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\ParticleEmissionProperties.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="pch.cpp" />
+    <ClCompile Include="RHI\PipelineState.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\PixelBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\PostEffects.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="ShaderCompiler\ProgramBinder.cpp">
+      <Filter>ShaderCompiler</Filter>
+    </ClCompile>
+    <ClCompile Include="ShaderCompiler\ProgramManager.cpp">
+      <Filter>ShaderCompiler</Filter>
+    </ClCompile>
+    <ClCompile Include="ShaderCompiler\ProgramReflection.cpp">
+      <Filter>ShaderCompiler</Filter>
+    </ClCompile>
+    <ClCompile Include="ShaderCompiler\ProgramUtils.cpp">
+      <Filter>ShaderCompiler</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\Display.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\ReadbackBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\RootSignature.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\SamplerManager.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\ShadowBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\SSAO.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\XeGTAO.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\SystemTime.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\TemporalEffects.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="Framework\TextRenderer.cpp">
+      <Filter>Framework</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\Texture.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\TextureManager.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="RHI\UploadBuffer.cpp">
+      <Filter>RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\Utility.cpp">
+      <Filter>Util</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\CommandLineArg.cpp">
+      <Filter>Util</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\imgui.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\imgui_demo.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\imgui_draw.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\imgui_tables.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\imgui_widgets.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\backends\imgui_impl_win32.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParty\imgui\backends\imgui_impl_dx12.cpp">
+      <Filter>ThirdParty\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\DlssBackend.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+    <ClCompile Include="PostProcess\Reconstruction.cpp">
+      <Filter>PostProcess</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="RHI\HierarchicalDepthBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\IBL.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\BitonicSort.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\BuddyAllocator.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\BufferManager.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\Camera.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\CameraController.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\Color.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\ColorBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\CommandAllocatorPool.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\CommandContext.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\CommandListManager.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\CommandSignature.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="d3dx12.h" />
+    <ClInclude Include="RHI\dds.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\DDSTextureLoader.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\DepthBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\DepthOfField.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\DynamicDescriptorHeap.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\DescriptorHeap.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdParty\D3D12MA\include\D3D12MemAlloc.h">
+      <Filter>ThirdParty\D3D12MA</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\GpuBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\GpuMemory.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\EngineProfiling.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\EsramAllocator.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\FileUtility.h">
+      <Filter>Util</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\FXAA.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\GameInput.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\GpuResource.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\GpuTimeManager.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\GameCore.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\GraphicsCommon.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\GraphicsCore.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\GraphRenderer.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\ImGuiManager.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\Hash.h">
+      <Filter>Util</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\ImageScaling.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\LinearAllocator.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\BoundingBox.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\BoundingPlane.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\BoundingSphere.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Common.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Frustum.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Matrix3.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Matrix4.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Quaternion.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Random.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Scalar.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Transform.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math\Vector.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\MotionBlur.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\NyxVtContainer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\NyxVtLoader.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\ParticleEffect.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\ParticleEffectManager.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\ParticleEffectProperties.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\ParticleShaderStructs.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="RHI\PipelineState.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\PixelBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\PostEffects.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCompiler\Program.h">
+      <Filter>ShaderCompiler</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCompiler\ProgramBinder.h">
+      <Filter>ShaderCompiler</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCompiler\ProgramDesc.h">
+      <Filter>ShaderCompiler</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCompiler\ProgramManager.h">
+      <Filter>ShaderCompiler</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCompiler\ProgramReflection.h">
+      <Filter>ShaderCompiler</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCompiler\ProgramUtils.h">
+      <Filter>ShaderCompiler</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\EngineTuning.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\Display.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\DlssResolution.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\ReadbackBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\RootSignature.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\SamplerManager.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\ShadowBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\SSAO.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\XeGTAO.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\SystemTime.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\TemporalEffects.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="PostProcess\TemporalJitter.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="Framework\TextRenderer.h">
+      <Filter>Framework</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\Texture.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\TextureManager.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="RHI\UploadBuffer.h">
+      <Filter>RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\Utility.h">
+      <Filter>Util</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\CommandLineArg.h">
+      <Filter>Util</Filter>
+    </ClInclude>
+    <ClInclude Include="VectorMath.h" />
+    <ClInclude Include="PostProcess\DlssBackend.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+    <ClInclude Include="EngineVersion.h" />
+    <ClInclude Include="PostProcess\Reconstruction.h">
+      <Filter>PostProcess</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
     <FxCompile Include="Shaders\AdaptExposureCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\XeGTAOPrefilterCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\XeGTAOMainCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\XeGTAODenoiseCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\XeGTAOResolveCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\ApplyBloom2CS.hlsl">
@@ -73,6 +612,9 @@
     <FxCompile Include="Shaders\BlurCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
+    <FxCompile Include="Shaders\BufferClearCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
     <FxCompile Include="Shaders\BufferCopyPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
@@ -97,10 +639,10 @@
     <FxCompile Include="Shaders\PrepareExposureCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\DebugLuminanceHdr2CS.hlsl">
+    <FxCompile Include="Shaders\DebugDrawHistogramCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\DebugDrawHistogramCS.hlsl">
+    <FxCompile Include="Shaders\DebugLuminanceHdr2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\DebugLuminanceHdrCS.hlsl">
@@ -181,22 +723,22 @@
     <FxCompile Include="Shaders\DownsampleDepthPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\FXAAPass1_Luma_CS.hlsl">
+    <FxCompile Include="Shaders\ExtractLumaCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\FXAAPass1_Luma2_CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\FXAAPass1_RGB_CS.hlsl">
+    <FxCompile Include="Shaders\FXAAPass1_Luma_CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\FXAAPass1_RGB2_CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\FXAAPass2H2CS.hlsl">
+    <FxCompile Include="Shaders\FXAAPass1_RGB_CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\FXAAPass2HCS.hlsl">
+    <FxCompile Include="Shaders\FXAAPass2H2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\FXAAPass2HDebug2CS.hlsl">
@@ -208,19 +750,46 @@
     <FxCompile Include="Shaders\FXAAPass2V2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\FXAAPass2VCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
     <FxCompile Include="Shaders\FXAAPass2VDebug2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\FXAAPass2VDebugCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\FXAAResolveWorkQueueCS.hlsl">
+    <FxCompile Include="Shaders\GenerateHistogramCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateHistogramCS.hlsl">
+    <FxCompile Include="Shaders\FXAAPass2HCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\FXAAPass2VCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayGammaCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayGammaOddCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayGammaOddXCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayGammaOddYCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayLinearCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayLinearOddCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayLinearOddXCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsArrayLinearOddYCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\GenerateMipsCubeCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\GenerateMipsGammaCS.hlsl">
@@ -247,7 +816,19 @@
     <FxCompile Include="Shaders\GenerateMipsLinearOddYCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\ExtractLumaCS.hlsl">
+    <FxCompile Include="Shaders\GenerateHZBCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\IBLDiffuseLDMapCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\IBLGenerateCubeMapCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\IBLLutCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\IBLSpecularLDMapCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\LanczosCS.hlsl">
@@ -274,57 +855,6 @@
     <FxCompile Include="Shaders\MagnifyPixelsPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\ScaleAndCompositeHDRPS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ScaleAndCompositeSDRPS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ScreenQuadCommonVS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ScreenQuadPresentVS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\SharpeningUpsampleGammaPS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\SharpeningUpsamplePS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\SharpenTAACS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\TemporalBlendCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\TextAntialiasPS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\TextShadowPS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\TextVS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ToneMap2CS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ToneMapCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ToneMapHDR2CS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ToneMapHDRCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\UpsampleAndBlurCS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
-    <FxCompile Include="Shaders\ResolveTAACS.hlsl">
-      <Filter>Shaders</Filter>
-    </FxCompile>
     <FxCompile Include="Shaders\MotionBlurFinalPassCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
@@ -332,6 +862,9 @@
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\MotionBlurPrePassCS.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\FXAAResolveWorkQueueCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\ParticleBinCullingCS.hlsl">
@@ -409,13 +942,13 @@
     <FxCompile Include="Shaders\ParticleVS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\PerfGraphVS.hlsl">
+    <FxCompile Include="Shaders\PerfGraphBackgroundVS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\PerfGraphPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\PerfGraphBackgroundVS.hlsl">
+    <FxCompile Include="Shaders\PerfGraphVS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\PresentHDRPS.hlsl">
@@ -424,231 +957,69 @@
     <FxCompile Include="Shaders\PresentSDRPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\IBLDiffuseLDMapCS.hlsl">
+    <FxCompile Include="Shaders\ResolveTAACS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\IBLLutCS.hlsl">
+    <FxCompile Include="Shaders\ScaleAndCompositeHDRPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\IBLSpecularLDMapCS.hlsl">
+    <FxCompile Include="Shaders\ScaleAndCompositeSDRPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\IBLGenerateCubeMapCS.hlsl">
+    <FxCompile Include="Shaders\ScreenQuadCommonVS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayGammaCS.hlsl">
+    <FxCompile Include="Shaders\ScreenQuadPresentVS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayGammaOddCS.hlsl">
+    <FxCompile Include="Shaders\SharpeningUpsampleGammaPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsCubeCS.hlsl">
+    <FxCompile Include="Shaders\SharpeningUpsamplePS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayGammaOddXCS.hlsl">
+    <FxCompile Include="Shaders\SharpenTAACS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayGammaOddYCS.hlsl">
+    <FxCompile Include="Shaders\TemporalBlendCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayLinearCS.hlsl">
+    <FxCompile Include="Shaders\TextAntialiasPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayLinearOddCS.hlsl">
+    <FxCompile Include="Shaders\TextShadowPS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayLinearOddXCS.hlsl">
+    <FxCompile Include="Shaders\TextVS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateMipsArrayLinearOddYCS.hlsl">
+    <FxCompile Include="Shaders\ToneMapHDR2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\GenerateHZBCS.hlsl">
+    <FxCompile Include="Shaders\ToneMapHDRCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\BufferClearCS.hlsl">
+    <FxCompile Include="Shaders\ToneMap2CS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\XeGTAOPrefilterCS.hlsl">
+    <FxCompile Include="Shaders\ToneMapCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\XeGTAOMainCS.hlsl">
+    <FxCompile Include="Shaders\UpsampleAndBlurCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\XeGTAODenoiseCS.hlsl">
+    <FxCompile Include="Shaders\ReconstructionFallbackCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
-    <FxCompile Include="Shaders\XeGTAOResolveCS.hlsl">
+    <FxCompile Include="Shaders\ReconstructionDiagnosticsCS.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="BitonicSort.cpp" />
-    <ClCompile Include="BuddyAllocator.cpp" />
-    <ClCompile Include="BufferManager.cpp" />
-    <ClCompile Include="Camera.cpp" />
-    <ClCompile Include="CameraController.cpp" />
-    <ClCompile Include="Color.cpp" />
-    <ClCompile Include="ColorBuffer.cpp" />
-    <ClCompile Include="CommandAllocatorPool.cpp" />
-    <ClCompile Include="CommandContext.cpp" />
-    <ClCompile Include="CommandListManager.cpp" />
-    <ClCompile Include="CommandSignature.cpp" />
-    <ClCompile Include="DDSTextureLoader.cpp" />
-    <ClCompile Include="DepthBuffer.cpp" />
-    <ClCompile Include="DepthOfField.cpp" />
-    <ClCompile Include="DynamicDescriptorHeap.cpp" />
-    <ClCompile Include="DescriptorHeap.cpp" />
-    <ClCompile Include="EngineProfiling.cpp" />
-    <ClCompile Include="EngineTuning.cpp" />
-    <ClCompile Include="FileUtility.cpp" />
-    <ClCompile Include="FXAA.cpp" />
-    <ClCompile Include="GameCore.cpp" />
-    <ClCompile Include="..\ThirdParty\D3D12MA\src\D3D12MemAlloc.cpp" />
-    <ClCompile Include="GpuBuffer.cpp" />
-    <ClCompile Include="GpuMemory.cpp" />
-    <ClCompile Include="GpuTimeManager.cpp" />
-    <ClCompile Include="GraphicsCommon.cpp" />
-    <ClCompile Include="GraphicsCore.cpp" />
-    <ClCompile Include="GraphRenderer.cpp" />
-    <ClCompile Include="ImGuiManager.cpp" />
-    <ClCompile Include="ImageScaling.cpp" />
-    <ClCompile Include="LinearAllocator.cpp" />
-    <ClCompile Include="Math\BoundingSphere.cpp" />
-    <ClCompile Include="Math\Frustum.cpp" />
-    <ClCompile Include="Math\Random.cpp" />
-    <ClCompile Include="MotionBlur.cpp" />
-    <ClCompile Include="NyxVtContainer.cpp" />
-    <ClCompile Include="NyxVtLoader.cpp" />
-    <ClCompile Include="..\ThirdParty\lz4\lz4.c" />
-    <ClCompile Include="..\ThirdParty\lz4\xxhash.c" />
-    <ClCompile Include="ParticleEffect.cpp" />
-    <ClCompile Include="ParticleEffectManager.cpp" />
-    <ClCompile Include="ParticleEmissionProperties.cpp" />
-    <ClCompile Include="pch.cpp" />
-    <ClCompile Include="PipelineState.cpp" />
-    <ClCompile Include="PixelBuffer.cpp" />
-    <ClCompile Include="PostEffects.cpp" />
-    <ClCompile Include="Display.cpp" />
-    <ClCompile Include="ReadbackBuffer.cpp" />
-    <ClCompile Include="RootSignature.cpp" />
-    <ClCompile Include="SamplerManager.cpp" />
-    <ClCompile Include="ShadowBuffer.cpp" />
-    <ClCompile Include="SSAO.cpp" />
-    <ClCompile Include="XeGTAO.cpp" />
-    <ClCompile Include="SystemTime.cpp" />
-    <ClCompile Include="TemporalEffects.cpp" />
-    <ClCompile Include="TextRenderer.cpp" />
-    <ClCompile Include="Texture.cpp" />
-    <ClCompile Include="TextureManager.cpp" />
-    <ClCompile Include="UploadBuffer.cpp" />
-    <ClCompile Include="Utility.cpp" />
-    <ClCompile Include="ProgramBinder.cpp" />
-    <ClCompile Include="ProgramManager.cpp" />
-    <ClCompile Include="ProgramReflection.cpp" />
-    <ClCompile Include="ProgramUtils.cpp" />
-    <ClCompile Include="Util\CommandLineArg.cpp" />
-    <ClCompile Include="IBL.cpp" />
-    <ClCompile Include="HierarchicalDepthBuffer.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\imgui.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\imgui_demo.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\imgui_draw.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\imgui_tables.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\imgui_widgets.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\backends\imgui_impl_win32.cpp" />
-    <ClCompile Include="..\ThirdParty\imgui\backends\imgui_impl_dx12.cpp" />
-    <ClCompile Include="GameInput.cpp" />
-  </ItemGroup>
-  <ItemGroup>
-    <ClInclude Include="BitonicSort.h" />
-    <ClInclude Include="BuddyAllocator.h" />
-    <ClInclude Include="BufferManager.h" />
-    <ClInclude Include="Camera.h" />
-    <ClInclude Include="CameraController.h" />
-    <ClInclude Include="Color.h" />
-    <ClInclude Include="ColorBuffer.h" />
-    <ClInclude Include="CommandAllocatorPool.h" />
-    <ClInclude Include="CommandContext.h" />
-    <ClInclude Include="CommandListManager.h" />
-    <ClInclude Include="CommandSignature.h" />
-    <ClInclude Include="d3dx12.h" />
-    <ClInclude Include="dds.h" />
-    <ClInclude Include="DDSTextureLoader.h" />
-    <ClInclude Include="DepthBuffer.h" />
-    <ClInclude Include="DepthOfField.h" />
-    <ClInclude Include="DynamicDescriptorHeap.h" />
-    <ClInclude Include="DescriptorHeap.h" />
-    <ClInclude Include="..\ThirdParty\D3D12MA\include\D3D12MemAlloc.h" />
-    <ClInclude Include="GpuBuffer.h" />
-    <ClInclude Include="GpuMemory.h" />
-    <ClInclude Include="EngineProfiling.h" />
-    <ClInclude Include="EsramAllocator.h" />
-    <ClInclude Include="FileUtility.h" />
-    <ClInclude Include="FXAA.h" />
-    <ClInclude Include="GameInput.h" />
-    <ClInclude Include="GpuResource.h" />
-    <ClInclude Include="GpuTimeManager.h" />
-    <ClInclude Include="GameCore.h" />
-    <ClInclude Include="GraphicsCommon.h" />
-    <ClInclude Include="GraphicsCore.h" />
-    <ClInclude Include="GraphRenderer.h" />
-    <ClInclude Include="ImGuiManager.h" />
-    <ClInclude Include="Hash.h" />
-    <ClInclude Include="ImageScaling.h" />
-    <ClInclude Include="LinearAllocator.h" />
-    <ClInclude Include="Math\BoundingBox.h" />
-    <ClInclude Include="Math\BoundingPlane.h" />
-    <ClInclude Include="Math\BoundingSphere.h" />
-    <ClInclude Include="Math\Common.h" />
-    <ClInclude Include="Math\Frustum.h" />
-    <ClInclude Include="Math\Matrix3.h" />
-    <ClInclude Include="Math\Matrix4.h" />
-    <ClInclude Include="Math\Quaternion.h" />
-    <ClInclude Include="Math\Random.h" />
-    <ClInclude Include="Math\Scalar.h" />
-    <ClInclude Include="Math\Transform.h" />
-    <ClInclude Include="Math\Vector.h" />
-    <ClInclude Include="MotionBlur.h" />
-    <ClInclude Include="NyxVtContainer.h" />
-    <ClInclude Include="NyxVtLoader.h" />
-    <ClInclude Include="ParticleEffect.h" />
-    <ClInclude Include="ParticleEffectManager.h" />
-    <ClInclude Include="ParticleEffectProperties.h" />
-    <ClInclude Include="ParticleShaderStructs.h" />
-    <ClInclude Include="pch.h" />
-    <ClInclude Include="PipelineState.h" />
-    <ClInclude Include="PixelBuffer.h" />
-    <ClInclude Include="PostEffects.h" />
-    <ClInclude Include="Program.h" />
-    <ClInclude Include="ProgramBinder.h" />
-    <ClInclude Include="ProgramDesc.h" />
-    <ClInclude Include="ProgramManager.h" />
-    <ClInclude Include="ProgramReflection.h" />
-    <ClInclude Include="ProgramUtils.h" />
-    <ClInclude Include="EngineTuning.h" />
-    <ClInclude Include="Display.h" />
-    <ClInclude Include="DlssResolution.h" />
-    <ClInclude Include="ReadbackBuffer.h" />
-    <ClInclude Include="RootSignature.h" />
-    <ClInclude Include="SamplerManager.h" />
-    <ClInclude Include="ShadowBuffer.h" />
-    <ClInclude Include="SSAO.h" />
-    <ClInclude Include="XeGTAO.h" />
-    <ClInclude Include="SystemTime.h" />
-    <ClInclude Include="TemporalEffects.h" />
-    <ClInclude Include="TemporalJitter.h" />
-    <ClInclude Include="TextRenderer.h" />
-    <ClInclude Include="Texture.h" />
-    <ClInclude Include="TextureManager.h" />
-    <ClInclude Include="UploadBuffer.h" />
-    <ClInclude Include="Utility.h" />
-    <ClInclude Include="Util\CommandLineArg.h" />
-    <ClInclude Include="VectorMath.h" />
-    <ClInclude Include="IBL.h" />
-    <ClInclude Include="HierarchicalDepthBuffer.h" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="Math\Functions.inl" />
+    <None Include="Math\Functions.inl">
+      <Filter>Math</Filter>
+    </None>
+    <None Include="packages.config" />
     <None Include="Shaders\BicubicFilterFunctions.hlsli">
       <Filter>Shaders</Filter>
     </None>
@@ -691,25 +1062,7 @@
     <None Include="Shaders\LanczosFunctions.hlsli">
       <Filter>Shaders</Filter>
     </None>
-    <None Include="Shaders\ShaderUtility.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="Shaders\SSAORS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="Shaders\XeGTAOCommon.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="Shaders\XeGTAORS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="Shaders\TextRS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
     <None Include="Shaders\MotionBlurRS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="packages.config">
       <Filter>Shaders</Filter>
     </None>
     <None Include="Shaders\ParticleRS.hlsli">
@@ -722,9 +1075,6 @@
       <Filter>Shaders</Filter>
     </None>
     <None Include="Shaders\PerfGraphRS.hlsli">
-      <Filter>Shaders</Filter>
-    </None>
-    <None Include="Shaders\PixelPacking.hlsli">
       <Filter>Shaders</Filter>
     </None>
     <None Include="Shaders\PixelPacking_R11G11B10.hlsli">
@@ -742,6 +1092,24 @@
     <None Include="Shaders\PresentRS.hlsli">
       <Filter>Shaders</Filter>
     </None>
+    <None Include="Shaders\ShaderUtility.hlsli">
+      <Filter>Shaders</Filter>
+    </None>
+    <None Include="Shaders\PixelPacking.hlsli">
+      <Filter>Shaders</Filter>
+    </None>
+    <None Include="Shaders\SSAORS.hlsli">
+      <Filter>Shaders</Filter>
+    </None>
+    <None Include="Shaders\XeGTAOCommon.hlsli">
+      <Filter>Shaders</Filter>
+    </None>
+    <None Include="Shaders\XeGTAORS.hlsli">
+      <Filter>Shaders</Filter>
+    </None>
+    <None Include="Shaders\TextRS.hlsli">
+      <Filter>Shaders</Filter>
+    </None>
     <None Include="Shaders\BSDF.hlsli">
       <Filter>Shaders</Filter>
     </None>
@@ -754,20 +1122,10 @@
     <None Include="Shaders\MonteCarlo.hlsli">
       <Filter>Shaders</Filter>
     </None>
-    <Natvis Include="..\ThirdParty\D3D12MA\src\D3D12MemAlloc.natvis" />
   </ItemGroup>
   <ItemGroup>
-    <Filter Include="Shaders">
-      <UniqueIdentifier>{c5df3e3a-73f5-4b5b-8688-112163941bea}</UniqueIdentifier>
-    </Filter>
-  </ItemGroup>
-  <ItemGroup>
-    <ClInclude Include="DlssBackend.h" />
-    <ClInclude Include="EngineVersion.h" />
-    <ClInclude Include="Reconstruction.h" />
-    <ClCompile Include="DlssBackend.cpp" />
-    <ClCompile Include="Reconstruction.cpp" />
-    <FxCompile Include="Shaders\ReconstructionFallbackCS.hlsl"><Filter>Shaders</Filter></FxCompile>
-    <FxCompile Include="Shaders\ReconstructionDiagnosticsCS.hlsl"><Filter>Shaders</Filter></FxCompile>
+    <Natvis Include="..\ThirdParty\D3D12MA\src\D3D12MemAlloc.natvis">
+      <Filter>ThirdParty\D3D12MA</Filter>
+    </Natvis>
   </ItemGroup>
 </Project>

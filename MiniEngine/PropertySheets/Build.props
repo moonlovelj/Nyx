@@ -12,7 +12,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>..\Core;$(MSBuildThisFileDirectory)..\ThirdParty\D3D12MA\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\Core;$(MSBuildThisFileDirectory)..\Core\RHI;$(MSBuildThisFileDirectory)..\Core\ShaderCompiler;$(MSBuildThisFileDirectory)..\Core\PostProcess;$(MSBuildThisFileDirectory)..\Core\Framework;$(MSBuildThisFileDirectory)..\Core\Util;$(MSBuildThisFileDirectory)..\ThirdParty\D3D12MA\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>Level4</WarningLevel>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <FloatingPointModel>Fast</FloatingPointModel>

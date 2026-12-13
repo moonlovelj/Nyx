@@ -155,10 +155,10 @@ $distPath = Resolve-PathFromBase -Path $DistDir -Base $repoRoot
 if ($PackageName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
   throw "PackageName must be a simple file name without directory components."
 }
-$miniVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $repoRoot "MiniEngine\Model\ModelLoader.h") -Raw), '#define\s+CURRENT_MINI_FILE_VERSION\s+(\d+)')
+$miniVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $repoRoot "MiniEngine\Model\Scene\ModelLoader.h") -Raw), '#define\s+CURRENT_MINI_FILE_VERSION\s+(\d+)')
 if (-not $miniVersionMatch.Success) { throw "Could not determine the model cache version." }
 $miniVersion = [uint32]$miniVersionMatch.Groups[1].Value
-$nyxVtVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $repoRoot "MiniEngine\Core\NyxVtContainer.h") -Raw), 'kNyxVtVersion\s*=\s*(\d+)u?')
+$nyxVtVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $repoRoot "MiniEngine\Core\RHI\NyxVtContainer.h") -Raw), 'kNyxVtVersion\s*=\s*(\d+)u?')
 if (-not $nyxVtVersionMatch.Success) { throw "Could not determine the virtual texture cache version." }
 $nyxVtVersion = [uint32]$nyxVtVersionMatch.Groups[1].Value
 $sourceCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
@@ -336,10 +336,10 @@ $modelShaderHeaders = @(
   "VirtualShadowMapShared.h",
   "VirtualShadowMapCullShared.h"
 )
-$modelPackageRoot = Join-Path $payloadRoot "MiniEngine\Model"
+$modelPackageRoot = Join-Path $payloadRoot "MiniEngine\Model\Shared"
 New-Item -ItemType Directory -Path $modelPackageRoot -Force | Out-Null
 foreach ($headerName in $modelShaderHeaders) {
-  $headerSource = Join-Path (Join-Path $repoRoot "MiniEngine\Model") $headerName
+  $headerSource = Join-Path (Join-Path $repoRoot "MiniEngine\Model\Shared") $headerName
   if (-not (Test-Path -LiteralPath $headerSource -PathType Leaf)) {
     throw "Required shader header not found: $headerSource"
   }
@@ -389,7 +389,7 @@ $extraFiles = @(
   "MiniEngine/ThirdParty/DXC/LICENSE-MIT.txt",
   "MiniEngine/ThirdParty/DXC/LICENSE-LLVM.txt",
   "MiniEngine/ThirdParty/DXC/LICENSE-MS.txt",
-  "MiniEngine/Core/XeGTAO.cpp", "MiniEngine/SceneViewer/Assets/bistro-metalrough/LICENSE"
+  "MiniEngine/Core/PostProcess/XeGTAO.cpp", "MiniEngine/SceneViewer/Assets/bistro-metalrough/LICENSE"
 )
 foreach ($name in $extraFiles) {
   Copy-PayloadFile -Source (Join-Path $repoRoot $name) -RelativePath $name
@@ -495,15 +495,15 @@ $requiredPackagePaths = @(
   "vcomp140.dll",
   "LaunchBistro.cmd",
   "README.txt",
-  "MiniEngine\Model\Shaders\VBufferMesh.slang",
-  "MiniEngine\Model\AttributeCodec.h",
-  "MiniEngine\Model\Compressed1Codec.h",
-  "MiniEngine\Model\StructsIO.h",
-  "MiniEngine\Model\MeshletStructs.h",
-  "MiniEngine\Model\GeometryStreamingShared.h",
-  "MiniEngine\Model\MaterialBindingShared.h",
-  "MiniEngine\Model\VirtualShadowMapShared.h",
-  "MiniEngine\Model\VirtualShadowMapCullShared.h",
+  "MiniEngine\Model\Shaders\VirtualGeometry\VBufferMesh.slang",
+  "MiniEngine\Model\Shared\AttributeCodec.h",
+  "MiniEngine\Model\Shared\Compressed1Codec.h",
+  "MiniEngine\Model\Shared\StructsIO.h",
+  "MiniEngine\Model\Shared\MeshletStructs.h",
+  "MiniEngine\Model\Shared\GeometryStreamingShared.h",
+  "MiniEngine\Model\Shared\MaterialBindingShared.h",
+  "MiniEngine\Model\Shared\VirtualShadowMapShared.h",
+  "MiniEngine\Model\Shared\VirtualShadowMapCullShared.h",
   "MiniEngine\Core\Shaders\Math.hlsli",
   "Textures\HDRIs",
   "Assets\bunny\bunny.mini",

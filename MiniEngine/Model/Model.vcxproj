@@ -82,19 +82,19 @@
     </Manifest>
     <ClCompile>
       <LanguageStandard Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">..\ThirdParty\lz4;..\ThirdParty\meshoptimizer;..\ThirdParty\cgltf;..\ThirdParty\nlohmann;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">.;Shared;AssetBuild;VirtualGeometry;VirtualTexture;VSM;Scene;..\ThirdParty\lz4;..\ThirdParty\meshoptimizer;..\ThirdParty\cgltf;..\ThirdParty\nlohmann;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OpenMPSupport Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</OpenMPSupport>
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">/utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile>
       <LanguageStandard Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">..\ThirdParty\lz4;..\ThirdParty\meshoptimizer;..\ThirdParty\cgltf;..\ThirdParty\nlohmann;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">.;Shared;AssetBuild;VirtualGeometry;VirtualTexture;VSM;Scene;..\ThirdParty\lz4;..\ThirdParty\meshoptimizer;..\ThirdParty\cgltf;..\ThirdParty\nlohmann;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OpenMPSupport Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">true</OpenMPSupport>
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">/utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile>
       <LanguageStandard Condition="'$(Configuration)|$(Platform)'=='Release|x64'">stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories Condition="'$(Configuration)|$(Platform)'=='Release|x64'">..\ThirdParty\lz4;..\ThirdParty\meshoptimizer;..\ThirdParty\cgltf;..\ThirdParty\nlohmann;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories Condition="'$(Configuration)|$(Platform)'=='Release|x64'">.;Shared;AssetBuild;VirtualGeometry;VirtualTexture;VSM;Scene;..\ThirdParty\lz4;..\ThirdParty\meshoptimizer;..\ThirdParty\cgltf;..\ThirdParty\nlohmann;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OpenMPSupport Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</OpenMPSupport>
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">/utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
@@ -111,40 +111,40 @@
   <ItemGroup>
     <ClInclude Include="..\ThirdParty\cgltf\cgltf.h" />
     <ClInclude Include="..\ThirdParty\meshoptimizer\meshoptimizer.h" />
-    <ClInclude Include="Animation.h" />
-    <ClInclude Include="AttributeCodec.h" />
-    <ClInclude Include="Compressed1Codec.h" />
-    <ClInclude Include="ConstantBuffers.h" />
-    <ClInclude Include="GeometryStreaming.h" />
-    <ClInclude Include="GeometryStreamingShared.h" />
-    <ClInclude Include="GeometryPageLayout.h" />
-    <ClInclude Include="glTF.h" />
-    <ClInclude Include="CommandBucketer.h" />
-    <ClInclude Include="glTFLoader.h" />
-    <ClInclude Include="IndexOptimizePostTransform.h" />
-    <ClInclude Include="InstanceResourceManager.h" />
+    <ClInclude Include="Scene\Animation.h" />
+    <ClInclude Include="Shared\AttributeCodec.h" />
+    <ClInclude Include="Shared\Compressed1Codec.h" />
+    <ClInclude Include="Scene\ConstantBuffers.h" />
+    <ClInclude Include="VirtualGeometry\GeometryStreaming.h" />
+    <ClInclude Include="Shared\GeometryStreamingShared.h" />
+    <ClInclude Include="VirtualGeometry\GeometryPageLayout.h" />
+    <ClInclude Include="AssetBuild\glTF.h" />
+    <ClInclude Include="Scene\CommandBucketer.h" />
+    <ClInclude Include="AssetBuild\glTFLoader.h" />
+    <ClInclude Include="AssetBuild\IndexOptimizePostTransform.h" />
+    <ClInclude Include="Scene\InstanceResourceManager.h" />
     <ClInclude Include="..\ThirdParty\nlohmann\json.hpp" />
-    <ClInclude Include="LightManager.h" />
-    <ClInclude Include="MaterialBindingShared.h" />
-    <ClInclude Include="MaterialBindingTable.h" />
-    <ClInclude Include="MeshConvert.h" />
-    <ClInclude Include="MeshletBuilder.h" />
-    <ClInclude Include="MeshletStructs.h" />
-    <ClInclude Include="Model.h" />
-    <ClInclude Include="ModelInstanceManager.h" />
-    <ClInclude Include="ObjectMotion.h" />
-    <ClInclude Include="SceneObjectUpdate.h" />
-    <ClInclude Include="ModelLoader.h" />
-    <ClInclude Include="ParticleEffects.h" />
-    <ClInclude Include="Renderer.h" />
-    <ClInclude Include="SparseTexture.h" />
-    <ClInclude Include="StructsIO.h" />
-    <ClInclude Include="TextureConvert.h" />
-    <ClInclude Include="TextureFeedback.h" />
-    <ClInclude Include="TextureStreaming.h" />
-    <ClInclude Include="VirtualShadowMap.h" />
-    <ClInclude Include="VirtualShadowMapCullShared.h" />
-    <ClInclude Include="VirtualShadowMapShared.h" />
+    <ClInclude Include="Scene\LightManager.h" />
+    <ClInclude Include="Shared\MaterialBindingShared.h" />
+    <ClInclude Include="VirtualTexture\MaterialBindingTable.h" />
+    <ClInclude Include="AssetBuild\MeshConvert.h" />
+    <ClInclude Include="AssetBuild\MeshletBuilder.h" />
+    <ClInclude Include="Shared\MeshletStructs.h" />
+    <ClInclude Include="Scene\Model.h" />
+    <ClInclude Include="Scene\ModelInstanceManager.h" />
+    <ClInclude Include="Scene\ObjectMotion.h" />
+    <ClInclude Include="Scene\SceneObjectUpdate.h" />
+    <ClInclude Include="Scene\ModelLoader.h" />
+    <ClInclude Include="Scene\ParticleEffects.h" />
+    <ClInclude Include="Scene\Renderer.h" />
+    <ClInclude Include="VirtualTexture\SparseTexture.h" />
+    <ClInclude Include="Shared\StructsIO.h" />
+    <ClInclude Include="AssetBuild\TextureConvert.h" />
+    <ClInclude Include="VirtualTexture\TextureFeedback.h" />
+    <ClInclude Include="VirtualTexture\TextureStreaming.h" />
+    <ClInclude Include="VSM\VirtualShadowMap.h" />
+    <ClInclude Include="Shared\VirtualShadowMapCullShared.h" />
+    <ClInclude Include="Shared\VirtualShadowMapShared.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\ThirdParty\meshoptimizer\allocator.cpp" />
@@ -168,75 +168,75 @@
     <ClCompile Include="..\ThirdParty\meshoptimizer\vertexcodec.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\vertexfilter.cpp" />
     <ClCompile Include="..\ThirdParty\meshoptimizer\vfetchoptimizer.cpp" />
-    <ClCompile Include="Animation.cpp" />
-    <ClCompile Include="GeometryStreaming.cpp" />
-    <ClCompile Include="GeometryPageLayout.cpp">
+    <ClCompile Include="Scene\Animation.cpp" />
+    <ClCompile Include="VirtualGeometry\GeometryStreaming.cpp" />
+    <ClCompile Include="VirtualGeometry\GeometryPageLayout.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
-    <ClCompile Include="glTF.cpp" />
-    <ClCompile Include="CommandBucketer.cpp" />
-    <ClCompile Include="glTFLoader.cpp" />
-    <ClCompile Include="IndexOptimizePostTransform.cpp" />
-    <ClCompile Include="InstanceResourceManager.cpp" />
-    <ClCompile Include="LightManager.cpp" />
-    <ClCompile Include="MaterialBindingTable.cpp" />
-    <ClCompile Include="MeshConvert.cpp" />
-    <ClCompile Include="MeshletBuilder.cpp" />
-    <ClCompile Include="Model.cpp" />
-    <ClCompile Include="ModelConvert.cpp" />
-    <ClCompile Include="ModelInstanceManager.cpp" />
-    <ClCompile Include="ModelLoader.cpp" />
-    <ClCompile Include="ParticleEffects.cpp" />
-    <ClCompile Include="Renderer.cpp" />
-    <ClCompile Include="SparseTexture.cpp" />
-    <ClCompile Include="TextureConvert.cpp" />
-    <ClCompile Include="TextureFeedback.cpp" />
-    <ClCompile Include="TextureStreaming.cpp" />
-    <ClCompile Include="VirtualShadowMap.cpp" />
+    <ClCompile Include="AssetBuild\glTF.cpp" />
+    <ClCompile Include="Scene\CommandBucketer.cpp" />
+    <ClCompile Include="AssetBuild\glTFLoader.cpp" />
+    <ClCompile Include="AssetBuild\IndexOptimizePostTransform.cpp" />
+    <ClCompile Include="Scene\InstanceResourceManager.cpp" />
+    <ClCompile Include="Scene\LightManager.cpp" />
+    <ClCompile Include="VirtualTexture\MaterialBindingTable.cpp" />
+    <ClCompile Include="AssetBuild\MeshConvert.cpp" />
+    <ClCompile Include="AssetBuild\MeshletBuilder.cpp" />
+    <ClCompile Include="Scene\Model.cpp" />
+    <ClCompile Include="AssetBuild\ModelConvert.cpp" />
+    <ClCompile Include="Scene\ModelInstanceManager.cpp" />
+    <ClCompile Include="Scene\ModelLoader.cpp" />
+    <ClCompile Include="Scene\ParticleEffects.cpp" />
+    <ClCompile Include="Scene\Renderer.cpp" />
+    <ClCompile Include="VirtualTexture\SparseTexture.cpp" />
+    <ClCompile Include="AssetBuild\TextureConvert.cpp" />
+    <ClCompile Include="VirtualTexture\TextureFeedback.cpp" />
+    <ClCompile Include="VirtualTexture\TextureStreaming.cpp" />
+    <ClCompile Include="VSM\VirtualShadowMap.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />
-    <None Include="Shaders\BuildVsmCullDispatchArgs.slang" />
-    <None Include="Shaders\BuildVsmPageFlags.slang" />
-    <None Include="Shaders\BuildVsmPhysicalPageRenderData.slang" />
-    <None Include="Shaders\BuildVsmRasterDispatchArgs.slang" />
-    <None Include="Shaders\ClearVsmPhysicalPage.slang" />
-    <None Include="Shaders\BindlessIndices.h.slang" />
-    <None Include="Shaders\CullCommon.slang" />
-    <None Include="Shaders\FillLightGrid.slang" />
-    <None Include="Shaders\CommonResources.slang" />
-    <None Include="Shaders\DAGCull.slang" />
-    <None Include="Shaders\DeferredLighting.slang" />
-    <None Include="Shaders\GBufferCommon.h.slang" />
-    <None Include="Shaders\GeometryCommon.slang" />
-    <None Include="Shaders\InstanceCull.slang" />
-    <None Include="Shaders\LightGrid.h.slang" />
-    <None Include="Shaders\LightingCommon.h.slang" />
-    <None Include="Shaders\MarkVsmPages.slang" />
-    <None Include="Shaders\MeshBufferGen.slang" />
-    <None Include="Shaders\ExportDepth.slang" />
-    <None Include="Shaders\ResolveVBufferToGBuffer.slang" />
-    <None Include="Shaders\ObjectVelocity.slang" />
-    <None Include="Shaders\ObjectMotionShared.h.slang" />
-    <None Include="Shaders\Skybox.slang" />
-    <None Include="Shaders\VBufferMesh.slang" />
-    <None Include="Shaders\ViewCommon.h.slang" />
-    <None Include="Shaders\ViewMode.h.slang" />
-    <None Include="Shaders\VirtualShadowMap.h.slang" />
-    <None Include="Shaders\VsmCull.h.slang" />
-    <None Include="Shaders\VsmStreaming.h.slang" />
-    <None Include="Shaders\VsmDAGCull.slang" />
-    <None Include="Shaders\VsmEvictionSort.slang" />
-    <None Include="Shaders\VsmCacheInvalidation.slang" />
-    <None Include="Shaders\VsmInstanceCull.slang" />
-    <None Include="Shaders\VsmRaster.slang" />
-    <None Include="Shaders\VsmResidency.slang" />
-    <None Include="Shaders\VsmSampling.h.slang" />
-    <None Include="Shaders\VsmScreenRayTrace.h.slang" />
-    <None Include="Shaders\VsmPageManagement.slang" />
-    <None Include="Shaders\VsmSmrt.h.slang" />
-    <None Include="Shaders\VsmSmrtDirectional.h.slang" />
-    <None Include="Shaders\WaveUtil.h.slang" />
+    <None Include="Shaders\VSM\BuildVsmCullDispatchArgs.slang" />
+    <None Include="Shaders\VSM\BuildVsmPageFlags.slang" />
+    <None Include="Shaders\VSM\BuildVsmPhysicalPageRenderData.slang" />
+    <None Include="Shaders\VSM\BuildVsmRasterDispatchArgs.slang" />
+    <None Include="Shaders\VSM\ClearVsmPhysicalPage.slang" />
+    <None Include="Shaders\Common\BindlessIndices.h.slang" />
+    <None Include="Shaders\Common\CullCommon.slang" />
+    <None Include="Shaders\Lighting\FillLightGrid.slang" />
+    <None Include="Shaders\Common\CommonResources.slang" />
+    <None Include="Shaders\VirtualGeometry\DAGCull.slang" />
+    <None Include="Shaders\Lighting\DeferredLighting.slang" />
+    <None Include="Shaders\Common\GBufferCommon.h.slang" />
+    <None Include="Shaders\Common\GeometryCommon.slang" />
+    <None Include="Shaders\VirtualGeometry\InstanceCull.slang" />
+    <None Include="Shaders\Lighting\LightGrid.h.slang" />
+    <None Include="Shaders\Lighting\LightingCommon.h.slang" />
+    <None Include="Shaders\VSM\MarkVsmPages.slang" />
+    <None Include="Shaders\VirtualGeometry\MeshBufferGen.slang" />
+    <None Include="Shaders\VirtualGeometry\ExportDepth.slang" />
+    <None Include="Shaders\VirtualGeometry\ResolveVBufferToGBuffer.slang" />
+    <None Include="Shaders\VirtualGeometry\ObjectVelocity.slang" />
+    <None Include="Shaders\Common\ObjectMotionShared.h.slang" />
+    <None Include="Shaders\Lighting\Skybox.slang" />
+    <None Include="Shaders\VirtualGeometry\VBufferMesh.slang" />
+    <None Include="Shaders\Common\ViewCommon.h.slang" />
+    <None Include="Shaders\Common\ViewMode.h.slang" />
+    <None Include="Shaders\VSM\VirtualShadowMap.h.slang" />
+    <None Include="Shaders\VSM\VsmCull.h.slang" />
+    <None Include="Shaders\VSM\VsmStreaming.h.slang" />
+    <None Include="Shaders\VSM\VsmDAGCull.slang" />
+    <None Include="Shaders\VSM\VsmEvictionSort.slang" />
+    <None Include="Shaders\VSM\VsmCacheInvalidation.slang" />
+    <None Include="Shaders\VSM\VsmInstanceCull.slang" />
+    <None Include="Shaders\VSM\VsmRaster.slang" />
+    <None Include="Shaders\VSM\VsmResidency.slang" />
+    <None Include="Shaders\VSM\VsmSampling.h.slang" />
+    <None Include="Shaders\VSM\VsmScreenRayTrace.h.slang" />
+    <None Include="Shaders\VSM\VsmPageManagement.slang" />
+    <None Include="Shaders\VSM\VsmSmrt.h.slang" />
+    <None Include="Shaders\VSM\VsmSmrtDirectional.h.slang" />
+    <None Include="Shaders\Common\WaveUtil.h.slang" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
