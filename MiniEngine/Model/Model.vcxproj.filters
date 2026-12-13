@@ -161,7 +161,7 @@
     <ClInclude Include="TextureStreaming.h">
       <Filter>Source Files</Filter>
     </ClInclude>
-    <ClInclude Include="json.hpp">
+    <ClInclude Include="..\ThirdParty\nlohmann\json.hpp">
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="ParticleEffects.h">

@@ -158,7 +158,7 @@ git -C MiniEngine/SceneViewer/Assets/bistro-metalrough lfs pull
 
 ### Build
 
-1. Open `MiniEngine/SceneViewer/SceneViewer.sln`
+1. Open `Nyx.sln` (or `MiniEngine/SceneViewer/SceneViewer.sln`)
 2. Select `Release | Windows` (builds x64 binaries)
 3. Build and run `SceneViewer`
 
@@ -298,7 +298,7 @@ The retry budget and pending/retried page counts are available under
 - Shader language/compiler frontend: **Slang** ([bundled version](MiniEngine/ThirdParty/Slang/NyxSlangSdk.props))
 - DXIL compiler backend: **DXC** ([bundled version and channel](MiniEngine/ThirdParty/DXC/NyxDxcSdk.props))
 - Shader Model: **6.6**
-- Agility SDK package: `Microsoft.Direct3D.D3D12 1.616.1`
+- Agility SDK package: `Microsoft.Direct3D.D3D12 1.621.0`
 - Meshlet defaults: max vertices **64**, max triangles **84**, group size **32**, BVH node children **8**
 
 ## Repository Layout
@@ -327,7 +327,7 @@ The retry budget and pending/retried page counts are available under
 - [imgui](https://github.com/ocornut/imgui)
 - [Slang](https://github.com/shader-slang/slang)
 - [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)
-- [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.616.1) and [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/)
+- [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0) and [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/)
 - [Intel XeGTAO](https://github.com/GameTechDev/XeGTAO) and [Intel TAA](https://github.com/GameTechDev/TAA)
 - GT7 Tone Mapping (Polyphony Digital, SIGGRAPH 2025)
 - Inspiration references: [nanite-webgpu](https://github.com/Scthe/nanite-webgpu), [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters)

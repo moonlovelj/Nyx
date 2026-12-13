@@ -14,11 +14,20 @@
 **/.idea
 
 *.hlsl.h
-**/Build_VS16
+**/Build_VS*
 **/Build
 
 *.vcxproj.user
+*.user
+*.suo
+*.VC.db*
+*.shader_inc
+*.vspscc
+*.opensdf
+*.sdf
 *.opendb
+*.cache
+*.log
 *.dds.nyxcache
 
 # Local experiments, packaging output, and scratch files.

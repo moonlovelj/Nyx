@@ -13,7 +13,7 @@ under their own licenses.
 | [meshoptimizer](https://github.com/zeux/meshoptimizer) | MIT | [LICENSE.md](MiniEngine/ThirdParty/meshoptimizer/LICENSE.md) |
 | [LZ4](https://github.com/lz4/lz4) | BSD 2-Clause | [LICENSE](MiniEngine/ThirdParty/lz4/LICENSE) |
 | [cgltf](https://github.com/jkuhlmann/cgltf) | MIT | [LICENSE](MiniEngine/ThirdParty/cgltf/LICENSE) |
-| [nlohmann/json](https://github.com/nlohmann/json) | MIT; embedded notices retained | [json.hpp](MiniEngine/Model/json.hpp) |
+| [nlohmann/json](https://github.com/nlohmann/json) | MIT; embedded notices retained | [json.hpp](MiniEngine/ThirdParty/nlohmann/json.hpp) |
 | [Slang](https://github.com/shader-slang/slang) | Apache-2.0 WITH LLVM-exception | [LICENSE](MiniEngine/ThirdParty/Slang/LICENSE) |
 | [NVIDIA DLSS / NGX SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16), optional | NVIDIA RTX SDKs License | [LICENSE.txt](MiniEngine/ThirdParty/DLSS/LICENSE.txt) |
 | [DXC](https://github.com/microsoft/DirectXShaderCompiler) | MIT, LLVM/NCSA, Microsoft terms | [MIT](MiniEngine/ThirdParty/DXC/LICENSE-MIT.txt), [LLVM](MiniEngine/ThirdParty/DXC/LICENSE-LLVM.txt), [Microsoft](MiniEngine/ThirdParty/DXC/LICENSE-MS.txt) |
@@ -32,7 +32,7 @@ notices are available under `Packages/` after NuGet restore.
 | [DirectXMesh](https://github.com/microsoft/DirectXMesh) | [MIT](https://github.com/microsoft/DirectXMesh/blob/main/LICENSE) |
 | [DirectXMath](https://github.com/microsoft/DirectXMath), supplied by the Windows SDK | [MIT](https://github.com/microsoft/DirectXMath/blob/main/LICENSE) |
 | [zlib](https://zlib.net/) | zlib license, retained in the package's `zlib.h` |
-| [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/) | 1.0.210209001: Microsoft Software License Terms; 1.0.240308001: MIT. See each package's `license.txt`. |
+| [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/) | MIT; see the package's `license.txt` |
 | [D3D12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0) | Microsoft terms for the runtime (`LICENSE.txt`); MIT for code covered by `LICENSE-CODE.txt` |
 
 ## Adapted Rendering Code

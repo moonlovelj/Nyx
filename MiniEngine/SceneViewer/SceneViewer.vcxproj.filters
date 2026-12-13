@@ -19,26 +19,6 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <Image Include="Logo.png">
-      <Filter>Resource Files</Filter>
-    </Image>
-    <Image Include="Logo44.png">
-      <Filter>Resource Files</Filter>
-    </Image>
-    <Image Include="SmallLogo.png">
-      <Filter>Resource Files</Filter>
-    </Image>
-    <Image Include="SplashScreen.png">
-      <Filter>Resource Files</Filter>
-    </Image>
-    <Image Include="StoreLogo.png">
-      <Filter>Resource Files</Filter>
-    </Image>
-    <Image Include="WideLogo.png">
-      <Filter>Resource Files</Filter>
-    </Image>
-  </ItemGroup>
-  <ItemGroup>
     <None Include="packages.config" />
   </ItemGroup>
 </Project>

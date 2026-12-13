@@ -384,7 +384,7 @@ $extraFiles = @(
   "MiniEngine/ThirdParty/imgui/LICENSE.txt", "MiniEngine/ThirdParty/imgui/imstb_rectpack.h",
   "MiniEngine/ThirdParty/imgui/imstb_textedit.h", "MiniEngine/ThirdParty/imgui/imstb_truetype.h",
   "MiniEngine/ThirdParty/meshoptimizer/LICENSE.md", "MiniEngine/ThirdParty/lz4/LICENSE",
-  "MiniEngine/ThirdParty/cgltf/LICENSE", "MiniEngine/Model/json.hpp",
+  "MiniEngine/ThirdParty/cgltf/LICENSE", "MiniEngine/ThirdParty/nlohmann/json.hpp",
   "MiniEngine/ThirdParty/Slang/LICENSE",
   "MiniEngine/ThirdParty/DXC/LICENSE-MIT.txt",
   "MiniEngine/ThirdParty/DXC/LICENSE-LLVM.txt",
@@ -409,7 +409,7 @@ foreach ($sdkRoot in @($slangRoot, $dxcRoot)) {
   }
 }
 Copy-PayloadFile -Source (Join-Path $assetSourceRoot "bistro-metalrough\LICENSE") -RelativePath "Assets\bistro-metalrough\LICENSE"
-foreach ($dependencyName in @("directxmesh_desktop_win10.2024.10.29.1", "directxtex_desktop_win10.2024.10.29.1", "Microsoft.Direct3D.D3D12.1.621.0", "WinPixEventRuntime.1.0.210209001", "zlib-msvc-x64.1.2.11.8900")) {
+foreach ($dependencyName in @("directxmesh_desktop_win10.2024.10.29.1", "directxtex_desktop_win10.2024.10.29.1", "Microsoft.Direct3D.D3D12.1.621.0", "WinPixEventRuntime.1.0.240308001", "zlib-msvc-x64.1.2.11.8900")) {
   $dependencyRoot = Join-Path $repoRoot "Packages\$dependencyName"
   $notices = @(Get-ChildItem -LiteralPath $dependencyRoot -Recurse -File | Where-Object { $_.Name -match '(?i)^(license|notice|copying|copyright)' -or $_.Name -eq 'zlib.h' })
   foreach ($notice in $notices) {
