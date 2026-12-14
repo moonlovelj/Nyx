@@ -18,12 +18,13 @@ param(
   [string]$DistDir = "dist",
   [string]$PackageName = "Nyx-SceneViewer-win64",
   [string]$Version = "",
-  [string]$EnvironmentMap = "golden_gate_hills_4k.dds",
+  [string]$EnvironmentMap = "a_small_rural_road_4k.dds",
   [string]$VCRedistRoot = "",
   [switch]$IncludeSymbols,
   [switch]$ValidationBuild,
   [switch]$NoTimestamp,
-  [switch]$KeepStaging
+  [switch]$KeepStaging,
+  [switch]$AllowDirty
 )
 
 Set-StrictMode -Version Latest
@@ -165,7 +166,7 @@ $sourceCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw "Could not determine the source commit." }
 $sourceChanges = @(& git -C $repoRoot diff HEAD --name-only --ignore-submodules=untracked -- MiniEngine)
 if ($LASTEXITCODE -ne 0) { throw "Could not check renderer source changes." }
-if ($sourceChanges.Count -ne 0 -and -not $ValidationBuild) {
+if ($sourceChanges.Count -ne 0 -and -not $ValidationBuild -and -not $AllowDirty) {
   throw "Commit renderer source changes before packaging a release."
 }
 if ($ValidationBuild) {
@@ -389,6 +390,7 @@ $extraFiles = @(
   "MiniEngine/ThirdParty/DXC/LICENSE-MIT.txt",
   "MiniEngine/ThirdParty/DXC/LICENSE-LLVM.txt",
   "MiniEngine/ThirdParty/DXC/LICENSE-MS.txt",
+  "MiniEngine/ThirdParty/D3D12MA/LICENSE.txt",
   "MiniEngine/Core/PostProcess/XeGTAO.cpp", "MiniEngine/SceneViewer/Assets/bistro-metalrough/LICENSE"
 )
 foreach ($name in $extraFiles) {
@@ -461,7 +463,6 @@ DLAA/DLSS require a compatible NVIDIA RTX GPU and driver.
 DLSS derives render size; other modes render at display size. Disable diagnostics when profiling.
 
 Source and documentation: https://github.com/moonlovelj/Nyx
-Zorah demo: https://www.youtube.com/watch?v=4YmfQTLy4jc
 Bistro source: https://github.com/moonlovelj/bistro-metalrough
 Source commit: $sourceCommit
 See LICENSE, THIRD_PARTY_NOTICES.md, and the included component licenses.
