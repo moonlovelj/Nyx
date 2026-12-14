@@ -10,17 +10,17 @@
 [![DLSS](https://img.shields.io/badge/Upscaling-DLSS%20%2F%20DLAA-76B900?logo=nvidia)](docs/Usage.md#controls--runtime-ui)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[▶ Watch Demo](https://www.youtube.com/watch?v=4YmfQTLy4jc) · [⬇ Latest Release](https://github.com/moonlovelj/Nyx/releases/latest) · [Showcase](#showcase) · [Pipeline](#pipeline-overview) · [Quick Start](#quick-start) · [Architecture](docs/Architecture.md)
+[▶ Watch Demo](https://youtu.be/qEDjjx6uO6U) · [⬇ Latest Release](https://github.com/moonlovelj/Nyx/releases/latest) · [Showcase](#showcase) · [Pipeline](#pipeline-overview) · [Quick Start](#quick-start) · [Architecture](docs/Architecture.md)
 
 <br>
 
-<a href="https://www.youtube.com/watch?v=4YmfQTLy4jc">
-  <img src="Images/Zorah/Lit.avif" alt="NVIDIA Zorah Textured rendered in Nyx at 4K HDR10" width="100%">
+<a href="https://youtu.be/qEDjjx6uO6U">
+  <img src="Images/Zorah/Lit.avif" alt="NVIDIA Zorah Textured rendered in Nyx at 4K" width="100%">
 </a>
 
 <sub>
-<b>NVIDIA Zorah (Textured)</b> — <b>3.31B unique / 7.34B instanced triangles</b> · <b>4,418 textures</b> · <b>130.8 GB</b> streamed on demand in <b>~7.8 GB VRAM</b> at <b>85+ FPS (4K DLSS Quality, HDR10)</b>.<br>
-Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUPER (16 GB) · <a href="Images/Zorah/Lit.avif">View 4K HDR10 AVIF</a> · <a href="https://www.youtube.com/watch?v=4YmfQTLy4jc">Watch on YouTube</a>
+<b>NVIDIA Zorah (Textured)</b> — <b>3.31B unique / 7.34B instanced triangles</b> · <b>4,418 textures</b> · <b>130.8 GB</b> streamed on demand in <b>~7.8 GB VRAM</b> at <b>40–60 FPS (up to 80 FPS, 4K DLSS Quality, HDR10)</b>.<br>
+Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUPER (16 GB) · <a href="Images/Zorah/Lit.avif">View 4K AVIF</a> · <a href="https://youtu.be/qEDjjx6uO6U">Watch on YouTube</a>
 </sub>
 
 </div>
@@ -46,23 +46,25 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 
 | Unique Triangles | Instanced Triangles | Materials / Textures | Streamed Disk Cache (`.mini` + `.nyxvt`) | 4K Runtime (RTX 4070 Ti SUPER) |
 | ---: | ---: | ---: | ---: | ---: |
-| **3,310,614,344** | **7,343,389,620** | **1,514** / **4,418** | **130.8 GB** (`71.9 GB` + `58.8 GB`) | **85–100 FPS** · **5.9–10.0 GB VRAM** |
+| **3,310,614,344** | **7,343,389,620** | **1,514** / **4,418** | **130.8 GB** (`71.9 GB` + `58.8 GB`) | **40–60 FPS** (up to 80) · **5.9–10.0 GB VRAM** |
 
-*Six visualization modes captured from the exact same pixel-locked 4K HDR camera:*
+▶ **Walkthroughs:** [Zorah Textured (YouTube)](https://youtu.be/qEDjjx6uO6U) · [Zorah Untextured — 18.9B Instanced Tris, 90–110 FPS (YouTube)](https://youtu.be/Dmw5AwuPuoE)
+
+*Six visualization modes captured from the exact same pixel-locked 4K camera:*
 
 <a href="Images/Zorah/Zorah_Merge.avif">
-  <img src="Images/Zorah/Zorah_Merge_Compress.avif" alt="Six pixel-locked 4K HDR10 views of Zorah Textured: Lit, Meshlet LOD, Meshlet ID, Triangle, VSM Clipmap Level, and VSM Page Cache" width="100%">
+  <img src="Images/Zorah/Zorah_Merge_Compress.avif" alt="Six pixel-locked 4K views of Zorah Textured: Lit, Meshlet LOD, Meshlet ID, Triangle, VSM Clipmap Level, and VSM Page Cache" width="100%">
 </a>
 
 <p align="center">
-  <b>4K HDR10 Views:</b>
+  <b>4K Views:</b>
   <a href="Images/Zorah/Lit.avif">Lit</a> ·
   <a href="Images/Zorah/LOD.avif">Meshlet LOD</a> ·
   <a href="Images/Zorah/Meshlet.avif">Meshlet ID</a> ·
   <a href="Images/Zorah/Triangle.avif">Triangle</a> ·
   <a href="Images/Zorah/VSMClip.avif">VSM Clipmap</a> ·
   <a href="Images/Zorah/VSMPage.avif">VSM Page Cache</a> ·
-  <a href="Images/Zorah/Zorah_Merge.avif"><b>Full 7680 × 2880 HDR Mosaic</b></a>
+  <a href="Images/Zorah/Zorah_Merge.avif"><b>Full 7680 × 2880 Mosaic</b></a>
 </p>
 
 <table>
@@ -73,7 +75,7 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 </table>
 
 <details>
-<summary><b>More Zorah Textured 4K HDR10 views (3 additional captures)</b></summary>
+<summary><b>More Zorah Textured views (3 additional captures)</b></summary>
 <br>
 <table>
   <tr>
@@ -90,10 +92,12 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 
 | Unique / Instanced Triangles | Materials / Textures | Streamed Disk Cache | 4K Runtime (RTX 4070 Ti SUPER) |
 | ---: | ---: | ---: | ---: |
-| **1.75M** / **4.21M** | **254** / **573** | **1.43 GB** (`55.5 MB` `.mini` + `1.37 GB` `.nyxvt`) | **103–123 FPS** · **~2.3 GB VRAM** |
+| **1.75M** / **4.21M** | **254** / **573** | **1.43 GB** (`55.5 MB` `.mini` + `1.37 GB` `.nyxvt`) | **90–110 FPS** · **~2.3 GB VRAM** |
+
+▶ **Walkthrough:** [Watch Bistro on YouTube](https://youtu.be/uQAsROciOqk)
 
 <a href="Images/Bistro/main.avif">
-  <img src="Images/Bistro/main.avif" alt="Bistro rendered in Nyx at 4K HDR10: Le Petit Coin frontage, Vespa, and sunlit Parisian street" width="100%">
+  <img src="Images/Bistro/main.avif" alt="Bistro rendered in Nyx at 4K: Le Petit Coin frontage, Vespa, and sunlit Parisian street" width="100%">
 </a>
 
 <table>
@@ -104,7 +108,7 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 </table>
 
 <details>
-<summary><b>More Bistro 4K HDR10 views (3 additional captures)</b></summary>
+<summary><b>More Bistro views (3 additional captures)</b></summary>
 <br>
 <table>
   <tr>

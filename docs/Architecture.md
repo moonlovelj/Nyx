@@ -1,5 +1,7 @@
 # Nyx Architecture & Technical Reference
 
+[← Back to README](../README.md) · [Build, Run & Usage Guide](Usage.md)
+
 This document details Nyx's rendering pipeline, offline asset formats, GPU-driven streaming architecture, and memory management design.
 
 ## Frame Pipeline
@@ -70,7 +72,7 @@ flowchart LR
 
 ## Shader Toolchain
 
-- **Model Shaders (`MiniEngine/Model/Shaders/*.slang`)**: Compiled at runtime to **Shader Model 6.6 DXIL** via bundled **Slang** and **DXC**. Slang reflection generates root signatures and binds parameters by name (`ProgramManager` / `ProgramBinder`).
+- **Model Shaders (`MiniEngine/Model/Shaders/**/*.slang`)**: Compiled at runtime to **Shader Model 6.6 DXIL** via bundled **Slang** and **DXC**. Slang reflection generates root signatures and binds parameters by name (`ProgramManager` / `ProgramBinder`).
 - **Core Post-Process Shaders (`MiniEngine/Core/Shaders/*.hlsl`)**: Compiled offline during MSBuild via `FxCompile` (`-HV 2021`).
 - Packaged builds resolve shaders from their bundled `MiniEngine` tree; local builds fall back to the repository source tree.
 
@@ -82,12 +84,7 @@ flowchart LR
 | --- | --- |
 | Language / API | C++20 · DirectX 12 (Right-handed coordinate convention) |
 | Shader Pipeline | Runtime Slang ([version](../MiniEngine/ThirdParty/Slang/NyxSlangSdk.props)) + DXC ([version](../MiniEngine/ThirdParty/DXC/NyxDxcSdk.props)) · SM 6.6 |
-| D3D12 Agility SDK | See `MiniEngine/Core/packages.config` & `D3D12SDKVersion` in `SceneViewer/Main.cpp` |
-| GPU Memory | D3D12MA pooled allocator + shared VG/VT pressure controller |
-| Meshlet Defaults | Max 64 vertices · Max 84 triangles · Group size 32 · 8-way BVH |
-| Geometry Compression | `D3D12_VERTEX_FORMAT_COMPRESSED1` positions + compressed attributes + LZ4 pages |
-| G-Buffer Layout | Compact 96 bpp (octahedral normals + sRGB base color) |
-| VG Streaming | 256 KB pages · 32 MB chunks · GPU relocation & sparse-chunk draining |
-| VT Streaming | `.nyxvt` BC6H/BC7 · Tiled Resources + Sampler Feedback · GPU `CopyTiles` compaction |
-| Shadow Maps | Directional VSM clipmaps · 8192×4096 pool (2,048 pages) · GPU LRU · SMRT |
-| Reconstruction / Tone Map | NVIDIA DLSS / DLAA (with TAA fallback) · GT7 HDR Tone Mapping |
+| D3D12 Agility SDK | [packages.config](../MiniEngine/Core/packages.config) · `D3D12SDKVersion` in [Main.cpp](../MiniEngine/SceneViewer/Main.cpp) |
+| Geometry Limits | Max 64 vertices · Max 84 triangles · Group size 32 · 8-way BVH · 256 KB LZ4 pages / 32 MB chunks |
+| G-Buffer & VSM Pool | 96 bpp G-Buffer (octahedral normals + sRGB base color) · 8192×4096 VSM pool (2,048 128×128 pages) |
+| Reconstruction / Tone Map | NVIDIA DLSS / DLAA (TAA fallback) · Intel XeGTAO · GT7 HDR Tone Mapping |

@@ -1,5 +1,7 @@
 # Build, Run & Usage Guide
 
+[← Back to README](../README.md) · [Architecture & Technical Reference](Architecture.md)
+
 ## System Requirements
 
 - **OS**: Windows 10 / 11 (x64)
@@ -108,7 +110,7 @@ Run from `MiniEngine\Build\x64\Release\Output\SceneViewer\`:
 
 ```text
 Nyx/
-├── Nyx.sln                        # Root solution (Core, Model, SceneViewer)
+├── Nyx.sln                        # Root solution (Core, Model, SceneViewer, Tests)
 ├── MiniEngine/
 │   ├── Core/                      # DX12 RHI, D3D12MA memory, Slang compiler, post-processing, AA/DLSS
 │   │   ├── Framework/             # Application loop, display, camera, input, profiling, ImGui
@@ -125,6 +127,7 @@ Nyx/
 │   │   ├── Shared/                # CPU/GPU shared structs & vertex/attribute compression codecs
 │   │   └── Shaders/               # Runtime-compiled Slang SM 6.6 shaders
 │   ├── SceneViewer/               # Main interactive viewer application & sample assets
+│   ├── Tests/                     # Unit & subsystem tests
 │   ├── ThirdParty/                # Slang, DXC, D3D12MA, DLSS, meshoptimizer, lz4, cgltf, imgui
 │   └── Tools/                     # D3D12MA visualizer, Mitsuba validation, texture tools
 ├── Scripts/                       # Release packaging & bundled SDK update scripts
