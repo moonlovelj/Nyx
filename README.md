@@ -19,7 +19,7 @@
 </a>
 
 <sub>
-<b>NVIDIA Zorah (Textured)</b> — <b>3.31B unique / 7.34B instanced triangles</b> · <b>4,418 textures</b> · <b>130.8 GB</b> streamed on demand in <b>~7.8 GB VRAM</b> at <b>40–60 FPS (up to 80 FPS, 4K DLSS Quality, HDR10)</b>.<br>
+<b>NVIDIA Zorah (Textured)</b> — <b>3.31B unique / 18.93B instanced triangles</b> · <b>4,418 textures</b> · <b>130.7 GiB</b> streamed on demand in <b>~7.8 GB VRAM</b> at <b>40–60 FPS (up to 80 FPS, 4K DLSS Quality, HDR10)</b>.<br>
 Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUPER (16 GB) · <a href="Images/Zorah/Lit.avif">View 4K AVIF</a> · <a href="https://youtu.be/qEDjjx6uO6U">Watch on YouTube</a>
 </sub>
 
@@ -31,10 +31,10 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 
 | Subsystem | Key Capabilities |
 | --- | --- |
-| **Virtualized Geometry** | Continuous meshlet LOD DAG/BVH · Indirect `DispatchMesh` · Two-pass HZB occlusion culling · `D3D12_VERTEX_FORMAT_COMPRESSED1` positions & compressed attributes · 256 KB LZ4 pages in 32 MB chunks with GPU page relocation & sparse-chunk draining |
-| **Virtual Texturing** | Scene-wide `.nyxvt` BC6H/BC7 tiled mip container · D3D12 Tiled Resources + Sampler Feedback · Zero-allocation tile I/O · Two-frame GPU `CopyTiles` heap compaction · Automatic resident fallback |
-| **Virtual Shadow Maps** | Camera-centered directional clipmaps · 8192×4096 physical page pool (2,048 pages) · Persistent GPU LRU caching · Dynamic-object invalidation · Two-pass HZB multi-view culling · Streaming-aware shadow refresh · Directional SMRT soft shadows |
-| **Modern DX12 Pipeline** | Visibility buffer → compact **96 bpp G-Buffer** · Runtime **Slang + DXC** SM 6.6 compilation & reflection binding · **D3D12MA** pooled VRAM with shared VG/VT pressure & adaptive LOD/Mip bias · XeGTAO · NVIDIA DLSS/DLAA · GT7 HDR tone mapping |
+| **Virtualized Geometry** | Continuous meshlet LOD DAG/BVH · 2-pass HZB culling & 64-bit atomic VisBuffer · `COMPRESSED1` positions & packed attributes · 256 KiB LZ4 pages / 32 MiB chunks with GPU relocation |
+| **Virtual Texturing** | LZ4-compressed `.nyxvt` (BC6H/BC7) · D3D12 Tiled Resources + Sampler Feedback · 64 KiB tiles / 64 MiB heaps · Zero-alloc I/O & two-frame `CopyTiles` compaction |
+| **Virtual Shadow Maps** | 16-level 16K² directional clipmaps · 8192×4096 physical pool (2,048 pages) · GPU LRU cache & dynamic invalidation · VG/VT streaming-aware refresh · Directional SMRT |
+| **Modern DX12 Pipeline** | Compact **96 bpp G-Buffer** · Runtime **Slang + DXC** (SM 6.6) · **D3D12MA** pooled VRAM & shared VG/VT pressure control · XeGTAO & HDRI IBL · DLSS/DLAA · GT7 HDR |
 
 ---
 
@@ -42,13 +42,14 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 
 *All screenshots below are UI-free **4K 10-bit HDR10 (Rec.2020 PQ) AVIF** captures taken after streaming stabilizes (`IO = 0`, `LOD 1.00x`, `Mip +0.00`).*
 
-### NVIDIA Zorah (Textured) — 7.34 Billion Instanced Triangles
+### NVIDIA Zorah (Textured) — 18.93 Billion Instanced Triangles
 
 | Unique Triangles | Instanced Triangles | Materials / Textures | Streamed Disk Cache (`.mini` + `.nyxvt`) | 4K Runtime (RTX 4070 Ti SUPER) |
 | ---: | ---: | ---: | ---: | ---: |
-| **3,310,614,344** | **7,343,389,620** | **1,514** / **4,418** | **130.8 GB** (`71.9 GB` + `58.8 GB`) | **40–60 FPS** (up to 80) · **5.9–10.0 GB VRAM** |
+| **3,310,614,344** | **18,930,392,835** | **1,514** / **4,418** | **130.7 GiB** (`71.9 GiB` + `58.8 GiB`) | **40–60 FPS** (up to 80) · **5.9–10.0 GB VRAM** |
 
-▶ **Walkthroughs:** [Zorah Textured (YouTube)](https://youtu.be/qEDjjx6uO6U) · [Zorah Untextured — 18.9B Instanced Tris, 90–110 FPS (YouTube)](https://youtu.be/Dmw5AwuPuoE)
+▶ **Walkthroughs:** [Zorah Textured (YouTube)](https://youtu.be/qEDjjx6uO6U) · [Zorah Untextured — 1.63B Unique / 18.94B Instanced Tris, 90–110 FPS, ~3 GB VRAM (YouTube)](https://youtu.be/Dmw5AwuPuoE)  
+⬇ **Scenes:** [Zorah Textured (v1)](https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_textured_public.v1.7z) · [Zorah Untextured (v2)](https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_main_public.v2.gltf.7z) · [NVIDIA Upstream Index](https://github.com/nvpro-samples/vk_lod_clusters/blob/main/docs/scenes.md#zorah-demo-scene) · **[Setup Guide](docs/Usage.md#preparing-nvidia-zorah-scenes)**
 
 *Six visualization modes captured from the exact same pixel-locked 4K camera:*
 
@@ -92,7 +93,7 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 
 | Unique / Instanced Triangles | Materials / Textures | Streamed Disk Cache | 4K Runtime (RTX 4070 Ti SUPER) |
 | ---: | ---: | ---: | ---: |
-| **1.75M** / **4.21M** | **254** / **573** | **1.43 GB** (`55.5 MB` `.mini` + `1.37 GB` `.nyxvt`) | **90–110 FPS** · **~2.3 GB VRAM** |
+| **1.75M** / **4.21M** | **254** / **573** | **1.43 GiB** (`55.6 MiB` `.mini` + `1.37 GiB` `.nyxvt`) | **90–110 FPS** · **~2.3 GB VRAM** |
 
 ▶ **Walkthrough:** [Watch Bistro on YouTube](https://youtu.be/uQAsROciOqk)
 
@@ -125,30 +126,40 @@ Captured on Intel Core i7-14700KF · 48 GB RAM · NVIDIA GeForce RTX 4070 Ti SUP
 
 ```mermaid
 flowchart LR
-    A[Instance & DAG<br/>BVH Culling] --> B[2-Pass Visibility<br/>DispatchMesh + HZB]
-    B --> C[VSM Page Request<br/>& GPU LRU Alloc]
-    C --> D[VisBuffer Resolve<br/>96 bpp G-Buffer]
-    D --> E[Multi-View VSM<br/>Depth + HZB]
-    E --> F[XeGTAO + Deferred<br/>Lighting & SMRT]
-    F --> G[Motion Vectors<br/>DLSS / TAA + GT7 HDR]
-    B -.-> H[VG Streaming<br/>256 KB LZ4 Pages]
-    D -.-> I[VT Streaming<br/>Sampler Feedback]
+    VIS["2-Pass HZB Visibility<br/>DAG Cull · Alpha-Test · VisBuffer"]
+
+    VIS --> GBUF["VisBuffer Resolve<br/>96 bpp G-Buffer"]
+    VIS --> VSM["Directional VSM<br/>LRU · Alpha-Test · HZB Depth"]
+
+    GBUF --> GTAO["XeGTAO<br/>Ambient Occlusion"]
+    GTAO --> LIGHT["Deferred PBR Lighting<br/>SMRT · IBL · Skybox"]
+    VSM ---> LIGHT
+
+    LIGHT --> RECON["Motion Vectors<br/>DLSS / DLAA / TAA"]
+    RECON --> POST["Auto-Exposure · Bloom<br/>GT7 Tone Map · HDR10"]
+
+    VIS -.-> VT["VT Streaming (.nyxvt)<br/>Sampler Feedback · CopyTiles"]
+    GBUF -.-> VT
+    VSM -.-> VT
+
+    VIS -.-> VG["VG Streaming (.mini)<br/>256 KiB LZ4 · Relocation"]
+    VSM -.-> VG
 ```
 
-Built on Microsoft MiniEngine (right-handed DX12 path) with runtime **Slang + DXC** shader compilation and reflection-driven root signatures.  
-→ See **[Architecture & Technical Reference](docs/Architecture.md)** for full details on offline `.mini`/`.nyxvt` compilation, compression codecs, GPU heap compaction, shared VRAM pressure governance, and VSM streaming refresh.
+Built on Microsoft MiniEngine (right-handed DX12) with runtime **Slang + DXC** shader compilation and reflection-driven binding.  
+→ See **[Architecture & Technical Reference](docs/Architecture.md)** for `.mini`/`.nyxvt` formats, codecs, heap compaction, VRAM governance, and VSM refresh.
 
 ---
 
 ## Quick Start
 
-### Run Prebuilt Release
+### Prebuilt Release
 
-Download the Windows x64 archive from the [latest release](https://github.com/moonlovelj/Nyx/releases/latest), extract it, and run `LaunchBistro.cmd`.
+Download the Windows x64 archive from [Releases](https://github.com/moonlovelj/Nyx/releases/latest), extract it, and run `LaunchBistro.cmd`.
 
 ### Build from Source
 
-Requires Windows 10/11, Visual Studio 2022 (C++ desktop workload), Git LFS, and a DX12 Mesh Shader / SM 6.6 GPU. Slang and DXC are bundled offline.
+Requires Windows 10/11 (x64), Visual Studio 2022 (C++ desktop workload), Git LFS, and a DX12 Mesh Shader / SM 6.6 GPU. Slang and DXC are bundled offline.
 
 ```powershell
 git lfs install
@@ -156,28 +167,32 @@ git clone --recurse-submodules https://github.com/moonlovelj/Nyx.git
 cd Nyx
 ```
 
-Open **`Nyx.sln`**, select **`Release | Windows`** (x64), and build **`SceneViewer`** (or via MSBuild: `msbuild MiniEngine\SceneViewer\SceneViewer.sln /p:Configuration=Release /p:Platform=Windows /m`).
+- **Visual Studio**: Open `Nyx.sln`, select **`Release | Windows`** (x64), and build **`SceneViewer`**.
+- **CLI**: Run `nuget restore Nyx.sln`, then `msbuild Nyx.sln /t:SceneViewer /p:Configuration=Release /p:Platform=Windows /m`.
 
 ### Run Showcase Scenes
 
-From `MiniEngine\Build\x64\Release\Output\SceneViewer\`:
+Place external scenes under `MiniEngine\SceneViewer\Assets\` (`SceneViewer` auto-detects `MiniEngine\SceneViewer\` as its resource root):
 
 ```powershell
-# Included Bistro scene (via submodule)
-.\SceneViewer.exe -model .\Assets\bistro-metalrough\bistro_metalrough.gltf
+# Bistro (included via submodule)
+.\MiniEngine\Build\x64\Release\Output\SceneViewer\SceneViewer.exe -model Assets\bistro-metalrough\bistro_metalrough.gltf
 
-# NVIDIA Zorah Textured (downloaded separately into Assets\zorah_textured_public.v1\)
-.\SceneViewer.exe -model .\Assets\zorah_textured_public.v1\zorah_textured_public.v1.dds.gltf
+# Zorah Untextured — 1.63B unique / 18.94B instanced tris
+.\MiniEngine\Build\x64\Release\Output\SceneViewer\SceneViewer.exe -model Assets\zorah_main_public.v2.gltf\zorah_main_public.v2.gltf
+
+# Zorah Textured — 3.31B unique / 18.93B instanced tris (requires one-time KTX2 -> DDS conversion)
+.\MiniEngine\Build\x64\Release\Output\SceneViewer\SceneViewer.exe -model Assets\zorah_textured_public.v1\zorah_textured_public.v1.dds.gltf
 ```
 
-Press **`Backspace`** for engine tuning & visualization modes (hold **`Alt`** to interact), **`WASD / QE`** + mouse to fly, and mouse wheel to scale speed.  
-→ See **[Build, Run & Usage Guide](docs/Usage.md)** for all CLI flags, DLSS options, and repository layout.
+**Controls:** `WASD / QE` + mouse to fly · `Left Shift` fine move · wheel speed · `Backspace` UI · hold `Alt` interact · `Esc` exit.  
+→ See **[Build, Run & Usage Guide](docs/Usage.md)** for [Zorah setup & conversion](docs/Usage.md#preparing-nvidia-zorah-scenes), CLI flags, DLSS options, and repository layout.
 
 ---
 
 ## Acknowledgements
 
-- **Scenes**: NVIDIA Zorah · [Bistro Metallic-Roughness](https://github.com/moonlovelj/bistro-metalrough) (based on Amazon Lumberyard Bistro)
+- **Scenes**: [NVIDIA Zorah](https://github.com/nvpro-samples/vk_lod_clusters/blob/main/docs/scenes.md#zorah-demo-scene) · [Bistro Metallic-Roughness](https://github.com/moonlovelj/bistro-metalrough) (based on Amazon Lumberyard Bistro)
 - **Foundation & SDKs**: [Microsoft MiniEngine](https://github.com/microsoft/DirectX-Graphics-Samples/tree/master/MiniEngine) · [DirectX 12 Agility SDK](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/) · [Slang](https://github.com/shader-slang/slang) · [DXC](https://github.com/microsoft/DirectXShaderCompiler) · [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) · [PIX Event Runtime](https://devblogs.microsoft.com/pix/winpixeventruntime/)
 - **Libraries**: [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) · [meshoptimizer](https://github.com/zeux/meshoptimizer) · [DirectXTex](https://github.com/microsoft/DirectXTex) · [DirectXMesh](https://github.com/microsoft/DirectXMesh) · [DirectXMath](https://github.com/microsoft/DirectXMath) · [lz4](https://github.com/lz4/lz4) · [cgltf](https://github.com/jkuhlmann/cgltf) · [Dear ImGui](https://github.com/ocornut/imgui) · [Intel XeGTAO](https://github.com/GameTechDev/XeGTAO) · [Intel TAA](https://github.com/GameTechDev/TAA)
 - **Research & Inspiration**: [Unreal Engine Nanite (SIGGRAPH 2021)](https://advances.realtimerendering.com/s2021/Karis_Nanite_SIGGRAPH_Advances_2021_final.pdf) · GT7 Tone Mapping (Polyphony Digital, SIGGRAPH 2025) · [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters) · [nanite-webgpu](https://github.com/Scthe/nanite-webgpu)

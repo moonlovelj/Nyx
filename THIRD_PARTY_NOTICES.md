@@ -56,6 +56,11 @@ These are used by separate utilities, rather than SceneViewer.
 [Bistro Metallic-Roughness](https://github.com/moonlovelj/bistro-metalrough):
 [MIT](MiniEngine/SceneViewer/Assets/bistro-metalrough/LICENSE), Copyright (c) 2023 NVIDIA GameWorks.
 
+External showcase datasets such as the [NVIDIA Zorah public glTF exports](https://github.com/nvpro-samples/vk_lod_clusters/blob/main/docs/scenes.md#zorah-demo-scene)
+(`zorah_main_public.v2.gltf` and `zorah_textured_public.v1`) are not distributed
+in this repository or prebuilt releases; when downloaded separately from NVIDIA,
+they are governed by the MIT `LICENSE` included in their respective archives.
+
 Scene assets and external datasets may have separate license and usage
 restrictions. Verify asset terms before redistribution.
 

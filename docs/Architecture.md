@@ -2,89 +2,81 @@
 
 [← Back to README](../README.md) · [Build, Run & Usage Guide](Usage.md)
 
-This document details Nyx's rendering pipeline, offline asset formats, GPU-driven streaming architecture, and memory management design.
-
 ## Frame Pipeline
 
 ```mermaid
 flowchart LR
-    A[Instance & DAG<br/>BVH Culling] --> B[2-Pass Visibility<br/>DispatchMesh + HZB]
-    B --> C[VSM Request<br/>& GPU LRU Alloc]
-    C --> D[VisBuffer Resolve<br/>96 bpp G-Buffer]
-    D --> E[Multi-View VSM<br/>Depth + HZB]
-    E --> F[XeGTAO + Deferred<br/>Lighting & SMRT]
-    F --> G[Motion Vectors<br/>DLSS / TAA + GT7 HDR]
-    B -.-> H[VG Page Requests<br/>Async I/O + LZ4]
-    D -.-> I[Sampler Feedback<br/>VT Tile Streaming]
+    VIS["2-Pass HZB Visibility<br/>DAG Cull · Alpha-Test · VisBuffer"]
+
+    VIS --> GBUF["VisBuffer Resolve<br/>96 bpp G-Buffer"]
+    VIS --> VSM["Directional VSM<br/>LRU · Alpha-Test · HZB Depth"]
+
+    GBUF --> GTAO["XeGTAO<br/>Ambient Occlusion"]
+    GTAO --> LIGHT["Deferred PBR Lighting<br/>SMRT · IBL · Skybox"]
+    VSM ---> LIGHT
+
+    LIGHT --> RECON["Motion Vectors<br/>DLSS / DLAA / TAA"]
+    RECON --> POST["Auto-Exposure · Bloom<br/>GT7 Tone Map · HDR10"]
+
+    VIS -.-> VT["VT Streaming (.nyxvt)<br/>Sampler Feedback · CopyTiles"]
+    GBUF -.-> VT
+    VSM -.-> VT
+
+    VIS -.-> VG["VG Streaming (.mini)<br/>256 KiB LZ4 · Relocation"]
+    VSM -.-> VG
 ```
 
 ### Runtime Frame Sequence
 
-1. **Instance & Hierarchy Culling** — GPU-driven instance frustum culling followed by persistent/batched DAG/BVH traversal using screen-space pixel error thresholds and adaptive LOD bias.
-2. **Two-Pass Visibility Buffer** — Indirect `DispatchMesh` renders surviving meshlets into a visibility buffer with depth export and hierarchical-Z (HZB) occlusion culling (main pass + post-HZB pass).
-3. **VSM Page Analysis & Allocation** — Visible receiver depth marks required directional clipmap pages; cached pages are reused while misses allocate physical pages via GPU LRU eviction.
-4. **Visibility Buffer Resolve** — Material shading inputs are decoded into a compact **96 bpp G-Buffer** (octahedral normals + sRGB base color + material attributes) while capturing hardware **Sampler Feedback** for virtual texturing.
-5. **Directional VSM Depth Rendering** — Multi-view GPU-driven shadow rendering with two-pass HZB culling, coarse-page fallback, and budgeted retries for streaming-incomplete pages.
-6. **Lighting & Reconstruction** — XeGTAO, deferred PBR lighting with directional SMRT soft shadows (adaptive receiver bias + short-range screen-space tracing), skybox, camera + rigid-object motion vectors, DLSS / DLAA / TAA reconstruction, and GT7 HDR tone mapping.
+| Stage | Execution Details |
+| --- | --- |
+| **1. Two-Pass HZB Visibility** | Pass 0 (prev HZB) & Pass 1 (Pass 0 HZB) each run GPU instance/8-way DAG culling (logging missing VG groups), indirect `DispatchMesh` with alpha-cutout (**VT Sampler Feedback**) + `64-bit InterlockedMax` into `R32G32_UINT` VisBuffer (`32b depth \| 25b cmd \| 7b tri`), `ExportDepth`, and HZB mip gen. |
+| **2. VSM Page Mark & Alloc** | Receiver depth marks required directional clipmap pages; hits reuse cached pages while misses allocate via GPU LRU eviction. |
+| **3. VisBuffer Resolve** | Runs while main visible-meshlet data is live, decoding a **96 bpp G-Buffer** (`R16G16_UNORM` oct normal + `R8G8B8A8_UNORM_SRGB` base color + `R8G8B8A8_UNORM` material) and capturing **VT Sampler Feedback**. |
+| **4. Multi-View VSM Depth** | Two-pass HZB shadow culling & rasterization (requests missing shadow VG groups; alpha-test casters write VT feedback and flag incomplete pages on fallback mips). |
+| **5. AO & Deferred PBR** | XeGTAO, pre-integrated HDRI IBL (diffuse/specular LD + BRDF LUT), deferred PBR + directional SMRT soft shadows (adaptive bias + screen-space trace), and skybox. |
+| **6. Reconstruction & HDR** | Camera + rigid-object motion vectors (from VisBuffer) and pre-exposure feed **DLSS / DLAA / TAA** → output-res dual-speed histogram auto-exposure, 5-octave HDR bloom, and **GT7** tone mapping (HDR10 Rec.2020 PQ / SDR). |
 
 ---
 
 ## Subsystems
 
-### 1. Virtualized Geometry (`.mini`)
+### 1. Virtualized Geometry (`.mini` v37)
 
-- **Offline / First-Load Conversion (`.gltf`/`.glb` → `.mini`)**:
-  1. Parse scene hierarchy, materials, cameras, and rigid animations.
-  2. Partition meshes into meshlets (max **64 vertices**, max **84 triangles**) and group them (group size **32**).
-  3. Iteratively simplify meshlet groups to construct a continuous multi-level LOD DAG.
-  4. Compress meshlet vertex positions with `D3D12_VERTEX_FORMAT_COMPRESSED1` and pack compressed vertex attributes.
-  5. Build 8-way BVH hierarchy nodes and streaming metadata.
-  6. Pack root and streaming geometry groups into **256 KB** pages and compress each page with LZ4.
-  7. Stream metadata and compressed page blobs into `.mini` with bounded async writes.
-- **Runtime Streaming & Defragmentation**:
-  - **Page size**: `256 KB` · **Chunk size**: `32 MB` (128 slots per chunk).
-  - Root pages are pinned on load to guarantee coarse fallback geometry while fine LOD pages stream in via overlapped async I/O and LZ4 decompression.
-  - Under changing views, sparse geometry chunks are actively drained via GPU-to-GPU page relocation (`CopyBufferRegion`), returning empty chunks to the VRAM pool.
+- **Offline Build (`.gltf`/`.glb` → `.mini`)**:
+  - Imports hierarchy, materials, cameras, rigid animations, `EXT_meshopt_compression`, and `EXT_mesh_gpu_instancing`.
+  - Partitions meshes into meshlets (max **64 verts / 84 tris**, group size **32**), iteratively simplifies into a continuous LOD DAG with monotonic parent error, and builds a resident 8-way BVH.
+  - **Codecs (`Compressed1Codec.h` / `AttributeCodec.h`)**: `D3D12_VERTEX_FORMAT_COMPRESSED1` positions (24-bit anchors + shared exponent + variable-bit offsets), **21-bit `1447×1447` octahedral normals** (packed to 32-bit with 10-bit tangent angle + 1-bit sign when tangents exist), and **variable-bit (`0..24b`) quantized 2D UVs**.
+  - Packs root & streaming groups into **256 KiB** LZ4-compressed pages with bounded async file writes.
+- **Runtime Streaming**: **256 KiB pages** in **32 MiB chunks** (128 slots/chunk). Root pages stay pinned for instant coarse fallback; fine pages stream via async I/O + LZ4. Sparse chunks are drained via GPU `CopyBufferRegion` relocation (up to 16 pages / 4 MiB per frame) and returned to VRAM.
 
 ### 2. Hardware Virtual Texturing (`.nyxvt`)
 
-- **Offline Container**: Scene material textures are compiled into a single scene-wide `.nyxvt` container (BC7 for LDR, BC6H for HDR, tiled 64 KB mip tiles + packed mip tails; GPU-accelerated BC encoding with CPU fallback, lossless repacking for authored BC6H/BC7 DDS inputs).
-- **Runtime Streaming**:
-  - Uses **D3D12 Tiled Resources (Tier 2)** + **Sampler Feedback (Tier 0.9)** with batched feedback readback and zero-allocation tile I/O.
-  - Automatically falls back to resident texture loading on GPUs without hardware VT support.
-  - Employs **two-frame GPU `CopyTiles` heap compaction** and sparse-heap draining to reclaim physical tile heaps without stalling rendering.
+- **Container**: Single scene-wide `.nyxvt` storing **64 KiB** mip tiles + packed mip tails with per-tile/tail **LZ4 compression** (`BC7` LDR / `BC6H` HDR; GPU BC encoder with CPU fallback; zero-recompression repack for authored BC6H/BC7 DDS).
+- **Streaming**: D3D12 **Tiled Resources (Tier 2)** + **Sampler Feedback (Tier 0.9)** over **64 MiB physical heaps** (1,024 tiles/heap) and a persistent upload ring, with batched feedback readback, zero-alloc tile I/O, **two-frame GPU `CopyTiles` compaction**, and automatic resident fallback.
 
 ### 3. Directional Virtual Shadow Maps (VSM)
 
-- Camera-centered directional clipmaps backed by a rectangular **8192 × 4096** physical page pool (**2,048** 128×128 pages).
-- Persistent cross-frame shadow page caching with GPU LRU eviction and automatic per-bounds invalidation for animated objects.
-- **Streaming-Aware Shadow Refresh**: If a shadow page renders while target geometry LODs are still streaming in, it is flagged incomplete; its cached depth remains sampleable, and once new geometry uploads complete, incomplete pages are refreshed under a per-frame retry budget (tunable under `Renderer/VSM`).
-- Soft shadows use directional **SMRT** with adaptive receiver bias and short-range screen-space tracing.
+- **Layout**: Up to **16 camera-centered clipmap levels**, each **`16,384 × 16,384` virtual texels** (`128 × 128` pages, doubling from `5.12 m`), backed by an **`8,192 × 4,096`** physical pool (**2,048** `128×128` pages).
+- **Caching & Invalidation**: Cross-frame persistent cache with GPU LRU eviction and automatic per-bounds invalidation for animated objects.
+- **Streaming-Aware Refresh**: Pages rendered with missing geometry LODs or coarse alpha-test VT fallbacks stay sampleable but are flagged incomplete; once new VG or VT uploads land, they refresh under a per-frame retry budget (`Renderer/VSM`).
+- **Filtering**: Directional **SMRT** with adaptive receiver bias and short-range screen-space tracing.
 
-### 4. Unified VRAM Management & Streaming Governance
+### 4. Unified VRAM Management & Shader Toolchain
 
-- **D3D12 Memory Allocator (D3D12MA)** manages pooled GPU allocations across dedicated pools (`VT Physical Tile Pool`, `VT Resident Tails`, `VG Geometry Chunks`, `Render Targets`, `Static Default`, and `Staging`).
-- Optional temporal, post-process, display, and particle render targets are allocated on demand.
-- **Shared VRAM Pressure Controller**: Continuously monitors OS DXGI local video memory budget (`Ample` / `Tight` / `OverBudget`) and coordinates both **VG adaptive LOD scale** and **VT adaptive mip bias** alongside real-time heap compaction.
-- Live telemetry is exposed in the always-available **Streaming Stats HUD**, plus on-demand D3D12MA JSON dumps (`-dumpGpuMem` or `Graphics/GPU Memory/Dump D3D12MA Stats JSON`) visualizable via `MiniEngine/Tools/GpuMemDumpVis/GpuMemDumpVis.py`.
-
----
-
-## Shader Toolchain
-
-- **Model Shaders (`MiniEngine/Model/Shaders/**/*.slang`)**: Compiled at runtime to **Shader Model 6.6 DXIL** via bundled **Slang** and **DXC**. Slang reflection generates root signatures and binds parameters by name (`ProgramManager` / `ProgramBinder`).
-- **Core Post-Process Shaders (`MiniEngine/Core/Shaders/*.hlsl`)**: Compiled offline during MSBuild via `FxCompile` (`-HV 2021`).
-- Packaged builds resolve shaders from their bundled `MiniEngine` tree; local builds fall back to the repository source tree.
+- **D3D12MA Pools**: Dedicated pools (`VT Physical Tile Pool`, `VT Resident Tails`, `VG Geometry Chunks`, `Render Targets`, `Static Default`, `Staging`); optional temporal/DoF/motion-blur buffers are allocated on demand.
+- **Shared Pressure Governance**: Monitors DXGI budget (`Ample` / `Tight` / `OverBudget`) to jointly drive **VG adaptive LOD scale**, **VT adaptive mip bias**, and heap compaction. Exposed via the **Streaming Stats HUD** and D3D12MA JSON dumps (`-dumpGpuMem` → `GpuMemDumpVis.py`).
+- **Shaders**: Model shaders (`MiniEngine/Model/Shaders/**/*.slang`) compile at runtime via bundled **Slang + DXC** to SM 6.6 DXIL with reflection-driven binding; Core post-process shaders (`MiniEngine/Core/Shaders/*.hlsl`) compile offline via MSBuild `FxCompile` (`-HV 2021`).
 
 ---
 
 ## Technical Snapshot
 
-| Component | Details |
+| Component | Specification |
 | --- | --- |
-| Language / API | C++20 · DirectX 12 (Right-handed coordinate convention) |
-| Shader Pipeline | Runtime Slang ([version](../MiniEngine/ThirdParty/Slang/NyxSlangSdk.props)) + DXC ([version](../MiniEngine/ThirdParty/DXC/NyxDxcSdk.props)) · SM 6.6 |
-| D3D12 Agility SDK | [packages.config](../MiniEngine/Core/packages.config) · `D3D12SDKVersion` in [Main.cpp](../MiniEngine/SceneViewer/Main.cpp) |
-| Geometry Limits | Max 64 vertices · Max 84 triangles · Group size 32 · 8-way BVH · 256 KB LZ4 pages / 32 MB chunks |
-| G-Buffer & VSM Pool | 96 bpp G-Buffer (octahedral normals + sRGB base color) · 8192×4096 VSM pool (2,048 128×128 pages) |
-| Reconstruction / Tone Map | NVIDIA DLSS / DLAA (TAA fallback) · Intel XeGTAO · GT7 HDR Tone Mapping |
+| Language / API | C++20 · DirectX 12 (Right-handed) |
+| Shader & SDKs | Slang ([props](../MiniEngine/ThirdParty/Slang/NyxSlangSdk.props)) + DXC ([props](../MiniEngine/ThirdParty/DXC/NyxDxcSdk.props)) SM 6.6 · Agility SDK ([packages.config](../MiniEngine/Core/packages.config) / [Main.cpp](../MiniEngine/SceneViewer/Main.cpp)) |
+| Virtualized Geometry | Max 64v / 84t · Group 32 · 8-way BVH · `COMPRESSED1` + 21b oct normal + var-bit UV · 256 KiB LZ4 / 32 MiB chunks |
+| Virtual Texturing | LZ4 `.nyxvt` (`BC7`/`BC6H`) · 64 KiB tiles / 64 MiB heaps (1,024/heap) · two-frame `CopyTiles` compaction |
+| Buffers & Shadows | 64b VisBuffer (`R32G32_UINT`) · 96 bpp G-Buffer (`R16G16_UNORM` + `RGBA8_SRGB` + `RGBA8_UNORM`) · 16× 16K² VSM / 8192×4096 pool |
+| Lighting & Post | HDRI IBL · XeGTAO · SMRT · DLSS/DLAA (TAA fallback) · Dual-speed auto-exposure · 5-octave bloom · GT7 HDR |

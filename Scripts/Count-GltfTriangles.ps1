@@ -24,7 +24,7 @@ $ErrorActionPreference = "Stop"
 
 function Has-Property {
   param($Obj, [string]$Name)
-  return $null -ne $Obj -and ($Obj.PSObject.Properties.Name -contains $Name)
+  return $null -ne $Obj -and ($null -ne $Obj.PSObject.Properties[$Name])
 }
 
 function To-Array {
@@ -104,7 +104,7 @@ function Get-AccessorCount {
   if (-not (Has-Property $Gltf "accessors")) { return $null }
   if ($AccessorIndex -lt 0 -or $AccessorIndex -ge $Gltf.accessors.Count) { return $null }
   if (-not (Has-Property $Gltf.accessors[$AccessorIndex] "count")) { return $null }
-  return [int]$Gltf.accessors[$AccessorIndex].count
+  return [int64]$Gltf.accessors[$AccessorIndex].count
 }
 
 function Get-PrimitiveVertexCount {
@@ -137,17 +137,17 @@ function Get-PrimitiveTriangleCount {
 
   switch ($mode) {
     4 { # TRIANGLES
-      return [int]([Math]::Floor($count / 3))
+      return [int64]([Math]::Floor($count / 3))
     }
     5 { # TRIANGLE_STRIP
-      return [int]([Math]::Max(0, $count - 2))
+      return [int64]([Math]::Max(0L, [int64]$count - 2L))
     }
     6 { # TRIANGLE_FAN
-      return [int]([Math]::Max(0, $count - 2))
+      return [int64]([Math]::Max(0L, [int64]$count - 2L))
     }
     default {
       # Points/Lines/etc => 0 triangles
-      return 0
+      return 0L
     }
   }
 }
@@ -156,43 +156,44 @@ function Build-MeshTriangleTable {
   param($Gltf)
 
   $meshes = To-Array $Gltf.meshes
-  $meshTri = @()
+  $meshTri = New-Object 'System.Collections.Generic.List[int64]' ($meshes.Count)
   for ($m = 0; $m -lt $meshes.Count; $m++) {
     $mesh = $meshes[$m]
     $prims = To-Array $mesh.primitives
-    $sum = 0
+    [int64]$sum = 0L
     for ($p = 0; $p -lt $prims.Count; $p++) {
-      $sum += Get-PrimitiveTriangleCount $Gltf $prims[$p]
+      $sum += [int64](Get-PrimitiveTriangleCount $Gltf $prims[$p])
     }
-    $meshTri += $sum
+    $meshTri.Add($sum)
   }
-  return $meshTri
+  return $meshTri.ToArray()
 }
 
 function Get-NodeInstanceMultiplier {
   param($Gltf, $Node)
 
   # Default one instance
-  $mult = 1
+  [int64]$mult = 1L
 
   # EXT_mesh_gpu_instancing: instance count = accessor.count of any attribute in the extension
-  try {
+  if (Has-Property $Node "extensions") {
     $ext = $Node.extensions
-    if ($null -ne $ext -and $null -ne $ext.EXT_mesh_gpu_instancing) {
-      $attrs = $ext.EXT_mesh_gpu_instancing.attributes
-      if ($null -ne $attrs) {
-        foreach ($prop in $attrs.PSObject.Properties) {
-          $accIndex = [int]$prop.Value
-          $cnt = Get-AccessorCount $Gltf $accIndex
-          if ($null -ne $cnt -and $cnt -gt 0) {
-            $mult = $cnt
-            break
+    if (Has-Property $ext "EXT_mesh_gpu_instancing") {
+      $instExt = $ext.EXT_mesh_gpu_instancing
+      if (Has-Property $instExt "attributes") {
+        $attrs = $instExt.attributes
+        if ($null -ne $attrs) {
+          foreach ($prop in $attrs.PSObject.Properties) {
+            $accIndex = [int]$prop.Value
+            $cnt = Get-AccessorCount $Gltf $accIndex
+            if ($null -ne $cnt -and $cnt -gt 0) {
+              $mult = [int64]$cnt
+              break
+            }
           }
         }
       }
     }
-  } catch {
-    # ignore extension parsing errors, keep mult=1
   }
 
   return $mult
@@ -209,7 +210,7 @@ function Traverse-SceneNodes {
     return @()
   }
 
-  if (-not $Gltf.PSObject.Properties.Name.Contains("scenes")) {
+  if (-not (Has-Property $Gltf "scenes")) {
     return @(0..($nodes.Count - 1))
   }
 
@@ -219,7 +220,7 @@ function Traverse-SceneNodes {
   }
 
   $scene = $scenes[$SceneIndex]
-  if (-not $scene.PSObject.Properties.Name.Contains("nodes")) {
+  if (-not (Has-Property $scene "nodes")) {
     return @()
   }
 
@@ -238,7 +239,7 @@ function Traverse-SceneNodes {
 
       if ($n -lt 0 -or $n -ge $Gltf.nodes.Count) { continue }
       $node = $Gltf.nodes[$n]
-      if ($node.PSObject.Properties.Name -contains "children") {
+      if (Has-Property $node "children") {
         foreach ($c in $node.children) {
           $stack.Push([int]$c)
         }
@@ -263,8 +264,8 @@ if ($meshes.Count -eq 0) {
 }
 
 $meshTriTable = @(Build-MeshTriangleTable $gltf)
-$rawTriangles = ($meshTriTable | Measure-Object -Sum).Sum
-$rawTriangles = [int]$rawTriangles
+[int64]$rawTriangles = 0L
+foreach ($t in $meshTriTable) { $rawTriangles += [int64]$t }
 
 # Choose default scene if present
 $sceneIndex = 0
@@ -322,8 +323,8 @@ if ($Detailed) {
       if (Has-Property $node "name") { $nodeName = $node.name }
       if ([string]::IsNullOrWhiteSpace($nodeName)) { $nodeName = "<node $ni>" }
       $mult = Get-NodeInstanceMultiplier -Gltf $gltf -Node $node
-      $tri = 0
-      if ($meshIndex -ge 0 -and $meshIndex -lt $meshTriTable.Count) { $tri = $meshTriTable[$meshIndex] }
+      [int64]$tri = 0L
+      if ($meshIndex -ge 0 -and $meshIndex -lt $meshTriTable.Count) { $tri = [int64]$meshTriTable[$meshIndex] }
       $contrib = [int64]$tri * [int64]$mult
       Write-Host ("  [{0,4}] {1,-30} mesh={2,4} tri={3,10} inst={4,6} => {5}" -f $ni, $nodeName, $meshIndex, $tri, $mult, $contrib)
     }
